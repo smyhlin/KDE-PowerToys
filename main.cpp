@@ -1212,14 +1212,18 @@ class Panel : public QWidget {
         auto *langLbl = new QLabel(pt::tr("Мова", "Lang"));
         langLbl->setObjectName("mutedText");
         auto *langCombo = new QComboBox;
-        langCombo->addItem(pt::tr("Авто", "Auto"), "auto");
-        langCombo->addItem("Українська", "uk");
-        langCombo->addItem("English", "en");
+        langCombo->addItem(QStringLiteral("🌐 ") + pt::tr("Авто", "Auto"), "auto");
+        for (const auto &l : pt::supportedLanguages()) {
+            langCombo->addItem(QString::fromUtf8(l.flag) + QLatin1Char(' ') + QString::fromUtf8(l.nativeName),
+                               QString::fromLatin1(l.code));
+        }
+        langCombo->setMaxVisibleItems(14);
         langCombo->setCurrentIndex(qMax(0, langCombo->findData(pt::langSetting())));
         connect(langCombo, &QComboBox::currentIndexChanged, this, [this, langCombo] {
             const auto lang = langCombo->currentData().toString();
             settings.setValue("ui/lang", lang);
             settings.sync();
+            pt::reloadLocale();
             const int cur = lastNonSearchRow;
             QTimer::singleShot(0, this, [this, cur] { rebuildUi(cur); });
         });

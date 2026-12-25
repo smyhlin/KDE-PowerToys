@@ -19,7 +19,7 @@
   <img alt="KDE Plasma 6" src="https://img.shields.io/badge/KDE%20Plasma-6%20Wayland-1d99f3?logo=kde&logoColor=white" />
   <img alt="Pure C++20" src="https://img.shields.io/badge/100%25%20C%2B%2B20-Qt6%20%2F%20KF6-41cd52?logo=qt&logoColor=white" />
   <img alt="Zero Python" src="https://img.shields.io/badge/Zero%20Python-Native%20ELF-9b59b6" />
-  <img alt="Languages" src="https://img.shields.io/badge/UI-English%20%7C%20%D0%A3%D0%BA%D1%80%D0%B0%D1%97%D0%BD%D1%81%D1%8C%D0%BA%D0%B0-3daee9" />
+  <img alt="Languages" src="https://img.shields.io/badge/Languages-30%20Included-3daee9" />
   <a href="LICENSE">
     <img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-f67400" />
   </a>
@@ -31,6 +31,7 @@
   <a href="#whats-included">What's Included</a> ·
   <a href="#shortcuts-cheat-sheet">Shortcuts</a> ·
   <a href="#plasma-6-patches--tweaks">Plasma 6 Patches (14)</a> ·
+  <a href="#languages">Languages (30)</a> ·
   <a href="#uninstall">Uninstall</a>
 </p>
 
@@ -46,7 +47,7 @@
 
 ## What Can It Do in 30 Seconds?
 
-- **Pure native speed (Zero Python)** — every single one of the 19 binaries and 2 Qt6 hooks is compiled **C++20 / Qt6 / KF6**, sharing unified Breeze **Light / Dark / Auto** theming and live **English / Українська** localization.
+- **Pure native speed (Zero Python)** — every single one of the 19 binaries and 2 Qt6 hooks is compiled **C++20 / Qt6 / KF6**, sharing unified Breeze **Light / Dark / Auto** theming and **30 languages** with live switching.
 - **Wayland Color Picker & WCAG Contrast (`Meta+Shift+C`)** — native `org.kde.kwin.ColorPicker` eyedropper with 1-click copy for **HEX, RGB, HSL, OKLCH, QColor, CSS**, persistent history palette, and live **WCAG AA / AAA** contrast checks.
 - **Layout Typo Switcher & Clean Paste (`Meta+Shift+K` / `Meta+Shift+U`)** — typed `"ghbdsn"` instead of `"привіт"`? One shortcut converts `QWERTY ↔ ЙЦУКЕН` and switches KWin's layout. Another strips HTML, zero-width Unicode junk, and tracking parameters (`?utm_*`, `fbclid`, `si`, `gclid`) from URLs.
 - **Always-on-Top & Ghost Window Mode (`Meta+Alt+T` / `Meta+Alt+G`)** — pin any window above all others or toggle translucent Ghost mode (55% opacity) via KWin Scripting, plus a live 25–100% Opacity & All-Desktops Manager with **Restore All**.
@@ -251,6 +252,21 @@ systemctl --user daemon-reload && kbuildsycoca6
 ```
 
 </details>
+
+---
+
+## Languages
+
+KDE PowerToys includes **30 languages** for the interface, system tray, all 27 modules, and all 14 Plasma 6 patches. On first launch, it uses your system display language if available, otherwise English. Change it anytime from the **Lang** selector in the sidebar — no restart required.
+
+| | | | | |
+|---|---|---|---|---|
+| 🇺🇸 English | 🇺🇦 Українська | 🇧🇾 Беларуская | 🇵🇱 Polski | 🇨🇿 Čeština |
+| 🇩🇪 Deutsch | 🇳🇱 Nederlands | 🇫🇷 Français | 🇪🇸 Español | 🇵🇹 Português |
+| 🇮🇹 Italiano | 🇷🇴 Română | 🇱🇹 Lietuvių | 🇱🇻 Latviešu | 🇪🇪 Eesti |
+| 🇫🇮 Suomi | 🇳🇴 Norsk (bokmål) | 🇸🇪 Svenska | 🇩🇰 Dansk | 🇹🇷 Türkçe |
+| 🇦🇿 Azərbaycanca | 🇬🇪 ქართული | 🇦🇲 Հայերեն | 🇰🇿 Қазақша | 🇨🇳 简体中文 |
+| 🇹🇼 繁體中文 | 🇯🇵 日本語 | 🇰🇷 한국어 | 🇻🇳 Tiếng Việt | 🇮🇩 Bahasa Indonesia |
 
 ---
 

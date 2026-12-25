@@ -411,17 +411,17 @@ bool setPatch(const QString &id, bool enable, QString *errOut = nullptr) {
 }
 
 QJsonArray statusJson(const QString &lang) {
-    const bool uk = (lang == "uk");
+    pt::setLangOverride(lang);
     QJsonArray arr;
     for (const auto &p : allPatches()) {
         QJsonObject o;
         o["id"] = p.id;
         o["icon"] = p.icon;
         o["recommended"] = p.recommended;
-        o["badge"] = uk ? p.badgeUk : p.badgeEn;
-        o["name"] = uk ? p.nameUk : p.nameEn;
-        o["summary"] = uk ? p.sumUk : p.sumEn;
-        o["detail"] = uk ? p.detUk : p.detEn;
+        o["badge"] = pt::tr(p.badgeUk, p.badgeEn);
+        o["name"] = pt::tr(p.nameUk, p.nameEn);
+        o["summary"] = pt::tr(p.sumUk, p.sumEn);
+        o["detail"] = pt::tr(p.detUk, p.detEn);
         o["applied"] = isApplied(p.id);
         arr.append(o);
     }
@@ -443,7 +443,8 @@ int main(int argc, char **argv) {
                          rawArgs.contains("--reset-all");
     if (cliMode) {
         QCoreApplication app(argc, argv);
-        const QString lang = (langOverride == "uk" || langOverride == "en") ? langOverride : pt::resolvedLang();
+        const QString normOv = pt::normalizeLangCode(langOverride);
+        const QString lang = normOv.isEmpty() ? pt::resolvedLang() : normOv;
         if (rawArgs.contains("--status")) {
             QTextStream(stdout) << QString::fromUtf8(QJsonDocument(statusJson(lang)).toJson(QJsonDocument::Compact)) << "\n";
             return 0;
@@ -475,17 +476,17 @@ int main(int argc, char **argv) {
 
     QApplication app(argc, argv);
     pt::applyTheme(app);
-    const bool uk = (langOverride == "uk") || (langOverride != "en" && pt::isUkrainian());
+    if (!langOverride.isEmpty()) pt::setLangOverride(langOverride);
 
     QWidget win;
-    win.setWindowTitle(uk ? "Системні патчі та твіки Plasma 6 · KDE PowerToys"
-                          : "Plasma 6 System Patches & Tweaks · KDE PowerToys");
+    win.setWindowTitle(pt::tr("Системні патчі та твіки Plasma 6 · KDE PowerToys",
+                              "Plasma 6 System Patches & Tweaks · KDE PowerToys"));
     win.resize(760, 640);
     auto *root = new QVBoxLayout(&win);
     root->setContentsMargins(18, 16, 18, 14);
     root->setSpacing(12);
 
-    auto *title = new QLabel(uk ? "Системні патчі та твіки Plasma 6" : "Plasma 6 System Patches & Tweaks");
+    auto *title = new QLabel(pt::tr("Системні патчі та твіки Plasma 6", "Plasma 6 System Patches & Tweaks"));
     auto tf = title->font();
     tf.setPointSize(15);
     tf.setBold(true);
@@ -494,9 +495,9 @@ int main(int argc, char **argv) {
 
     auto *bar = new QHBoxLayout;
     auto *recBtn = new QPushButton(QIcon::fromTheme("dialog-ok-apply"),
-                                   uk ? "Застосувати рекомендовані" : "Apply Recommended");
+                                   pt::tr("Застосувати рекомендовані", "Apply Recommended"));
     auto *rstBtn = new QPushButton(QIcon::fromTheme("edit-undo"),
-                                   uk ? "Скинути всі" : "Reset All");
+                                   pt::tr("Скинути всі", "Reset All"));
     bar->addWidget(recBtn);
     bar->addWidget(rstBtn);
     bar->addStretch();
@@ -511,7 +512,7 @@ int main(int argc, char **argv) {
     bl->setSpacing(10);
 
     QHash<QString, QCheckBox *> boxes;
-    auto *status = new QLabel(uk ? "Готово" : "Ready");
+    auto *status = new QLabel(pt::tr("Готово", "Ready"));
 
     for (const auto &p : allPatches()) {
         auto *card = new QFrame;
@@ -522,7 +523,7 @@ int main(int argc, char **argv) {
         ic->setPixmap(QIcon::fromTheme(p.icon, QIcon::fromTheme("configure")).pixmap(26, 26));
         hl->addWidget(ic, 0, Qt::AlignTop);
         auto *col = new QVBoxLayout;
-        const QString label = (uk ? p.nameUk : p.nameEn) + (p.recommended ? (uk ? "  ★ Рекомендовано" : "  ★ Recommended") : "");
+        const QString label = pt::tr(p.nameUk, p.nameEn) + (p.recommended ? (QStringLiteral("  ") + pt::tr("★ Рекомендовано", "★ Recommended")) : "");
         auto *cb = new QCheckBox(label);
         auto bf = cb->font();
         bf.setBold(true);
@@ -530,10 +531,10 @@ int main(int argc, char **argv) {
         cb->setChecked(isApplied(p.id));
         boxes.insert(p.id, cb);
         col->addWidget(cb);
-        auto *s = new QLabel(uk ? p.sumUk : p.sumEn);
+        auto *s = new QLabel(pt::tr(p.sumUk, p.sumEn));
         s->setWordWrap(true);
         col->addWidget(s);
-        auto *d = new QLabel(uk ? p.detUk : p.detEn);
+        auto *d = new QLabel(pt::tr(p.detUk, p.detEn));
         d->setWordWrap(true);
         d->setEnabled(false);
         col->addWidget(d);
@@ -567,12 +568,12 @@ int main(int argc, char **argv) {
     QObject::connect(recBtn, &QPushButton::clicked, &win, [&] {
         for (const auto &p : allPatches()) if (p.recommended) setPatch(p.id, true);
         refresh();
-        status->setText(uk ? "Рекомендовані патчі застосовано." : "Recommended patches applied.");
+        status->setText(pt::tr("Рекомендовані патчі застосовано.", "Recommended patches applied."));
     });
     QObject::connect(rstBtn, &QPushButton::clicked, &win, [&] {
         for (const auto &p : allPatches()) setPatch(p.id, false);
         refresh();
-        status->setText(uk ? "Усі твіки скинуто." : "All tweaks reset.");
+        status->setText(pt::tr("Усі твіки скинуто.", "All tweaks reset."));
     });
 
     win.show();

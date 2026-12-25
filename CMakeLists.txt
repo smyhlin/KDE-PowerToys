@@ -11,6 +11,7 @@ target_link_libraries(kde-powertoys PRIVATE Qt6::Widgets KF6::GlobalAccel KF6::D
 install(TARGETS kde-powertoys DESTINATION bin)
 install(FILES local.kde-powertoys.desktop DESTINATION share/applications)
 install(FILES powertoys.svg DESTINATION share/icons/hicolor/scalable/apps)
+install(DIRECTORY locales DESTINATION share/kde-powertoys FILES_MATCHING PATTERN "*.json")
 if(CMAKE_INSTALL_PREFIX MATCHES "^/usr(/local)?/?$")
     set(POWERTOYS_EXEC "${CMAKE_INSTALL_PREFIX}/bin/kde-powertoys")
 else()

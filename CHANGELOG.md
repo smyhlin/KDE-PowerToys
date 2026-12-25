@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.1] - 2026-12-25
+
+### Added
+- **30-Language Localization (`locales/*.json`):** Added full JSON locale architecture in `theme_i18n.h` with automatic system locale detection and live switching without restart across the panel, system tray, and `pt-patches`. Includes English, Українська, Беларуская, Polski, Čeština, Deutsch, Nederlands, Français, Español, Português, Italiano, Română, Lietuvių, Latviešu, Eesti, Suomi, Norsk (bokmål), Svenska, Dansk, Türkçe, Azərbaycanca, ქართული, Հայերեն, Қазақша, 简体中文, 繁體中文, 日本語, 한국어, Tiếng Việt, and Bahasa Indonesia.
+- Updated `README.md` with the 30-language matrix and refreshed screenshots.
+
 ## [0.2.0] - 2026-12-25
 
 ### Changed
