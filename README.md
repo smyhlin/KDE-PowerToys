@@ -5,86 +5,74 @@
 <h1 align="center">KDE PowerToys</h1>
 
 <p align="center">
-  <strong>A native Qt6 / KDE Frameworks 6 utility suite &amp; Plasma 6 system-tweaks hub for Wayland.</strong><br/>
-  <em>Набір нативних утиліт та системних патчів для KDE Plasma 6 Wayland (EN / UA · Light / Dark / Auto).</em>
+  <strong>Everyday power-user utilities &amp; one-click system fixes for KDE Plasma 6 Wayland.</strong><br/>
+  <em>Everything runs locally in <code>~/.local</code> — no root required, no system files modified.</em>
 </p>
 
 <p align="center">
+  <a href="https://github.com/smyhlin/KDE-PowerToys/actions/workflows/ci.yml">
+    <img alt="CI" src="https://github.com/smyhlin/KDE-PowerToys/actions/workflows/ci.yml/badge.svg" />
+  </a>
   <img alt="KDE Plasma 6" src="https://img.shields.io/badge/KDE%20Plasma-6%20Wayland-1d99f3?logo=kde&logoColor=white" />
   <img alt="C++20 & Qt6" src="https://img.shields.io/badge/C%2B%2B20-Qt6%20%2F%20KF6-41cd52?logo=qt&logoColor=white" />
   <img alt="Languages" src="https://img.shields.io/badge/UI-English%20%7C%20%D0%A3%D0%BA%D1%80%D0%B0%D1%97%D0%BD%D1%81%D1%8C%D0%BA%D0%B0-3daee9" />
-  <img alt="License" src="https://img.shields.io/badge/License-MIT-f67400" />
+  <a href="LICENSE">
+    <img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-f67400" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#whats-included">What's Included</a> ·
+  <a href="#shortcuts-cheat-sheet">Shortcuts</a> ·
+  <a href="#plasma-6-patches--tweaks">Plasma 6 Patches</a> ·
+  <a href="#uninstall">Uninstall</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/overview-light.png" />
+    <img alt="KDE PowerToys Overview" src="docs/screenshots/overview-dark.png" width="900" />
+  </picture>
 </p>
 
 ---
 
-## Why KDE PowerToys?
+## What Can It Do in 30 Seconds?
 
-KDE Plasma 6 already ships powerful building blocks (KWin Scripting, KGlobalAccel, LayerShellQt, KIO ServiceMenus, KRunner D-Bus plugins, PipeWire ScreenCast Portal), yet everyday power-user workflows are missing or buried.
-
-**KDE PowerToys** brings them together into one native, user-scoped (`~/.local`) control center:
-
-- **100% user-scoped:** installs strictly under `~/.local` and `~/.config` — never touches system files or requires `sudo` to run.
-- **Native KDE integration:** `KStatusNotifierItem` tray icon with Wayland XDG activation tokens, `KGlobalAccel` global shortcuts, Breeze Light / Dark / Auto themes, and live **English / Ukrainian** language switching.
-- **Modular:** every tool can be independently enabled, disabled, and bound to custom global shortcuts.
-- **First-time Plasma 6 patches included:** fixes long-standing KDE annoyances (including a **version-independent Ark Drag & Drop hook** for KDE Bug #408233) with 1-click apply & revert.
-
----
-
-## Modules Overview
-
-### Screen & OCR
-| Module | Default Shortcut | Description |
-|---|---|---|
-| **Screen Text (OCR)** | `Meta+Shift+T` | Select any region via Spectacle → recognize text locally via Tesseract (`ukr+eng+rus`) → copied straight to clipboard. |
-| **Pin Snapshot on Top** | `Meta+Shift+P` | Pin a static capture or local image floating above all windows (`Ctrl+C` to copy, `Esc` to close). |
-| **Live Screen Crop** | `Meta+Shift+M` | Portal-authorized PipeWire live mirror of any cropped region of a window or screen (draggable overlay, scroll-wheel resize, `×` stops stream). |
-
-### Desktop Utilities
-| Module | Default Shortcut | Description |
-|---|---|---|
-| **Universal Drag Shelf** | `Meta+Shift+D` / mouse shake | Dropover-style floating file pocket (`LayerShellQt`). Shake the mouse horizontally while dragging (KWin script), collect files across apps, rename staged copies, convert images, or zip before dragging out. |
-| **Smart Clipboard** | `Meta+Shift+V` | Background file-copy history (`wl-paste --watch`) with draggable items, clipboard image → PNG file, shell-quoted paths, TSV/CSV → Markdown tables, and files → ZIP clipboard. |
-| **Telegram Image as Document** | `Meta+Shift+G` | Prepares clipboard image as an uncompressed local file URL and focuses Telegram (no auto-sending; paste with `Ctrl+V`). |
-| **Quick Look Preview** | `Meta+Shift+O` | Instant standalone viewer for EPUB, PDF, PSD, SVG, video, archives, syntax-highlighted code, Markdown, fonts, and 3D models (`←`/`→` browse folder, `Space`/`Esc` closes). |
-| **Dolphin & Gwenview Hooks** | Opt-in launchers | User-scoped `QGenericPlugin` (`Dolphin (PowerToys)` & `Gwenview (PowerToys)`): `Space` for Quick Look (including mid-drag), `Ctrl+V` clipboard image → PNG, video thumbnail hover scrubbing via FFmpeg, and `Ctrl+Shift+O` region OCR in Gwenview. |
-| **Content Search & KRunner** | `Meta+Shift+F` / `Alt+Space` | Local SQLite full-text search inside EPUB, HTML, FB2, Markdown, and text files in user-chosen folders, integrated directly into Plasma KRunner via D-Bus. |
-
-### Dolphin Smart Right-Click (`~/.local/share/kio/servicemenus/`)
-Each submenu can be toggled on/off live from the PowerToys panel:
-- **Images:** Convert to PNG / WebP / AVIF, GrabCut background removal, local AI upscaling (Spandrel/RealESRGAN), OCR, EXIF stripping, target-size WebP compression.
-- **Video:** NVIDIA NVENC transcoding (`h264_nvenc` / `hevc_nvenc` / `av1_nvenc`), lossless audio & subtitle extraction, GIF creation, 50 MB two-pass compression, 4×4 contact sheet.
-- **EPUB Books:** Extract/replace cover, edit metadata, validate ZIP/OPF/XML/spine, Ukrainian text audit, local OpenAI-compatible `epub-translator` handoff.
-- **Nested Archives:** Edit files inside nested ZIP/TAR/EPUB archives via Kate or Ark with automatic safe repacking, backup, and traversal/symlink protection.
-- **Any File:** Send to Telegram (with confirmation), copy SHA-256, share over ephemeral local HTTP + QR code, find duplicates.
-
-### Spatial Window Layouts (KWin)
-| Preset | Default Shortcut | Layout |
-|---|---|---|
-| **Layout Manager** | `Meta+Shift+L` | Save/restore named KWin layouts scaled proportionally to monitor geometry, auto-launching missing apps. |
-| **Everyday** | `Meta+Ctrl+1` | Waterfox (70%) + Telegram (30%) |
-| **Translation** | `Meta+Ctrl+2` | 4 browser windows in a 2×2 grid |
-| **Development** | `Meta+Ctrl+3` | Antigravity (60%) + Tern (40% top) + Dolphin (40% bottom) |
-| **Monitoring** | `Meta+Ctrl+4` | Konsole (50%) + `btop` (top-right) + `nvtop` (bottom-right) |
-
-### System Patches & Plasma 6 Tweaks (`Patches & Tweaks` tab)
-Reversible, user-scoped patches ideal for fresh Plasma 6 installations:
-- **Ark Universal Drag & Drop (KDE #408233)** ★ — Version-independent Qt6 interposer (`libpt-ark-dnd.so`) using Ark's public `org.kde.ark.DndExtract` API so dragging files from Ark into Chrome/Firefox/Telegram/Kate works across Ark updates.
-- **Klipper Image Persistence & 100-Item History** ★ — `SaveImages=true`, `KeepClipboardContents=true`, `NoEmptyClipboard=true`, `MaxClipItems=100`.
-- **Spectacle Instant Copy & Auto-Save** ★ — Copies screenshots straight to clipboard and saves silently.
-- **Dolphin Power-User Defaults** ★ — Open external folders in new tab, remember tabs, show full path.
-- **KWin Focus Stealing Prevention** ★ — `FocusStealingPreventionLevel=2` with live `KWin.reconfigure`.
-- **KWin Centered Window Placement** ★ — `Placement=Centered` with live `KWin.reconfigure`.
-- **Snappier Plasma Animations (2×)** *(optional)* — `AnimationDurationFactor=0.5` with live `--notify` & `KGlobalSettings.notifyChange`.
-- **Disable Wayland Middle-Click Paste** *(optional)* — `EnablePrimarySelection=false`.
+- **Copy text from anywhere** — press `Meta+Shift+T`, drag a box over a video, game, manga, or screenshot, and the text is already in your clipboard.
+- **Pin anything on top** — freeze a screenshot (`Meta+Shift+P`) or pin a **live PipeWire mirror** of part of another window (`Meta+Shift+M`) so you can watch a progress bar or GPU monitor without keeping a huge terminal open.
+- **Dropover-style Drag Shelf** — start dragging a file and shake the mouse horizontally (or press `Meta+Shift+D`) to collect files across folders, rename copies, convert images, or zip them, then drag everything out together.
+- **Drag files out of KDE Ark into any app** — built-in **version-independent fix for KDE Bug #408233**, so dragging from archives straight into Chrome, Firefox, Telegram, or Kate just works (and survives `ark` updates).
+- **Instant Quick Look & Dolphin superpowers** — press `Space` to preview EPUB, PDF, PSD, SVG, video, archives, code, Markdown, fonts, and 3D models; hover video thumbnails to scrub frames; press `Ctrl+V` in Dolphin to save clipboard images straight to PNG.
+- **Smart Clipboard & Telegram without compression** — draggable history of copied files, shell-quoted paths, TSV/CSV → Markdown tables, files → ZIP, and one shortcut (`Meta+Shift+G`) to paste a clipboard image into Telegram as an uncompressed file.
+- **Full-text search in KRunner (`Alt+Space`)** — search inside EPUB books, Markdown, HTML, FB2, and notes across folders you pick.
+- **One-click KWin workspace layouts** — snap apps into named multi-window layouts (`Meta+Ctrl+1…4`) with automatic app launching and monitor scaling.
+- **Native KDE UX** — Breeze **Light / Dark / Auto** themes (respecting your Plasma accent color), live **English / Українська** switching, responsive layout, and native Plasma tray integration.
 
 ---
 
-## Installation
+## Screenshots
 
-### Prerequisites
+| Dark Mode (Overview) | Light Mode (Overview) |
+|---|---|
+| ![Overview Dark](docs/screenshots/overview-dark.png) | ![Overview Light](docs/screenshots/overview-light.png) |
 
-**Arch Linux / EndeavourOS / CachyOS:**
+| Plasma 6 System Patches & Tweaks | Ukrainian UI & Dolphin Context Menus |
+|---|---|
+| ![Patches Dark](docs/screenshots/patches-dark.png) | ![Ukrainian Context Menu](docs/screenshots/context-menu-uk.png) |
+
+---
+
+## Quick Start
+
+### 1. Install dependencies
+
+<details open>
+<summary><strong>Arch Linux / EndeavourOS / CachyOS</strong></summary>
+
 ```bash
 sudo pacman -S --needed \
   cmake ninja gcc rsync desktop-file-utils \
@@ -96,7 +84,11 @@ sudo pacman -S --needed \
   python-pyqt6 pyside6 python-pillow python-lxml python-pygments
 ```
 
-**Fedora KDE:**
+</details>
+
+<details>
+<summary><strong>Fedora KDE</strong></summary>
+
 ```bash
 sudo dnf install \
   cmake ninja-build gcc-c++ rsync desktop-file-utils \
@@ -107,7 +99,9 @@ sudo dnf install \
   python3-pyqt6 python3-pyside6 python3-pillow python3-lxml python3-pygments
 ```
 
-### One-Command Install & Autostart
+</details>
+
+### 2. Build, install & start automatically
 
 ```bash
 git clone https://github.com/smyhlin/KDE-PowerToys.git
@@ -115,19 +109,95 @@ cd KDE-PowerToys
 ./install.sh
 ```
 
-- Pass `--no-patches` if you prefer to review and enable Plasma 6 system tweaks manually from the **Patches & Tweaks** tab.
-- Make sure `~/.local/bin` is in your `PATH`.
-- The installer builds all targets, deploys into `~/.local`, enables `powertoys-panel.service` (`systemd --user`), refreshes KRunner / KIO / icon caches, and starts the tray panel automatically.
+> **Tip:** `./install.sh` installs strictly into `~/.local`, sets up `powertoys-panel.service` (`systemd --user`) so it starts automatically on login, and applies the recommended Plasma 6 patches (including Ark Drag & Drop).
+> Want to review patches manually first? Run `./install.sh --no-patches`.
+> Make sure `~/.local/bin` is in your `PATH`.
 
-### Local Autodeploy During Development
+Click the **KDE PowerToys** icon in your Plasma system tray anytime to open the control center, toggle modules, customize shortcuts, or switch theme/language.
+
+---
+
+## What's Included
+
+### Screen & OCR
+- **Screen Text (OCR)** — select any region via Spectacle, recognize text locally with Tesseract (`ukr+eng+rus`), copy directly to clipboard.
+- **Pin Snapshot on Top** — float a screenshot or local image over all windows (`Ctrl+C` copy, `Esc` close).
+- **Live Screen Crop** — real-time Wayland PipeWire crop overlay via the standard ScreenCast portal (drag to move, scroll wheel to resize, `×` to stop).
+
+### Desktop Utilities
+- **Universal Drag Shelf** — floating `LayerShellQt` file pocket summoned by shortcut or horizontal mouse shake during a drag; rename copies, convert images, or pack into ZIP before dragging out.
+- **Smart Clipboard** — monitors copied files (`wl-paste --watch`), supports drag-out history, image → PNG file, shell-escaped paths, TSV/CSV → Markdown, and multi-file → ZIP clipboard.
+- **Telegram Image as Document** — puts an uncompressed local file URL on your clipboard and focuses Telegram (no auto-sending; you press `Ctrl+V`).
+- **Quick Look Preview** — standalone fast viewer for EPUB, PDF, PSD, SVG, video, archives, code, Markdown, fonts, and 3D models (`←`/`→` browse folder, `Space`/`Esc` close).
+- **Dolphin & Gwenview Hooks** — safe opt-in launchers (**Dolphin (PowerToys)** & **Gwenview (PowerToys)**) adding `Space` Quick Look (even mid-drag), `Ctrl+V` clipboard image → PNG, FFmpeg video hover scrubbing, and `Ctrl+Shift+O` OCR in Gwenview.
+- **Content Search & KRunner** — local full-text search across chosen folders (EPUB, HTML, FB2, Markdown, text) surfaced directly in KRunner (`Alt+Space`).
+
+<details>
+<summary><strong>Dolphin Smart Right-Click Menus (toggleable per category)</strong></summary>
+
+Right-click files in Dolphin to access any enabled submenu (originals are never overwritten):
+
+- **Images:** Convert to PNG / WebP / AVIF, GrabCut background removal, local AI upscaling (Spandrel / RealESRGAN via optional `PT_AI_DIR`), OCR, EXIF stripping, target-size WebP compression.
+- **Video:** NVIDIA NVENC transcoding (`h264_nvenc` / `hevc_nvenc` / `av1_nvenc`), lossless audio & subtitle extraction, GIF creation, 50 MB two-pass compression, 4×4 contact sheets.
+- **EPUB Books:** Extract or replace cover, edit metadata, validate ZIP/OPF/XML/spine, Ukrainian text audit, local OpenAI-compatible `epub-translator` handoff.
+- **Nested Archives:** Edit files inside nested ZIP/TAR/EPUB archives with Kate or Ark, automatic safe repacking, backups, and symlink/traversal protection.
+- **Any File:** Send via Telegram (with confirmation), copy SHA-256, share over ephemeral local HTTP + QR code, find duplicates.
+
+</details>
+
+---
+
+## Shortcuts Cheat-Sheet
+
+Every shortcut can be customized or cleared directly in the PowerToys panel:
+
+| Action | Default Shortcut |
+|---|---|
+| Screen Text (OCR) | `Meta+Shift+T` |
+| Pin Snapshot on Top | `Meta+Shift+P` |
+| Live Screen Crop | `Meta+Shift+M` |
+| Universal Drag Shelf | `Meta+Shift+D` *(or shake mouse while dragging)* |
+| Smart Clipboard | `Meta+Shift+V` |
+| Telegram Image as Document | `Meta+Shift+G` |
+| Quick Look Preview | `Meta+Shift+O` *(or `Space` in Dolphin PowerToys)* |
+| Content Search & KRunner | `Meta+Shift+F` *(or `Alt+Space` in KRunner)* |
+| Window Layout Manager | `Meta+Shift+L` |
+| Spatial Presets 1–4 (Everyday / Translation / Dev / Monitoring) | `Meta+Ctrl+1` … `Meta+Ctrl+4` |
+
+---
+
+## Plasma 6 Patches & Tweaks
+
+Open the **Patches & Tweaks** tab (or click **Apply Recommended**) to fix common fresh-install KDE Plasma 6 rough edges — every item is user-scoped and reversible with one switch:
+
+| Patch / Tweak | What It Fixes | Recommended |
+|---|---|:-:|
+| **Ark Universal Drag & Drop (KDE #408233)** | Version-independent Qt6 hook (`libpt-ark-dnd.so`) adding `text/uri-list` via Ark's public D-Bus `DndExtract` API — works in browsers, Telegram, Kate, and survives `ark` updates. | ★ |
+| **Klipper Image Persistence & 100 Items** | Saves copied images in clipboard history (`SaveImages=true`), prevents clearing on app exit, and raises history from 20 → 100. | ★ |
+| **Spectacle Instant Copy & Auto-Save** | Automatically copies screenshots to clipboard and saves silently without extra dialogs. | ★ |
+| **Dolphin Power-User Defaults** | Opens external folders in new tabs, remembers tabs, and displays the full path in the bar and titlebar. | ★ |
+| **KWin Focus Stealing Prevention** | Raises `FocusStealingPreventionLevel=2` and reloads KWin live so background windows don't hijack typing. | ★ |
+| **KWin Centered Window Placement** | Opens new windows neatly centered (`Placement=Centered`) with live reload. | ★ |
+| **Snappier Plasma Animations (2×)** | Sets `AnimationDurationFactor=0.5` with live `--notify` + `KGlobalSettings.notifyChange`. | Optional |
+| **Disable Wayland Middle-Click Paste** | Turns off accidental middle-click primary-selection paste (`EnablePrimarySelection=false`). | Optional |
+
+---
+
+<details>
+<summary><strong>Developing & Local Autodeploy</strong></summary>
+
+After making any code change, rebuild and hot-deploy to your live Plasma session in one command:
 
 ```bash
 cmake --build --preset desktop
 ```
 
-After any code edit, this rebuilds changed targets, validates binaries/Python scripts/`.desktop` files in a temporary staging directory, syncs changed files atomically into `~/.local`, reloads systemd/D-Bus/KBuildSycoca6, and restarts `powertoys-panel.service` only when files changed.
+This compiles changed targets, validates all binaries, Python scripts, and `.desktop` entries in a staging directory, syncs changes atomically into `~/.local`, refreshes systemd / D-Bus / icon / KBuildSycoca6 caches, and restarts `powertoys-panel.service` only when files changed. See [CONTRIBUTING.md](CONTRIBUTING.md) for the module contract.
 
-### Uninstall
+</details>
+
+<details>
+<summary><strong id="uninstall">Uninstall</strong></summary>
 
 ```bash
 ~/.local/bin/pt-patches --reset-all
@@ -144,6 +214,8 @@ rm -f ~/.local/bin/kde-powertoys ~/.local/bin/pt-* \
 rm -rf ~/.local/lib/pt-dolphin ~/.local/lib/pt-patches ~/.local/share/kde-powertoys
 systemctl --user daemon-reload && kbuildsycoca6
 ```
+
+</details>
 
 ---
 
