@@ -11,6 +11,7 @@
 #include <QPushButton>
 #include <QSettings>
 #include <QVBoxLayout>
+#include "../theme_i18n.h"
 
 static bool launch(QString program, QStringList paths)
 {
@@ -39,6 +40,7 @@ static bool launch(QString program, QStringList paths)
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
+    pt::applyTheme(app);
     auto paths = app.arguments().mid(1);
     if (paths.value(0) == "--dolphin" || paths.value(0) == "--gwenview") {
         const auto program = paths.takeFirst().mid(2);
@@ -46,12 +48,13 @@ int main(int argc, char **argv)
     }
 
     QWidget window;
-    window.setWindowTitle("Розширення Dolphin і Gwenview · KDE PowerToys");
+    window.setWindowTitle(pt::tr("Розширення Dolphin і Gwenview · KDE PowerToys",
+                                 "Dolphin & Gwenview Hooks · KDE PowerToys"));
     window.resize(620, 490);
-    const bool dark = window.palette().color(QPalette::Window).lightness() < 128;
+    const bool dark = pt::isDark(window.palette());
     const QColor border = dark ? QColor(255, 255, 255, 26) : QColor(0, 0, 0, 26);
     const QColor pill = dark ? QColor(255, 255, 255, 22) : QColor(0, 0, 0, 14);
-    const QColor cardBg = dark ? window.palette().color(QPalette::Base).lighter(114) : window.palette().color(QPalette::Base);
+    const QColor cardBg = dark ? window.palette().color(QPalette::Base).lighter(114) : QColor("#ffffff");
     window.setStyleSheet(QString(R"(
         QFrame#card { background: %1; border: 1px solid %2; border-radius: 10px; }
         QLabel#keycap { background: %3; border: 1px solid %2; border-radius: 5px; padding: 2px 8px; font-family: monospace; font-size: 11px; font-weight: 600; }
@@ -61,14 +64,16 @@ int main(int argc, char **argv)
     layout->setContentsMargins(20, 18, 20, 16);
     layout->setSpacing(12);
 
-    auto *title = new QLabel("Розширення Dolphin і Gwenview");
+    auto *title = new QLabel(pt::tr("Розширення Dolphin і Gwenview", "Dolphin & Gwenview Hooks"));
     auto tf = title->font();
     tf.setPointSize(15);
     tf.setBold(true);
     title->setFont(tf);
     layout->addWidget(title);
 
-    auto *help = new QLabel("Системні файли Dolphin та Gwenview не змінюються. Запускайте їх через кнопки нижче або пункти меню програм «Dolphin (PowerToys)» і «Gwenview (PowerToys)».");
+    auto *help = new QLabel(pt::tr(
+        "Системні файли Dolphin та Gwenview не змінюються. Запускайте їх через кнопки нижче або пункти меню програм «Dolphin (PowerToys)» і «Gwenview (PowerToys)».",
+        "System Dolphin and Gwenview binaries stay untouched. Launch them using the buttons below or via “Dolphin (PowerToys)” / “Gwenview (PowerToys)” in your app menu."));
     help->setWordWrap(true);
     layout->addWidget(help);
 
@@ -78,7 +83,7 @@ int main(int argc, char **argv)
     masterCard->setObjectName("card");
     auto *ml = new QHBoxLayout(masterCard);
     ml->setContentsMargins(14, 10, 14, 10);
-    auto *master = new QCheckBox("Увімкнути всі активні розширення");
+    auto *master = new QCheckBox(pt::tr("Увімкнути всі активні розширення", "Enable all active hooks"));
     auto mf = master->font();
     mf.setBold(true);
     master->setFont(mf);
@@ -120,16 +125,26 @@ int main(int argc, char **argv)
         });
     };
 
-    addOption("dolphin/preview", "Space", "Швидкий перегляд файлу (Quick Look)",
-              "Натисніть Пробіл над виділеним файлом у Dolphin для миттєвого перегляду.");
-    addOption("dolphin/drag", "Drag + Space", "Перегляд під час перетягування",
-              "Утримуйте файл мишею й натисніть Пробіл, щоб перевірити його перед скиданням.");
-    addOption("dolphin/paste", "Ctrl+V", "Автозбереження зображення як PNG",
-              "Якщо в буфері є зображення (скриншот), Ctrl+V у теці Dolphin одразу створить PNG-файл.");
-    addOption("dolphin/scrub", "Наведення", "Перемотування відео на мініатюрі",
-              "Проведіть курсором по відеофайлу в Dolphin — кадри попереднього перегляду змінюватимуться слідом за мишею.");
-    addOption("dolphin/ocr", "Ctrl+Shift+O", "Gwenview: розпізнати текст (OCR)",
-              "У Gwenview запускає виділення ділянки для миттєвого копіювання тексту з картинки.");
+    addOption("dolphin/preview", "Space",
+              pt::tr("Швидкий перегляд файлу (Quick Look)", "Quick Look on selected file"),
+              pt::tr("Натисніть Пробіл над виділеним файлом у Dolphin для миттєвого перегляду.",
+                     "Press Space on a selected file in Dolphin for instant preview."));
+    addOption("dolphin/drag", "Drag + Space",
+              pt::tr("Перегляд під час перетягування", "Preview while dragging"),
+              pt::tr("Утримуйте файл мишею й натисніть Пробіл, щоб перевірити його перед скиданням.",
+                     "Hold a file during drag and press Space to inspect it before dropping."));
+    addOption("dolphin/paste", "Ctrl+V",
+              pt::tr("Автозбереження зображення як PNG", "Auto-save pasted clipboard image as PNG"),
+              pt::tr("Якщо в буфері є зображення (скриншот), Ctrl+V у теці Dolphin одразу створить PNG-файл.",
+                     "When your clipboard holds an image, Ctrl+V in Dolphin saves a unique PNG immediately."));
+    addOption("dolphin/scrub", pt::tr("Наведення", "Hover"),
+              pt::tr("Перемотування відео на мініатюрі", "Video thumbnail hover scrubbing"),
+              pt::tr("Проведіть курсором по відеофайлу в Dolphin — кадри попереднього перегляду змінюватимуться слідом за мишею.",
+                     "Move the cursor horizontally over a video in Dolphin to scrub preview frames via FFmpeg."));
+    addOption("dolphin/ocr", "Ctrl+Shift+O",
+              pt::tr("Gwenview: розпізнати текст (OCR)", "Gwenview: Region OCR"),
+              pt::tr("У Gwenview запускає виділення ділянки для миттєвого копіювання тексту з картинки.",
+                     "Starts region OCR inside Gwenview to copy text straight from images."));
 
     layout->addWidget(listCard, 1);
 
@@ -143,8 +158,10 @@ int main(int argc, char **argv)
 
     auto *btnRow = new QHBoxLayout;
     btnRow->setSpacing(10);
-    auto *dBtn = new QPushButton(QIcon::fromTheme("system-file-manager"), "Відкрити Dolphin (PowerToys)");
-    auto *gBtn = new QPushButton(QIcon::fromTheme("gwenview"), "Відкрити Gwenview (PowerToys)");
+    auto *dBtn = new QPushButton(QIcon::fromTheme("system-file-manager"),
+                                 pt::tr("Відкрити Dolphin (PowerToys)", "Launch Dolphin (PowerToys)"));
+    auto *gBtn = new QPushButton(QIcon::fromTheme("gwenview"),
+                                 pt::tr("Відкрити Gwenview (PowerToys)", "Launch Gwenview (PowerToys)"));
     for (auto *b : {dBtn, gBtn}) {
         b->setMinimumHeight(38);
         b->setCursor(Qt::PointingHandCursor);

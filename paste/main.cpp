@@ -1,5 +1,6 @@
 #include <KDBusService>
 #include <QtWidgets>
+#include "../theme_i18n.h"
 
 namespace {
 QList<QUrl> localUrls(const QByteArray &data)
@@ -221,7 +222,7 @@ class Paste : public QWidget {
 public:
     Paste()
     {
-        setWindowTitle("Розумний буфер обміну · KDE PowerToys");
+        setWindowTitle(pt::tr("Розумний буфер обміну · KDE PowerToys", "Smart Clipboard · KDE PowerToys"));
         resize(760, 520);
 
         auto *layout = new QVBoxLayout(this);
@@ -232,23 +233,25 @@ public:
         auto *hdr = new QHBoxLayout;
         auto *titleCol = new QVBoxLayout;
         titleCol->setSpacing(2);
-        auto *title = new QLabel("Розумний буфер обміну");
+        auto *title = new QLabel(pt::tr("Розумний буфер обміну", "Smart Clipboard"));
         auto tf = title->font();
         tf.setPointSize(14);
         tf.setBold(true);
         title->setFont(tf);
-        auto *sub = new QLabel("Перетягуйте файли з історії в інші програми або конвертуйте вміст буфера в один клік.");
+        auto *sub = new QLabel(pt::tr("Перетягуйте файли з історії в інші програми або конвертуйте вміст буфера в один клік.",
+                                      "Drag files from history into other apps or convert clipboard content in one click."));
         sub->setWordWrap(true);
         titleCol->addWidget(title);
         titleCol->addWidget(sub);
         hdr->addLayout(titleCol, 1);
-        auto *clearBtn = new QPushButton(QIcon::fromTheme("edit-clear-history"), "Очистити історію");
+        auto *clearBtn = new QPushButton(QIcon::fromTheme("edit-clear-history"),
+                                         pt::tr("Очистити історію", "Clear History"));
         clearBtn->setCursor(Qt::PointingHandCursor);
         connect(clearBtn, &QPushButton::clicked, this, [this] {
             files.clear();
             latest.clear();
             syncHistoryView();
-            status.setText("Історію файлів очищено.");
+            status.setText(pt::tr("Історію файлів очищено.", "File history cleared."));
         });
         hdr->addWidget(clearBtn, 0, Qt::AlignTop);
         layout->addLayout(hdr);
@@ -261,7 +264,8 @@ public:
         auto *eIcon = new QLabel;
         eIcon->setAlignment(Qt::AlignCenter);
         eIcon->setPixmap(QIcon::fromTheme("edit-paste").pixmap(32, 32));
-        auto *eText = new QLabel("<b>Історія скопійованих файлів порожня</b><br>Скопіюйте файли в Dolphin (Ctrl+C) — вони автоматично з'являться тут.");
+        auto *eText = new QLabel(pt::tr("<b>Історія скопійованих файлів порожня</b><br>Скопіюйте файли в Dolphin (Ctrl+C) — вони автоматично з'являться тут.",
+                                        "<b>Copied file history is empty</b><br>Copy files in Dolphin (Ctrl+C) and they will appear here automatically."));
         eText->setAlignment(Qt::AlignCenter);
         eText->setWordWrap(true);
         el->addWidget(eIcon);
@@ -289,49 +293,57 @@ public:
         auto *groupsRow = new QHBoxLayout;
         groupsRow->setSpacing(10);
 
-        auto *filesBox = new QGroupBox("Файли з історії");
+        auto *filesBox = new QGroupBox(pt::tr("Файли з історії", "Files from History"));
         auto *fl = new QVBoxLayout(filesBox);
-        fl->addWidget(makeBtn("edit-copy", "Копіювати вибрані файли",
-                              "Покласти вибрані файли назад у буфер обміну", [this] { publish(selected()); }));
-        fl->addWidget(makeBtn("utilities-terminal", "Шляхи для термінала",
-                              "Скопіювати екрановані абсолютні шляхи для bash/zsh", [this] {
+        fl->addWidget(makeBtn("edit-copy", pt::tr("Копіювати вибрані файли", "Copy Selected Files"),
+                              pt::tr("Покласти вибрані файли назад у буфер обміну", "Put selected files back on clipboard"),
+                              [this] { publish(selected()); }));
+        fl->addWidget(makeBtn("utilities-terminal", pt::tr("Шляхи для термінала", "Shell-Quoted Paths"),
+                              pt::tr("Скопіювати екрановані абсолютні шляхи для bash/zsh", "Copy shell-escaped absolute paths"), [this] {
             QStringList paths;
             for (const auto &url : selected()) paths << "'" + url.toLocalFile().replace("'", "'\\''") + "'";
-            if (paths.isEmpty()) return error("Спершу оберіть файли в історії.");
+            if (paths.isEmpty()) return error(pt::tr("Спершу оберіть файли в історії.", "Select files in history first."));
             QApplication::clipboard()->setText(paths.join(' '));
-            status.setText("Екрановані шляхи скопійовано для термінала.");
+            status.setText(pt::tr("Екрановані шляхи скопійовано для термінала.", "Shell paths copied."));
         }));
-        fl->addWidget(makeBtn("application-zip", "Запакувати у ZIP → буфер",
-                              "Створити тимчасовий ZIP з вибраних файлів і скопіювати його", [this] { zip(); }));
+        fl->addWidget(makeBtn("application-zip", pt::tr("Запакувати у ZIP → буфер", "Pack Files → ZIP Clipboard"),
+                              pt::tr("Створити тимчасовий ZIP з вибраних файлів і скопіювати його", "Create a temporary ZIP and copy it"),
+                              [this] { zip(); }));
         groupsRow->addWidget(filesBox, 1);
 
-        auto *convBox = new QGroupBox("Конвертація буфера");
+        auto *convBox = new QGroupBox(pt::tr("Конвертація буфера", "Clipboard Conversion"));
         auto *cl = new QVBoxLayout(convBox);
-        cl->addWidget(makeBtn("image-png", "Зображення з буфера → файл PNG",
-                              "Перетворити скриншот або скопійовану картинку на локальний файл PNG у буфері", [this] { image({}, false); }));
-        cl->addWidget(makeBtn("image-x-generic", "WebP / вибране фото → PNG",
-                              "Конвертувати вибране зображення (наприклад WebP) у сумісний PNG-файл", [this] { image(selected(), false); }));
-        cl->addWidget(makeBtn("text-markdown", "Таблиця TSV/CSV → Markdown",
-                              "Перетворити таблицю з буфера на Markdown-таблицю", [this] {
+        cl->addWidget(makeBtn("image-png", pt::tr("Зображення з буфера → файл PNG", "Clipboard Image → PNG File"),
+                              pt::tr("Перетворити скриншот або скопійовану картинку на локальний файл PNG у буфері", "Convert clipboard bitmap to a local PNG file"),
+                              [this] { image({}, false); }));
+        cl->addWidget(makeBtn("image-x-generic", pt::tr("WebP / вибране фото → PNG", "Selected Image / WebP → PNG"),
+                              pt::tr("Конвертувати вибране зображення (наприклад WebP) у сумісний PNG-файл", "Convert selected image (e.g. WebP) to PNG"),
+                              [this] { image(selected(), false); }));
+        cl->addWidget(makeBtn("text-markdown", pt::tr("Таблиця TSV/CSV → Markdown", "TSV/CSV Table → Markdown"),
+                              pt::tr("Перетворити таблицю з буфера на Markdown-таблицю", "Convert clipboard table into Markdown"), [this] {
             auto *clip = QApplication::clipboard();
             const auto table = markdown(clip->text());
-            if (table.isEmpty()) return error("Скопіюйте таблицю TSV або CSV з однаковою кількістю стовпців.");
+            if (table.isEmpty()) return error(pt::tr("Скопіюйте таблицю TSV або CSV з однаковою кількістю стовпців.",
+                                                     "Copy a rectangular TSV or CSV table first."));
             clip->setText(table);
-            status.setText("Таблицю Markdown скопійовано у буфер.");
+            status.setText(pt::tr("Таблицю Markdown скопійовано у буфер.", "Markdown table copied."));
         }));
         groupsRow->addWidget(convBox, 1);
 
         layout->addLayout(groupsRow);
 
-        // Prominent Telegram action
-        auto *tgBtn = makeBtn("telegram", "Telegram: підготувати зображення як файл без стиснення",
-                              "Кладе локальний файл у буфер і переводить фокус у Telegram (вставте через Ctrl+V)",
+        auto *tgBtn = makeBtn("telegram",
+                              pt::tr("Telegram: підготувати зображення як файл без стиснення",
+                                     "Telegram: Prepare Image as Uncompressed File"),
+                              pt::tr("Кладе локальний файл у буфер і переводить фокус у Telegram (вставте через Ctrl+V)",
+                                     "Copies a local file URL and focuses Telegram (press Ctrl+V to send)"),
                               [this] { image(files.selectedItems().isEmpty() ? QList<QUrl>{} : selected(), true); });
         layout->addWidget(tgBtn);
 
         status.setTextFormat(Qt::PlainText);
         status.setWordWrap(true);
-        status.setText("Підказка: для Telegram автонадсилання вимкнено — вставте підготовлений файл через Ctrl+V.");
+        status.setText(pt::tr("Підказка: для Telegram автонадсилання вимкнено — вставте підготовлений файл через Ctrl+V.",
+                              "Tip: auto-sending is disabled — paste the prepared file into Telegram with Ctrl+V."));
         layout->addWidget(&status);
 
         connect(&archive, &QProcess::finished, this, [this](int code, QProcess::ExitStatus state) {
@@ -397,6 +409,7 @@ public:
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
+    pt::applyTheme(app);
     app.setOrganizationDomain("kde-powertoys.local");
     KDBusService service(KDBusService::Unique);
     if (app.arguments().contains("--quit")) return 0;

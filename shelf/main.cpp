@@ -3,6 +3,7 @@
 #include <QtConcurrentRun>
 #include <KZip>
 #include <LayerShellQt/Window>
+#include "../theme_i18n.h"
 
 using Layer = LayerShellQt::Window;
 constexpr auto service = "local.kdePowerToys.Shelf";
@@ -221,13 +222,13 @@ class Shelf : public QWidget {
     }
 public:
     Shelf() : QWidget(nullptr, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint) {
-        setWindowTitle("Кишеня для файлів · KDE PowerToys");
+        setWindowTitle(pt::tr("Кишеня для файлів · KDE PowerToys", "Drag Shelf · KDE PowerToys"));
         setAttribute(Qt::WA_TranslucentBackground);
         setAcceptDrops(true);
         setFixedSize(520, 360);
 
-        const bool dark = palette().color(QPalette::Window).lightness() < 128;
-        const QColor bg = dark ? palette().color(QPalette::Window) : palette().color(QPalette::Base);
+        const bool dark = pt::isDark(palette());
+        const QColor bg = dark ? palette().color(QPalette::Window) : QColor("#fcfcfc");
         const QColor border = dark ? QColor(255, 255, 255, 36) : QColor(0, 0, 0, 36);
         const QColor subtle = dark ? QColor(255, 255, 255, 18) : QColor(0, 0, 0, 12);
         panel->setObjectName("shelfPanel");
@@ -266,8 +267,8 @@ public:
         auto *ic = new QLabel;
         ic->setPixmap(QIcon::fromTheme("folder-open").pixmap(20, 20));
         header->addWidget(ic);
-        auto *title = new QLabel("<b>Кишеня для файлів</b>");
-        title->setToolTip("Перетягніть за заголовок, щоб перемістити вікно");
+        auto *title = new QLabel("<b>" + pt::tr("Кишеня для файлів", "Drag Shelf") + "</b>");
+        title->setToolTip(pt::tr("Перетягніть за заголовок, щоб перемістити вікно", "Drag header to move shelf"));
         header->addWidget(title);
         counterBadge->setObjectName("countPill");
         header->addWidget(counterBadge);
@@ -281,11 +282,11 @@ public:
             connect(b, &QPushButton::clicked, this, fn);
             return b;
         };
-        button(header, "list-add", "Додати…", "Вибрати файли через діалог",
-               [this]{ add(QFileDialog::getOpenFileNames(this, "Додати файли")); });
+        button(header, "list-add", pt::tr("Додати…", "Add…"), pt::tr("Вибрати файли через діалог", "Pick files"),
+               [this]{ add(QFileDialog::getOpenFileNames(this, pt::tr("Додати файли", "Add Files"))); });
         auto *closeBtn = new QToolButton;
         closeBtn->setIcon(QIcon::fromTheme("window-close"));
-        closeBtn->setToolTip("Сховати полицю (Esc)");
+        closeBtn->setToolTip(pt::tr("Сховати полицю (Esc)", "Hide shelf (Esc)"));
         closeBtn->setAutoRaise(true);
         closeBtn->setCursor(Qt::PointingHandCursor);
         connect(closeBtn, &QToolButton::clicked, this, &QWidget::close);
@@ -301,9 +302,10 @@ public:
         auto *eIcon = new QLabel;
         eIcon->setAlignment(Qt::AlignCenter);
         eIcon->setPixmap(QIcon::fromTheme("document-import").pixmap(34, 34));
-        auto *eTitle = new QLabel("<b>Перетягніть файли сюди</b>");
+        auto *eTitle = new QLabel("<b>" + pt::tr("Перетягніть файли сюди", "Drop files here") + "</b>");
         eTitle->setAlignment(Qt::AlignCenter);
-        auto *eHint = new QLabel("З Dolphin, Ark чи браузера. Потім виділіть файли\nі перетягніть усі разом у потрібну програму.");
+        auto *eHint = new QLabel(pt::tr("З Dolphin, Ark чи браузера. Потім виділіть файли\nі перетягніть усі разом у потрібну програму.",
+                                        "From Dolphin, Ark, or a browser. Then select items\nand drag them all together into any target app."));
         eHint->setAlignment(Qt::AlignCenter);
         eHint->setWordWrap(true);
         el->addWidget(eIcon);
@@ -317,9 +319,11 @@ public:
         // Action bar
         auto *row = new QHBoxLayout;
         row->setSpacing(6);
-        auto *rename = button(row, "edit-rename", "Ім’я копії…", "Створити копію з іншою назвою перед перетягуванням", [this]{ transform({}); });
-        auto *convert = new QPushButton(QIcon::fromTheme("image-x-generic"), "Конвертувати");
-        convert->setToolTip("Конвертувати виділені зображення у копії іншого формату");
+        auto *rename = button(row, "edit-rename", pt::tr("Ім’я копії…", "Rename Copy…"),
+                              pt::tr("Створити копію з іншою назвою перед перетягуванням", "Create a renamed staged copy"),
+                              [this]{ transform({}); });
+        auto *convert = new QPushButton(QIcon::fromTheme("image-x-generic"), pt::tr("Конвертувати", "Convert"));
+        convert->setToolTip(pt::tr("Конвертувати виділені зображення у копії іншого формату", "Convert selected images"));
         convert->setCursor(Qt::PointingHandCursor);
         auto *menu = new QMenu(convert);
         for (QByteArray format : {QByteArray("png"), QByteArray("jpg"), QByteArray("webp"), QByteArray("bmp")})
@@ -327,14 +331,18 @@ public:
                 menu->addAction(QString::fromLatin1(format.toUpper()), [this, format]{ transform(format); });
         convert->setMenu(menu);
         row->addWidget(convert);
-        auto *zip = button(row, "application-zip", "У ZIP", "Запакувати виділені файли в один архів ZIP", [this]{ transform("zip"); });
+        auto *zip = button(row, "application-zip", pt::tr("У ZIP", "Zip"),
+                           pt::tr("Запакувати виділені файли в один архів ZIP", "Pack selected files into a ZIP"),
+                           [this]{ transform("zip"); });
         row->addStretch();
-        auto *remove = button(row, "list-remove", "Прибрати", "Прибрати виділені з полиці (Delete)", [this]{
+        auto *remove = button(row, "list-remove", pt::tr("Прибрати", "Remove"),
+                              pt::tr("Прибрати виділені з полиці (Delete)", "Remove selected (Delete)"), [this]{
             qDeleteAll(files->selectedItems());
             syncEmptyState();
         });
         remove->setShortcut(QKeySequence::Delete);
-        button(row, "edit-clear-list", "Очистити", "Очистити полицю", [this]{
+        button(row, "edit-clear-list", pt::tr("Очистити", "Clear"),
+               pt::tr("Очистити полицю", "Clear shelf"), [this]{
             files->clear();
             syncEmptyState();
         });
@@ -352,8 +360,10 @@ public:
             rename->setEnabled(n == 1);
             for (auto *b : {convert, zip, remove}) b->setEnabled(n > 0);
             syncEmptyState();
-            status->setText(n ? QString("Виділено: %1 · Потягніть зі списку в інше вікно (оригінали не змінюються)").arg(n)
-                              : "Кидайте файли з різних вікон — оригінали залишаються на місці.");
+            status->setText(n ? pt::tr("Виділено: %1 · Потягніть зі списку в інше вікно (оригінали не змінюються)",
+                                       "Selected: %1 · Drag out to any app (originals stay untouched)").arg(n)
+                              : pt::tr("Кидайте файли з різних вікон — оригінали залишаються на місці.",
+                                       "Drop files from any window — originals remain untouched."));
         };
         connect(files, &QListWidget::itemSelectionChanged, this, update);
         update();
@@ -409,6 +419,7 @@ public slots:
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
+    pt::applyTheme(app);
     app.setQuitOnLastWindowClosed(false);
     auto args = app.arguments().mid(1);
     auto bus = QDBusConnection::sessionBus();

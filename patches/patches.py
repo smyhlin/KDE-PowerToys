@@ -2,14 +2,13 @@
 import argparse
 import json
 import os
-import shutil
 import stat
 import subprocess
 import sys
 from pathlib import Path
 
-from PyQt6.QtCore import QSettings, Qt
-from PyQt6.QtGui import QIcon
+from PyQt6.QtCore import QLocale, QSettings, Qt
+from PyQt6.QtGui import QColor, QIcon, QPalette
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QMessageBox,
     QPushButton, QScrollArea, QVBoxLayout, QWidget,
@@ -25,75 +24,147 @@ MARKER = '# Managed by KDE PowerToys (ark_dnd)'
 PATCHES = [
     {
         'id': 'ark_dnd',
-        'name': 'Ark: універсальний Drag & Drop (KDE #408233)',
-        'badge': 'Патч Ark',
         'icon': 'ark',
         'recommended': True,
-        'summary': 'Дозволяє перетягувати файли з архівів Ark напряму в браузери, Telegram, Kate та будь-які інші програми.',
-        'detail': 'Версійно-незалежний Qt6-хук (libpt-ark-dnd.so): використовує власний D-Bus API Ark і не ламається після оновлень пакета ark.',
+        'badge': {'uk': 'Патч Ark', 'en': 'Ark Patch'},
+        'name': {
+            'uk': 'Ark: універсальний Drag & Drop (KDE #408233)',
+            'en': 'Ark: Universal Drag & Drop (KDE #408233)',
+        },
+        'summary': {
+            'uk': 'Дозволяє перетягувати файли з архівів Ark напряму в браузери, Telegram, Kate та будь-які інші програми.',
+            'en': 'Drag files directly from Ark archives into browsers, Telegram, Kate, and any app accepting standard file drops.',
+        },
+        'detail': {
+            'uk': 'Версійно-незалежний Qt6-хук (libpt-ark-dnd.so): використовує публічний D-Bus API Ark і не ламається після оновлень пакета ark.',
+            'en': 'Version-independent Qt6 hook (libpt-ark-dnd.so): invokes Ark’s public D-Bus API and survives future ark updates.',
+        },
     },
     {
         'id': 'klipper_images',
-        'name': 'Klipper: збереження зображень і 100 записів історії',
-        'badge': 'Klipper',
         'icon': 'klipper',
         'recommended': True,
-        'summary': 'Вмикає збереження скопійованих зображень в історії буфера Plasma та розширює ліміт із 20 до 100 записів.',
-        'detail': 'Також забороняє очищення буфера після закриття програми-джерела (klipperrc: SaveImages=true, MaxClipItems=100, NoEmptyClipboard=true).',
+        'badge': {'uk': 'Klipper', 'en': 'Klipper'},
+        'name': {
+            'uk': 'Klipper: збереження зображень і 100 записів історії',
+            'en': 'Klipper: Save Images & 100-Item History',
+        },
+        'summary': {
+            'uk': 'Вмикає збереження скопійованих зображень в історії буфера Plasma та розширює ліміт із 20 до 100 записів.',
+            'en': 'Enables storing copied images in Plasma’s clipboard history and raises the history cap from 20 to 100 items.',
+        },
+        'detail': {
+            'uk': 'Також забороняє очищення буфера після закриття програми-джерела (klipperrc: SaveImages=true, MaxClipItems=100, NoEmptyClipboard=true).',
+            'en': 'Also prevents clearing the clipboard when source apps exit (klipperrc: SaveImages=true, MaxClipItems=100, NoEmptyClipboard=true).',
+        },
     },
     {
         'id': 'spectacle_instant',
-        'name': 'Spectacle: миттєве копіювання і тихе автозбереження',
-        'badge': 'Spectacle',
         'icon': 'spectacle',
         'recommended': True,
-        'summary': 'Після створення скриншота зображення автоматично копіюється в буфер обміну та зберігається без зайвих діалогів.',
-        'detail': 'Налаштовує spectaclerc: clipboardGroup=PostScreenshotCopyImage, autoSaveImage=true, quitAfterSaveCopyExport=true.',
+        'badge': {'uk': 'Spectacle', 'en': 'Spectacle'},
+        'name': {
+            'uk': 'Spectacle: миттєве копіювання і тихе автозбереження',
+            'en': 'Spectacle: Instant Copy & Silent Auto-Save',
+        },
+        'summary': {
+            'uk': 'Після створення скриншота зображення автоматично копіюється в буфер обміну та зберігається без зайвих діалогів.',
+            'en': 'Automatically copies screenshots to clipboard and saves them silently without extra dialogs.',
+        },
+        'detail': {
+            'uk': 'Налаштовує spectaclerc: clipboardGroup=PostScreenshotCopyImage, autoSaveImage=true, quitAfterSaveCopyExport=true.',
+            'en': 'Configures spectaclerc: clipboardGroup=PostScreenshotCopyImage, autoSaveImage=true, quitAfterSaveCopyExport=true.',
+        },
     },
     {
         'id': 'dolphin_power',
-        'name': 'Dolphin: вкладки для зовнішніх тек і повний шлях',
-        'badge': 'Dolphin',
         'icon': 'system-file-manager',
         'recommended': True,
-        'summary': 'Зовнішні запити на відкриття теки відкриваються в новій вкладці, вкладки запам’ятовуються, а в заголовку й рядку видно повний шлях.',
-        'detail': 'Налаштовує dolphinrc: OpenExternallyCalledFolderInNewTab=true, RememberOpenedTabs=true, ShowFullPath=true, ShowFullPathInTitlebar=true.',
+        'badge': {'uk': 'Dolphin', 'en': 'Dolphin'},
+        'name': {
+            'uk': 'Dolphin: вкладки для зовнішніх тек і повний шлях',
+            'en': 'Dolphin: Open External Folders in Tabs & Full Path',
+        },
+        'summary': {
+            'uk': 'Зовнішні запити на відкриття теки відкриваються в новій вкладці, вкладки запам’ятовуються, а в заголовку й рядку видно повний шлях.',
+            'en': 'Opens externally requested folders in a new tab, remembers open tabs, and shows the full path in the bar and titlebar.',
+        },
+        'detail': {
+            'uk': 'Налаштовує dolphinrc: OpenExternallyCalledFolderInNewTab=true, RememberOpenedTabs=true, ShowFullPath=true, ShowFullPathInTitlebar=true.',
+            'en': 'Configures dolphinrc: OpenExternallyCalledFolderInNewTab=true, RememberOpenedTabs=true, ShowFullPath=true, ShowFullPathInTitlebar=true.',
+        },
     },
     {
         'id': 'kwin_focus',
-        'name': 'KWin: захист від «крадіжки фокусу»',
-        'badge': 'KWin',
         'icon': 'preferences-system-windows',
         'recommended': True,
-        'summary': 'Підвищує захист від перехоплення фокусу, щоб фонові вікна не заважали, коли ви друкуєте.',
-        'detail': 'Записує FocusStealingPreventionLevel=2 у kwinrc і миттєво перезавантажує конфігурацію KWin.',
+        'badge': {'uk': 'KWin', 'en': 'KWin'},
+        'name': {
+            'uk': 'KWin: захист від «крадіжки фокусу»',
+            'en': 'KWin: Focus Stealing Prevention',
+        },
+        'summary': {
+            'uk': 'Підвищує захист від перехоплення фокусу, щоб фонові вікна не заважали, коли ви друкуєте.',
+            'en': 'Strengthens focus-stealing prevention so background apps and popups stop interrupting while you type.',
+        },
+        'detail': {
+            'uk': 'Записує FocusStealingPreventionLevel=2 у kwinrc і миттєво перезавантажує конфігурацію KWin.',
+            'en': 'Sets FocusStealingPreventionLevel=2 in kwinrc and reloads KWin immediately.',
+        },
     },
     {
         'id': 'kwin_center',
-        'name': 'KWin: нові вікна по центру екрана',
-        'badge': 'KWin',
         'icon': 'window-new',
         'recommended': True,
-        'summary': 'Відкриває нові вікна акуратно по центру активного монітора замість випадкового кута.',
-        'detail': 'Записує Placement=Centered у kwinrc [Windows] і миттєво застосовує через KWin.reconfigure.',
+        'badge': {'uk': 'KWin', 'en': 'KWin'},
+        'name': {
+            'uk': 'KWin: нові вікна по центру екрана',
+            'en': 'KWin: Center New Windows',
+        },
+        'summary': {
+            'uk': 'Відкриває нові вікна акуратно по центру активного монітора замість випадкового кута.',
+            'en': 'Places newly opened windows neatly centered on the active monitor instead of a random corner.',
+        },
+        'detail': {
+            'uk': 'Записує Placement=Centered у kwinrc [Windows] і миттєво застосовує через KWin.reconfigure.',
+            'en': 'Sets Placement=Centered in kwinrc [Windows] and applies live via KWin.reconfigure.',
+        },
     },
     {
         'id': 'kwin_snappy',
-        'name': 'Plasma: швидші анімації інтерфейсу (×2)',
-        'badge': 'Plasma',
         'icon': 'preferences-desktop-effects',
         'recommended': False,
-        'summary': 'Прискорює анімації вікон, меню та Plasma вдвічі — інтерфейс відчувається чуйнішим без втрати плавності.',
-        'detail': 'Записує AnimationDurationFactor=0.5 у kdeglobals [KDE] з --notify, надсилає KGlobalSettings.notifyChange і оновлює KWin.',
+        'badge': {'uk': 'Plasma', 'en': 'Plasma'},
+        'name': {
+            'uk': 'Plasma: швидші анімації інтерфейсу (×2)',
+            'en': 'Plasma: Snappier Animations (2×)',
+        },
+        'summary': {
+            'uk': 'Прискорює анімації вікон, меню та Plasma вдвічі — інтерфейс відчувається чуйнішим без втрати плавності.',
+            'en': 'Makes window, menu, and Plasma animations twice as fast for a snappier feel while staying smooth.',
+        },
+        'detail': {
+            'uk': 'Записує AnimationDurationFactor=0.5 у kdeglobals [KDE] з --notify, надсилає KGlobalSettings.notifyChange і оновлює KWin.',
+            'en': 'Sets AnimationDurationFactor=0.5 in kdeglobals [KDE] with --notify, broadcasts KGlobalSettings.notifyChange, and reconfigures KWin.',
+        },
     },
     {
         'id': 'wayland_no_midpaste',
-        'name': 'Wayland: вимкнути вставку середньою кнопкою миші',
-        'badge': 'Wayland',
         'icon': 'input-mouse',
         'recommended': False,
-        'summary': 'Прибирає випадкову вставку виділеного тексту при натисканні на коліщатко миші під час прокрутки.',
-        'detail': 'Записує EnablePrimarySelection=false у kwinrc [Wayland] і оновлює KWin.',
+        'badge': {'uk': 'Wayland', 'en': 'Wayland'},
+        'name': {
+            'uk': 'Wayland: вимкнути вставку середньою кнопкою миші',
+            'en': 'Wayland: Disable Middle-Click Paste',
+        },
+        'summary': {
+            'uk': 'Прибирає випадкову вставку виділеного тексту при натисканні на коліщатко миші під час прокрутки.',
+            'en': 'Prevents accidental primary-selection pasting when clicking the scroll wheel.',
+        },
+        'detail': {
+            'uk': 'Записує EnablePrimarySelection=false у kwinrc [Wayland] і оновлює KWin.',
+            'en': 'Sets EnablePrimarySelection=false in kwinrc [Wayland] and reloads KWin.',
+        },
     },
 ]
 
@@ -158,6 +229,20 @@ KCONFIG_SPECS = {
 }
 
 
+def resolve_lang(override=None):
+    if override in ('uk', 'en'):
+        return override
+    settings = QSettings('KDEPowerToys', 'kde-powertoys')
+    pref = str(settings.value('ui/lang', 'auto')).lower()
+    if pref in ('uk', 'en'):
+        return pref
+    return 'uk' if QLocale.system().language() == QLocale.Language.Ukrainian else 'en'
+
+
+def tr(lang, uk, en):
+    return uk if lang == 'uk' else en
+
+
 def kread(file_name, group, key, default=''):
     res = subprocess.run(
         ['kreadconfig6', '--file', file_name, '--group', group, '--key', key, '--default', default],
@@ -204,7 +289,7 @@ def apply_ark_dnd(enable):
     settings.sync()
     if enable:
         if not ARK_LIB.is_file():
-            raise RuntimeError(f'Бібліотеку не знайдено: {ARK_LIB}')
+            raise RuntimeError(f'Missing library: {ARK_LIB}')
         ARK_BIN.parent.mkdir(parents=True, exist_ok=True)
         script = (
             '#!/bin/sh\n'
@@ -229,7 +314,6 @@ def apply_ark_dnd(enable):
             ARK_DESKTOP.write_text('\n'.join(lines) + '\n')
             subprocess.run(['kbuildsycoca6'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     else:
-        # Leave wrapper cleanly delegating to /usr/bin/ark (or remove if managed by us)
         if ARK_BIN.is_file() and MARKER in ARK_BIN.read_text(errors='ignore'):
             ARK_BIN.unlink(missing_ok=True)
             if ARK_DESKTOP.is_file() and str(ARK_BIN) in ARK_DESKTOP.read_text(errors='ignore'):
@@ -255,19 +339,58 @@ def set_patch(patch_id, enable):
     reload_subsystem(spec['reload'])
 
 
-def all_statuses():
+def all_statuses(lang):
     result = []
     for p in PATCHES:
-        item = dict(p)
-        item['applied'] = is_applied(p['id'])
-        result.append(item)
+        result.append({
+            'id': p['id'],
+            'icon': p['icon'],
+            'recommended': p['recommended'],
+            'badge': p['badge'][lang],
+            'name': p['name'][lang],
+            'summary': p['summary'][lang],
+            'detail': p['detail'][lang],
+            'applied': is_applied(p['id']),
+        })
     return result
 
 
+def apply_saved_theme(app):
+    mode = str(QSettings('KDEPowerToys', 'kde-powertoys').value('ui/theme', 'auto')).lower()
+    if mode not in ('dark', 'light'):
+        return
+    p = QPalette()
+    accent = app.palette().color(QPalette.ColorRole.Highlight)
+    if not accent.isValid():
+        accent = QColor('#3daee9')
+    accent_text = QColor('#232629') if accent.lightness() > 165 else QColor('#fcfcfc')
+    if mode == 'dark':
+        colors = {
+            QPalette.ColorRole.Window: '#232629', QPalette.ColorRole.WindowText: '#eff0f1',
+            QPalette.ColorRole.Base: '#1b1e20', QPalette.ColorRole.AlternateBase: '#2a2e32',
+            QPalette.ColorRole.Text: '#eff0f1', QPalette.ColorRole.Button: '#31363b',
+            QPalette.ColorRole.ButtonText: '#eff0f1', QPalette.ColorRole.Mid: '#4d545b',
+        }
+    else:
+        colors = {
+            QPalette.ColorRole.Window: '#eff0f1', QPalette.ColorRole.WindowText: '#232629',
+            QPalette.ColorRole.Base: '#fcfcfc', QPalette.ColorRole.AlternateBase: '#f5f6f7',
+            QPalette.ColorRole.Text: '#232629', QPalette.ColorRole.Button: '#eff0f1',
+            QPalette.ColorRole.ButtonText: '#232629', QPalette.ColorRole.Mid: '#bdc3c7',
+        }
+    for role, hx in colors.items():
+        p.setColor(role, QColor(hx))
+    p.setColor(QPalette.ColorRole.Highlight, accent)
+    p.setColor(QPalette.ColorRole.HighlightedText, accent_text)
+    app.setPalette(p)
+
+
 class PatchesWindow(QWidget):
-    def __init__(self):
+    def __init__(self, lang):
         super().__init__()
-        self.setWindowTitle('Системні патчі та твіки Plasma 6 · KDE PowerToys')
+        self.lang = lang
+        self.setWindowTitle(tr(lang, 'Системні патчі та твіки Plasma 6 · KDE PowerToys',
+                               'Plasma 6 System Patches & Tweaks · KDE PowerToys'))
         self.resize(740, 620)
         self.boxes = {}
 
@@ -275,24 +398,25 @@ class PatchesWindow(QWidget):
         root.setContentsMargins(18, 16, 18, 14)
         root.setSpacing(12)
 
-        title = QLabel('Системні патчі та твіки Plasma 6')
+        title = QLabel(tr(lang, 'Системні патчі та твіки Plasma 6', 'Plasma 6 System Patches & Tweaks'))
         tf = title.font()
         tf.setPointSize(15)
-        tf.setBold(true := True)
+        tf.setBold(True)
         title.setFont(tf)
         root.addWidget(title)
 
-        sub = QLabel(
-            'Усі зміни зберігаються лише у вашому профілі (~/.local та ~/.config), не змінюють системні файли '
-            'і можуть бути безпечно вимкнені в будь-який момент.'
-        )
+        sub = QLabel(tr(
+            lang,
+            'Усі зміни зберігаються лише у вашому профілі (~/.local та ~/.config), не змінюють системні файли і можуть бути безпечно вимкнені в будь-який момент.',
+            'All changes are user-scoped (~/.local and ~/.config), never modify system files, and can be safely reverted anytime.',
+        ))
         sub.setWordWrap(True)
         root.addWidget(sub)
 
         bar = QHBoxLayout()
-        btn_rec = QPushButton(QIcon.fromTheme('favorites'), 'Застосувати рекомендовані')
+        btn_rec = QPushButton(QIcon.fromTheme('favorites'), tr(lang, 'Застосувати рекомендовані', 'Apply Recommended'))
         btn_rec.clicked.connect(self.apply_recommended)
-        btn_reset = QPushButton(QIcon.fromTheme('edit-undo'), 'Скинути всі до стандартних')
+        btn_reset = QPushButton(QIcon.fromTheme('edit-undo'), tr(lang, 'Скинути всі до стандартних', 'Reset All to Defaults'))
         btn_reset.clicked.connect(self.reset_all)
         bar.addWidget(btn_rec)
         bar.addWidget(btn_reset)
@@ -307,6 +431,7 @@ class PatchesWindow(QWidget):
         cl = QVBoxLayout(container)
         cl.setSpacing(10)
 
+        rec_tag = tr(lang, '  ★ Рекомендовано', '  ★ Recommended')
         for p in PATCHES:
             card = QFrame()
             card.setFrameShape(QFrame.Shape.StyledPanel)
@@ -320,7 +445,7 @@ class PatchesWindow(QWidget):
 
             col = QVBoxLayout()
             col.setSpacing(4)
-            box = QCheckBox(p['name'] + ('  ★ Рекомендовано' if p['recommended'] else ''))
+            box = QCheckBox(p['name'][lang] + (rec_tag if p['recommended'] else ''))
             bf = box.font()
             bf.setBold(True)
             box.setFont(bf)
@@ -329,10 +454,10 @@ class PatchesWindow(QWidget):
             self.boxes[p['id']] = box
             col.addWidget(box)
 
-            s = QLabel(p['summary'])
+            s = QLabel(p['summary'][lang])
             s.setWordWrap(True)
             col.addWidget(s)
-            d = QLabel(p['detail'])
+            d = QLabel(p['detail'][lang])
             d.setWordWrap(True)
             d.setEnabled(False)
             col.addWidget(d)
@@ -343,16 +468,17 @@ class PatchesWindow(QWidget):
         scroll.setWidget(container)
         root.addWidget(scroll, 1)
 
-        self.status = QLabel('Готово')
+        self.status = QLabel(tr(lang, 'Готово', 'Ready'))
         self.status.setWordWrap(True)
         root.addWidget(self.status)
 
     def toggle_patch(self, pid, enabled):
         try:
             set_patch(pid, enabled)
-            self.status.setText(f'Оновлено: {pid} → {"увімкнено" if enabled else "вимкнено"}.')
+            state = tr(self.lang, 'увімкнено' if enabled else 'вимкнено', 'enabled' if enabled else 'disabled')
+            self.status.setText(f'{pid} → {state}')
         except Exception as err:
-            QMessageBox.warning(self, 'Патчі й твіки', str(err))
+            QMessageBox.warning(self, 'PowerToys', str(err))
             self.refresh()
 
     def apply_recommended(self):
@@ -361,20 +487,27 @@ class PatchesWindow(QWidget):
                 if p['recommended']:
                     set_patch(p['id'], True)
             self.refresh()
-            self.status.setText('Рекомендовані системні патчі та твіки застосовано.')
+            self.status.setText(tr(self.lang, 'Рекомендовані системні патчі та твіки застосовано.',
+                                   'Recommended Plasma 6 patches and tweaks applied.'))
         except Exception as err:
-            QMessageBox.warning(self, 'Патчі й твіки', str(err))
+            QMessageBox.warning(self, 'PowerToys', str(err))
 
     def reset_all(self):
-        if QMessageBox.question(self, 'Скинути твіки', 'Повернути всі патчі й твіки до стандартних значень KDE?') != QMessageBox.StandardButton.Yes:
+        if QMessageBox.question(
+            self,
+            tr(self.lang, 'Скинути твіки', 'Reset Tweaks'),
+            tr(self.lang, 'Повернути всі патчі й твіки до стандартних значень KDE?',
+               'Revert all patches and tweaks back to KDE defaults?'),
+        ) != QMessageBox.StandardButton.Yes:
             return
         try:
             for p in PATCHES:
                 set_patch(p['id'], False)
             self.refresh()
-            self.status.setText('Усі твіки повернуто до стандартних значень.')
+            self.status.setText(tr(self.lang, 'Усі твіки повернуто до стандартних значень.',
+                                   'All tweaks reverted to KDE defaults.'))
         except Exception as err:
-            QMessageBox.warning(self, 'Патчі й твіки', str(err))
+            QMessageBox.warning(self, 'PowerToys', str(err))
 
     def refresh(self):
         for pid, box in self.boxes.items():
@@ -384,17 +517,19 @@ class PatchesWindow(QWidget):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Системні патчі та твіки KDE PowerToys')
-    parser.add_argument('--status', action='store_true', help='Вивести JSON-статус усіх патчів')
-    parser.add_argument('--apply', metavar='ID', help='Увімкнути патч')
-    parser.add_argument('--revert', metavar='ID', help='Вимкнути патч')
-    parser.add_argument('--apply-recommended', action='store_true', help='Застосувати всі рекомендовані патчі')
-    parser.add_argument('--reset-all', action='store_true', help='Скинути всі патчі до стандартних')
+    parser = argparse.ArgumentParser(description='KDE PowerToys Plasma 6 System Patches & Tweaks')
+    parser.add_argument('--lang', choices=('uk', 'en', 'auto'), default=None)
+    parser.add_argument('--status', action='store_true')
+    parser.add_argument('--apply', metavar='ID')
+    parser.add_argument('--revert', metavar='ID')
+    parser.add_argument('--apply-recommended', action='store_true')
+    parser.add_argument('--reset-all', action='store_true')
     args = parser.parse_args()
 
+    lang = resolve_lang(None if args.lang == 'auto' else args.lang)
     valid_ids = {p['id'] for p in PATCHES}
     if args.status:
-        print(json.dumps(all_statuses(), ensure_ascii=False))
+        print(json.dumps(all_statuses(lang), ensure_ascii=False))
         return 0
     if args.apply:
         if args.apply not in valid_ids:
@@ -419,7 +554,8 @@ def main():
         return 0
 
     app = QApplication(sys.argv[:1])
-    w = PatchesWindow()
+    apply_saved_theme(app)
+    w = PatchesWindow(lang)
     w.show()
     return app.exec()
 

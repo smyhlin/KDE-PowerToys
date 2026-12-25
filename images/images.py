@@ -15,9 +15,9 @@ ACTIONS = {
     'upscale': 'Збільшити за допомогою ШІ', 'ocr': 'Розпізнати текст',
     'clean': 'Видалити метадані (PNG)', 'compress': 'Стиснути до заданого розміру (WebP)',
 }
-AI = Path('/mnt/EVO870/AI')
-RUNTIME = AI / 'AI_VENVS/anime-quality-comfy/bin/python'
-MODEL = AI / 'AI_MODELS/Upscale/pth/anime/RealESRGAN_x4plus_anime_6B.pth'
+AI = Path(os.environ.get('PT_AI_DIR') or (Path.home() / '.local/share/kde-powertoys/models'))
+RUNTIME = AI / 'venv/bin/python'
+MODEL = AI / 'RealESRGAN_x4plus_anime_6B.pth'
 
 
 def cut(image):

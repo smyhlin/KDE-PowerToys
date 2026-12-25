@@ -6,6 +6,7 @@
 #include <KGlobalAccel>
 #include <KStatusNotifierItem>
 #include <KWindowSystem>
+#include "theme_i18n.h"
 #include "tools.h"
 #include <algorithm>
 #include <functional>
@@ -45,7 +46,7 @@ public:
         setCheckable(true);
         setCursor(Qt::PointingHandCursor);
         setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-        setToolTip("Увімкнути або вимкнути модуль");
+        setToolTip(pt::tr("Увімкнути або вимкнути модуль", "Enable or disable module"));
     }
 
     QSize sizeHint() const override { return {42, 24}; }
@@ -61,7 +62,7 @@ protected:
         QColor track = isChecked() ? pal.color(QPalette::Highlight)
                                    : pal.color(QPalette::Mid);
         if (!isEnabled()) track.setAlpha(110);
-        else if (underMouse()) track = track.lighter(isChecked() ? 112 : 118);
+        else if (underMouse()) track = track.lighter(isChecked() ? 112 : 115);
 
         p.setPen(Qt::NoPen);
         p.setBrush(track);
@@ -71,27 +72,32 @@ protected:
         const qreal d = r.height() - 2.0 * pad;
         const qreal x = isChecked() ? (r.right() - pad - d) : (r.left() + pad);
         QColor knob = isChecked() ? pal.color(QPalette::HighlightedText)
-                                  : pal.color(QPalette::ButtonText);
-        if (!isChecked()) knob.setAlpha(220);
+                                  : QColor(pt::isDark(pal) ? "#eff0f1" : "#ffffff");
         p.setBrush(knob);
         p.drawEllipse(QRectF(x, r.top() + pad, d, d));
     }
 };
 
 QString appStyleSheet(const QPalette &pal) {
-    const bool dark = pal.color(QPalette::Window).lightness() < 128;
-    const QColor cardBg = dark ? pal.color(QPalette::Base).lighter(114) : pal.color(QPalette::Base);
-    const QColor cardBorder = dark ? QColor(255, 255, 255, 24) : QColor(0, 0, 0, 24);
-    const QColor sidebarBg = dark ? pal.color(QPalette::Window).darker(114) : pal.color(QPalette::AlternateBase);
-    const QColor pillBg = dark ? QColor(255, 255, 255, 22) : QColor(0, 0, 0, 14);
-    const QColor bannerBg = pal.color(QPalette::Highlight);
-    const QString bannerRgba = QString("rgba(%1,%2,%3,0.14)").arg(bannerBg.red()).arg(bannerBg.green()).arg(bannerBg.blue());
-    const QString bannerBorder = QString("rgba(%1,%2,%3,0.40)").arg(bannerBg.red()).arg(bannerBg.green()).arg(bannerBg.blue());
-    const QColor muted = pal.color(QPalette::PlaceholderText).isValid()
-                             ? pal.color(QPalette::PlaceholderText)
-                             : pal.color(QPalette::WindowText);
+    const bool dark = pt::isDark(pal);
+    const QColor winBg = pal.color(QPalette::Window);
+    const QColor cardBg = dark ? pal.color(QPalette::Base).lighter(118) : QColor("#ffffff");
+    const QColor cardBorder = dark ? QColor(255, 255, 255, 26) : QColor(0, 0, 0, 26);
+    const QColor sidebarBg = dark ? winBg.darker(114) : QColor("#e6e9ec");
+    const QColor pillBg = dark ? QColor(255, 255, 255, 22) : QColor(0, 0, 0, 12);
+    const QColor accent = pal.color(QPalette::Highlight);
+    const QString bannerRgba = QString("rgba(%1,%2,%3,%4)")
+                                   .arg(accent.red()).arg(accent.green()).arg(accent.blue())
+                                   .arg(dark ? "0.15" : "0.10");
+    const QString bannerBorder = QString("rgba(%1,%2,%3,%4)")
+                                     .arg(accent.red()).arg(accent.green()).arg(accent.blue())
+                                     .arg(dark ? "0.42" : "0.35");
+    const QColor muted = dark ? QColor("#9ca5ae") : QColor("#5d6770");
 
     return QString(R"(
+        QWidget#mainWindow {
+            background: %8;
+        }
         QWidget#sidebar {
             background: %1;
             border-right: 1px solid %2;
@@ -102,8 +108,8 @@ QString appStyleSheet(const QPalette &pal) {
             outline: none;
         }
         QListWidget#navList::item {
-            padding: 9px 12px;
-            margin: 2px 6px;
+            padding: 8px 11px;
+            margin: 2px 4px;
             border-radius: 7px;
         }
         QListWidget#navList::item:hover {
@@ -182,7 +188,8 @@ QString appStyleSheet(const QPalette &pal) {
              cardBg.name(QColor::HexArgb),
              bannerRgba,
              bannerBorder,
-             muted.name(QColor::HexArgb));
+             muted.name(QColor::HexArgb),
+             winBg.name(QColor::HexArgb));
 }
 
 } // namespace
@@ -201,9 +208,11 @@ class Panel : public QWidget {
 
     std::unique_ptr<KStatusNotifierItem> tray;
     QMenu menu;
-    QLabel statusIcon;
-    QLabel statusText{"Готово · усі модулі керуються з цієї панелі або системного трею."};
-    QLabel sidebarSummary;
+    QHash<QString, QAction *> persistentActions;
+
+    QLabel *statusIcon = nullptr;
+    QLabel *statusText = nullptr;
+    QLabel *sidebarSummary = nullptr;
     QListWidget *navList = nullptr;
     QLineEdit *searchBox = nullptr;
     QStackedWidget *stack = nullptr;
@@ -218,6 +227,7 @@ class Panel : public QWidget {
     QList<Entry> entries;
     int lastNonSearchRow = 0;
     bool ready = false;
+    bool initialBootDone = false;
 
     QTemporaryDir temp;
     QSettings settings;
@@ -235,39 +245,53 @@ class Panel : public QWidget {
     }
 
     void report(const QString &message, bool warning = false) {
-        statusIcon.setPixmap(QIcon::fromTheme(warning ? "dialog-warning" : "dialog-information").pixmap(16, 16));
-        statusText.setText(message);
-        if (!isVisible() && tray) tray->showMessage(windowTitle(), message, warning ? "dialog-warning" : "powertoys");
+        if (statusIcon)
+            statusIcon->setPixmap(QIcon::fromTheme(warning ? "dialog-warning" : "dialog-information").pixmap(16, 16));
+        if (statusText)
+            statusText->setText(message);
+        if (!isVisible() && tray)
+            tray->showMessage(windowTitle(), message, warning ? "dialog-warning" : "powertoys");
+    }
+
+    void applyCurrentTheme(const QString &mode = {}) {
+        const QPalette pal = pt::applyTheme(*qApp, mode);
+        setPalette(pal);
+        setStyleSheet(appStyleSheet(pal));
+        update();
     }
 
     void image(const QString &path) {
         if (recognize) {
-            report("Розпізнаю текст…");
+            report(pt::tr("Розпізнаю текст…", "Recognizing text…"));
             process.start("tesseract", {path, "stdout", "-l", "ukr+eng+rus"});
             return;
         }
         QPixmap pix(path);
-        if (pix.isNull()) return report("Не вдалося відкрити зображення", true);
+        if (pix.isNull()) return report(pt::tr("Не вдалося відкрити зображення", "Failed to open image"), true);
         auto *pin = new QLabel;
         pin->setAttribute(Qt::WA_DeleteOnClose);
         pin->setWindowFlag(Qt::WindowStaysOnTopHint);
-        pin->setWindowTitle("Знімок · KDE PowerToys");
+        pin->setWindowTitle(pt::tr("Знімок · KDE PowerToys", "Snapshot · KDE PowerToys"));
         pin->setPixmap(pix.scaled(pix.size().boundedTo(screen()->availableSize() * 0.8),
                                   Qt::KeepAspectRatio, Qt::SmoothTransformation));
         pin->setFixedSize(pin->pixmap().size());
-        pin->addAction("Закрити", QKeySequence(Qt::Key_Escape), pin, &QWidget::close);
-        pin->addAction("Копіювати", QKeySequence::Copy, [pix] { QApplication::clipboard()->setPixmap(pix); });
+        pin->addAction(pt::tr("Закрити", "Close"), QKeySequence(Qt::Key_Escape), pin, &QWidget::close);
+        pin->addAction(pt::tr("Копіювати", "Copy"), QKeySequence::Copy,
+                       [pix] { QApplication::clipboard()->setPixmap(pix); });
         pin->setContextMenuPolicy(Qt::ActionsContextMenu);
         pin->show();
-        report("Знімок закріплено поверх вікон · Ctrl+C — копіювати, Esc — закрити.");
+        report(pt::tr("Знімок закріплено поверх вікон · Ctrl+C — копіювати, Esc — закрити.",
+                      "Snapshot pinned on top · Ctrl+C to copy, Esc to close."));
     }
 
     void start(bool ocr, const QString &file = {}) {
         if (process.state() != QProcess::NotRunning)
-            return report("Дочекайтеся завершення поточної операції", true);
+            return report(pt::tr("Дочекайтеся завершення поточної операції",
+                                 "Wait for the current operation to finish"), true);
         recognize = ocr;
         if (!file.isEmpty()) return image(file);
-        if (!temp.isValid()) return report("Немає доступу до тимчасової теки", true);
+        if (!temp.isValid())
+            return report(pt::tr("Немає доступу до тимчасової теки", "Cannot access temporary folder"), true);
         capturing = true;
         capturePath = temp.filePath("area.png");
         QFile::remove(capturePath);
@@ -280,20 +304,26 @@ class Panel : public QWidget {
         if (capturing) {
             capturing = false;
             if (reopen) show();
-            if (code || !QFile::exists(capturePath)) return report("Знімок скасовано або не створено");
+            if (code || !QFile::exists(capturePath))
+                return report(pt::tr("Знімок скасовано або не створено", "Capture cancelled"));
             return image(capturePath);
         }
-        if (code) return report("Помилка OCR: " + QString::fromUtf8(process.readAllStandardError()).left(180), true);
+        if (code)
+            return report(pt::tr("Помилка OCR: ", "OCR error: ") +
+                              QString::fromUtf8(process.readAllStandardError()).left(180), true);
         const auto text = QString::fromUtf8(process.readAllStandardOutput()).trimmed();
-        if (text.isEmpty()) return report("Тексту на зображенні не знайдено. Буфер обміну не змінено.", true);
+        if (text.isEmpty())
+            return report(pt::tr("Тексту на зображенні не знайдено. Буфер обміну не змінено.",
+                                 "No text found. Clipboard unchanged."), true);
         QApplication::clipboard()->setText(text);
-        report(QString("Текст розпізнано та скопійовано (%1 симв.).").arg(text.size()));
+        report(pt::tr("Текст розпізнано та скопійовано (%1 симв.).",
+                      "Text recognized and copied (%1 chars).").arg(text.size()));
     }
 
     void launch(const QString &id, const QStringList &args = {}) {
         const QString path = QCoreApplication::applicationDirPath() + "/pt-" + id;
         if (!QFileInfo(path).isExecutable() || !QProcess::startDetached(path, args))
-            report("Не вдалося запустити " + path, true);
+            report(pt::tr("Не вдалося запустити ", "Failed to launch ") + path, true);
     }
 
     void triggerTool(const Tool &tool) {
@@ -309,7 +339,7 @@ class Panel : public QWidget {
             if (QFile::exists(root) && QFile::exists(hidden)) QFile::remove(hidden);
             const auto source = on ? hidden : root;
             if (QFile::exists(source) && !QFile::rename(source, on ? root : hidden))
-                report("Не вдалося змінити меню Dolphin: " + id, true);
+                report(pt::tr("Не вдалося змінити меню Dolphin: ", "Failed to update Dolphin menu: ") + id, true);
         }
         if (id == "paste") launch(id, {on ? "--background" : "--quit"});
         if (id == "shelf") launch(id, {on ? "--watch" : "--stop-watch"});
@@ -323,9 +353,30 @@ class Panel : public QWidget {
         return settings.value(tool.id + "/key", tool.shortcut).toString();
     }
 
+    QAction *actionForTool(QMenu *group, const Tool &tool) {
+        const auto icon = QIcon::fromTheme(tool.icon, QIcon::fromTheme("applications-utilities"));
+        auto *act = persistentActions.value(tool.id, nullptr);
+        if (!act) {
+            act = new QAction(icon, tool.name.get(), this);
+            act->setObjectName(tool.id);
+            connect(act, &QAction::triggered, this, [this, tool] { triggerTool(tool); });
+            persistentActions.insert(tool.id, act);
+        } else {
+            act->setText(tool.name.get());
+            act->setIcon(icon);
+        }
+        group->addAction(act);
+        return act;
+    }
+
     QFrame *buildCard(QMenu *group, const QString &categoryName, int pageIndex, const Tool &tool) {
         const auto id = tool.id;
         const auto icon = QIcon::fromTheme(tool.icon, QIcon::fromTheme("applications-utilities"));
+        const QString nameStr = tool.name.get();
+        const QString detailStr = tool.detail.get();
+        const QString hintStr = tool.hint.get();
+        const QString badgeStr = tool.badge.get();
+        const QString actionStr = tool.actionLabel.isEmpty() ? pt::tr("Відкрити", "Open") : tool.actionLabel.get();
 
         auto *card = new QFrame;
         card->setObjectName("moduleCard");
@@ -346,17 +397,17 @@ class Panel : public QWidget {
 
         auto *headCol = new QVBoxLayout;
         headCol->setSpacing(4);
-        auto *title = wrapLabel(tool.name);
+        auto *title = wrapLabel(nameStr);
         auto titleFont = title->font();
         titleFont.setPointSizeF(titleFont.pointSizeF() + 1.0);
         titleFont.setBold(true);
         title->setFont(titleFont);
         headCol->addWidget(title);
 
-        if (!tool.badge.isEmpty()) {
+        if (!badgeStr.isEmpty()) {
             auto *badgeRow = new QHBoxLayout;
             badgeRow->setSpacing(6);
-            auto *badge = new QLabel(tool.badge);
+            auto *badge = new QLabel(badgeStr);
             badge->setObjectName("badgePill");
             badgeRow->addWidget(badge);
             badgeRow->addStretch();
@@ -378,34 +429,31 @@ class Panel : public QWidget {
         topRow->addLayout(rightCol);
         cardLayout->addLayout(topRow);
 
-        // Full-width description + usage tip
-        auto *detail = wrapLabel(tool.detail);
+        auto *detail = wrapLabel(detailStr);
         cardLayout->addWidget(detail);
-        if (!tool.hint.isEmpty()) {
-            cardLayout->addWidget(wrapLabel(tool.hint, "mutedText"));
+        if (!hintStr.isEmpty()) {
+            cardLayout->addWidget(wrapLabel(hintStr, "mutedText"));
         }
 
-        // Full-width bottom controls: actions + shortcut
         auto *controls = new QHBoxLayout;
         controls->setContentsMargins(0, 4, 0, 0);
         controls->setSpacing(8);
 
-        auto *action = group->addAction(icon, tool.name, [this, tool] { triggerTool(tool); });
-        action->setObjectName(id);
-
-        auto *run = new QPushButton(icon, tool.actionLabel.isEmpty() ? "Відкрити" : tool.actionLabel);
+        auto *action = actionForTool(group, tool);
+        auto *run = new QPushButton(icon, actionStr);
         run->setCursor(Qt::PointingHandCursor);
         connect(run, &QPushButton::clicked, action, &QAction::trigger);
         controls->addWidget(run);
 
         QPushButton *openFile = nullptr;
         if (tool.executable.isEmpty()) {
-            openFile = new QPushButton(QIcon::fromTheme("document-open"), "З файлу…");
+            openFile = new QPushButton(QIcon::fromTheme("document-open"), pt::tr("З файлу…", "From File…"));
             openFile->setCursor(Qt::PointingHandCursor);
             connect(openFile, &QPushButton::clicked, this, [this, id] {
                 auto path = QFileDialog::getOpenFileName(
-                    this, "Виберіть зображення", {},
-                    "Зображення (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)");
+                    this, pt::tr("Виберіть зображення", "Select Image"), {},
+                    pt::tr("Зображення (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)",
+                           "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)"));
                 if (!path.isEmpty()) start(id == "OCR", path);
             });
             controls->addWidget(openFile);
@@ -418,7 +466,7 @@ class Panel : public QWidget {
         QLabel *keyLabel = nullptr;
 
         if (tool.allowShortcut) {
-            keyLabel = new QLabel("Клавіші:");
+            keyLabel = new QLabel(pt::tr("Клавіші:", "Shortcut:"));
             keyLabel->setObjectName("mutedText");
             controls->addWidget(keyLabel);
 
@@ -426,14 +474,15 @@ class Panel : public QWidget {
             shortcut->setMaximumSequenceLength(1);
             shortcut->setClearButtonEnabled(true);
             shortcut->setFixedWidth(135);
-            shortcut->setToolTip("Натисніть і введіть нову глобальну комбінацію клавіш");
+            shortcut->setToolTip(pt::tr("Натисніть і введіть нову глобальну комбінацію клавіш",
+                                        "Click and press a new global key combination"));
             shortcut->setKeySequence(QKeySequence(settings.value(id + "/key", tool.shortcut).toString()));
             controls->addWidget(shortcut);
 
             if (!tool.shortcut.isEmpty()) {
                 resetKey = new QToolButton;
                 resetKey->setIcon(QIcon::fromTheme("edit-undo"));
-                resetKey->setToolTip("Скинути до стандартної: " + tool.shortcut);
+                resetKey->setToolTip(pt::tr("Скинути до стандартної: ", "Reset to default: ") + tool.shortcut);
                 resetKey->setAutoRaise(true);
                 resetKey->setCursor(Qt::PointingHandCursor);
                 controls->addWidget(resetKey);
@@ -442,7 +491,7 @@ class Panel : public QWidget {
 
         cardLayout->addLayout(controls);
 
-        const auto bind = [this, action, shortcut, resetKey, tool, id] {
+        const auto bind = [this, action, shortcut, resetKey, tool, id, nameStr] {
             if (!shortcut) return;
             auto *accel = KGlobalAccel::self();
             const auto seq = shortcut->keySequence();
@@ -454,8 +503,9 @@ class Panel : public QWidget {
                     (!accel->setShortcut(action, {seq}, KGlobalAccel::NoAutoloading) ||
                      !accel->shortcut(action).contains(seq))) {
                     shortcut->setKeySequence(current.value(0));
-                    return report("Комбінація зайнята іншою програмою: " + seq.toString(QKeySequence::NativeText) +
-                                      ". Виберіть іншу для «" + tool.name + "».",
+                    return report(pt::tr("Комбінація зайнята іншою програмою: ",
+                                         "Shortcut already in use: ") +
+                                      seq.toString(QKeySequence::NativeText) + " (" + nameStr + ")",
                                   true);
                 }
             }
@@ -471,7 +521,7 @@ class Panel : public QWidget {
             });
         }
 
-        const auto applyState = [=, this](bool on, bool announce) {
+        const auto applyState = [=, this](bool on, bool announce, bool triggerBg) {
             action->setEnabled(on);
             run->setEnabled(on);
             if (openFile) openFile->setEnabled(on);
@@ -481,33 +531,41 @@ class Panel : public QWidget {
             if (shortcut) shortcut->setEnabled(on);
             if (keyLabel) keyLabel->setEnabled(on);
             if (resetKey) resetKey->setEnabled(on && shortcut && shortcut->keySequence().toString() != tool.shortcut);
-            stateLabel->setText(on ? "Увімкнено" : "Вимкнено");
+            stateLabel->setText(on ? pt::tr("Увімкнено", "Enabled") : pt::tr("Вимкнено", "Disabled"));
             card->setProperty("disabledCard", !on);
             card->style()->unpolish(card);
             card->style()->polish(card);
 
-            settings.setValue(id + "/enabled", on);
-            settings.sync();
-            bind();
-            background(id, on);
+            if (triggerBg) {
+                settings.setValue(id + "/enabled", on);
+                settings.sync();
+                bind();
+                background(id, on);
+            } else if (!initialBootDone) {
+                bind();
+                background(id, on);
+            }
             if (ready) {
                 refreshSummary();
                 refreshOverview();
             }
             if (announce) {
-                report(QString("«%1» %2.").arg(tool.name, on ? "увімкнено" : "вимкнено"));
+                report(pt::tr("«%1» %2.", "“%1” %2.")
+                           .arg(nameStr, on ? pt::tr("увімкнено", "enabled") : pt::tr("вимкнено", "disabled")));
             }
         };
 
-        connect(sw, &QAbstractButton::toggled, this, [applyState](bool on) { applyState(on, true); });
+        connect(sw, &QAbstractButton::toggled, this, [applyState](bool on) { applyState(on, true, true); });
         if (shortcut) connect(shortcut, &QKeySequenceEdit::editingFinished, this, bind);
 
         entries.append({
             tool, categoryName, pageIndex, action, sw, card, shortcut,
-            (tool.name + " " + tool.detail + " " + tool.hint + " " + tool.badge + " " + tool.shortcut + " " + categoryName).toLower()
+            (tool.name.uk + " " + tool.name.en + " " + tool.detail.uk + " " + tool.detail.en + " " +
+             tool.hint.uk + " " + tool.hint.en + " " + tool.badge.uk + " " + tool.badge.en + " " +
+             tool.shortcut + " " + categoryName).toLower()
         });
 
-        applyState(sw->isChecked(), false);
+        applyState(sw->isChecked(), false, false);
         return card;
     }
 
@@ -552,11 +610,13 @@ class Panel : public QWidget {
     }
 
     void refreshSummary() {
+        if (!sidebarSummary) return;
         int enabledCount = 0;
         for (const auto &e : entries) {
             if (e.toggle && e.toggle->isChecked()) ++enabledCount;
         }
-        sidebarSummary.setText(QString("Активних модулів: %1 з %2").arg(enabledCount).arg(entries.size()));
+        sidebarSummary->setText(pt::tr("Активних модулів: %1 з %2", "Active modules: %1 of %2")
+                                    .arg(enabledCount).arg(entries.size()));
     }
 
     QString patchesBin() const {
@@ -566,7 +626,7 @@ class Panel : public QWidget {
     QList<QJsonObject> fetchPatches() {
         QList<QJsonObject> out;
         QProcess p;
-        p.start(patchesBin(), {"--status"});
+        p.start(patchesBin(), {"--lang", pt::resolvedLang(), "--status"});
         if (!p.waitForFinished(5000) || p.exitCode() != 0) return out;
         const auto doc = QJsonDocument::fromJson(p.readAllStandardOutput());
         if (!doc.isArray()) return out;
@@ -594,7 +654,8 @@ class Panel : public QWidget {
             delete item;
         }
 
-        auto *heading = wrapLabel("Системні патчі та твіки Plasma 6");
+        auto *heading = wrapLabel(pt::tr("Системні патчі та твіки Plasma 6",
+                                         "Plasma 6 System Patches & Tweaks"));
         auto hf = heading->font();
         hf.setPointSize(16);
         hf.setBold(true);
@@ -602,7 +663,8 @@ class Panel : public QWidget {
         patchesLayout->addWidget(heading);
 
         patchesLayout->addWidget(wrapLabel(
-            "Корисні виправлення для свіжовстановленої KDE Plasma 6 (Ark Drag & Drop, Klipper, Spectacle, Dolphin, KWin, Wayland). Усі зміни зберігаються локально в ~/.local та ~/.config і легко вимикаються.",
+            pt::tr("Корисні виправлення для свіжовстановленої KDE Plasma 6 (Ark Drag & Drop, Klipper, Spectacle, Dolphin, KWin, Wayland). Усі зміни зберігаються локально в ~/.local та ~/.config і легко вимикаються.",
+                   "Useful fixes and quality-of-life tweaks for fresh KDE Plasma 6 installs (Ark Drag & Drop, Klipper, Spectacle, Dolphin, KWin, Wayland). All changes stay user-scoped in ~/.local and ~/.config and can be toggled anytime."),
             "mutedText"));
 
         auto *banner = new QFrame;
@@ -615,37 +677,44 @@ class Panel : public QWidget {
         auto *bi = new QLabel;
         bi->setPixmap(QIcon::fromTheme("favorites").pixmap(20, 20));
         bTop->addWidget(bi, 0, Qt::AlignTop);
-        bTop->addWidget(wrapLabel("<b>Перше налаштування системи?</b> Натисніть «Застосувати рекомендовані», щоб одразу активувати найкорисніші патчі (включно з Ark Drag & Drop)."), 1);
+        bTop->addWidget(wrapLabel(pt::tr(
+            "<b>Перше налаштування системи?</b> Натисніть «Застосувати рекомендовані», щоб одразу активувати найкорисніші патчі (включно з Ark Drag & Drop).",
+            "<b>Setting up a fresh KDE system?</b> Click “Apply Recommended” to enable the most useful patches at once (including version-independent Ark Drag & Drop).")), 1);
         bOuter->addLayout(bTop);
 
         auto *bBtns = new QHBoxLayout;
         bBtns->setSpacing(8);
-        auto *recBtn = new QPushButton(QIcon::fromTheme("dialog-ok-apply"), "Застосувати рекомендовані");
+        auto *recBtn = new QPushButton(QIcon::fromTheme("dialog-ok-apply"),
+                                       pt::tr("Застосувати рекомендовані", "Apply Recommended"));
         recBtn->setCursor(Qt::PointingHandCursor);
         connect(recBtn, &QPushButton::clicked, this, [this] {
             QString err;
             if (runPatchesCli({"--apply-recommended"}, &err)) {
                 refreshPatchesPage();
                 refreshOverview();
-                report("Рекомендовані системні патчі та твіки застосовано.");
+                report(pt::tr("Рекомендовані системні патчі та твіки застосовано.",
+                              "Recommended Plasma 6 patches and tweaks applied."));
             } else {
-                report("Не вдалося застосувати патчі: " + err, true);
+                report(pt::tr("Не вдалося застосувати патчі: ", "Failed to apply patches: ") + err, true);
             }
         });
         bBtns->addWidget(recBtn);
-        auto *resetBtn = new QPushButton(QIcon::fromTheme("edit-undo"), "Скинути всі");
+        auto *resetBtn = new QPushButton(QIcon::fromTheme("edit-undo"), pt::tr("Скинути всі", "Reset All"));
         resetBtn->setCursor(Qt::PointingHandCursor);
         connect(resetBtn, &QPushButton::clicked, this, [this] {
-            if (QMessageBox::question(this, "Скинути системні твіки",
-                                      "Повернути всі патчі й твіки до стандартних налаштувань KDE?") != QMessageBox::Yes)
+            if (QMessageBox::question(
+                    this, pt::tr("Скинути системні твіки", "Reset System Tweaks"),
+                    pt::tr("Повернути всі патчі й твіки до стандартних налаштувань KDE?",
+                           "Revert all patches and tweaks back to KDE defaults?")) != QMessageBox::Yes)
                 return;
             QString err;
             if (runPatchesCli({"--reset-all"}, &err)) {
                 refreshPatchesPage();
                 refreshOverview();
-                report("Усі системні твіки скинуто до стандартних.");
+                report(pt::tr("Усі системні твіки скинуто до стандартних.",
+                              "All system tweaks reverted to KDE defaults."));
             } else {
-                report("Не вдалося скинути твіки: " + err, true);
+                report(pt::tr("Не вдалося скинути твіки: ", "Failed to reset tweaks: ") + err, true);
             }
         });
         bBtns->addWidget(resetBtn);
@@ -654,7 +723,8 @@ class Panel : public QWidget {
         patchesLayout->addWidget(banner);
 
         if (cachedPatches.isEmpty()) {
-            patchesLayout->addWidget(wrapLabel("Не вдалося завантажити список патчів із pt-patches.", "mutedText"));
+            patchesLayout->addWidget(wrapLabel(pt::tr("Не вдалося завантажити список патчів із pt-patches.",
+                                                      "Could not load patch list from pt-patches."), "mutedText"));
             patchesLayout->addStretch();
             return;
         }
@@ -703,7 +773,7 @@ class Panel : public QWidget {
                     brow->addWidget(b);
                 }
                 if (rec) {
-                    auto *r = new QLabel("★ Рекомендовано");
+                    auto *r = new QLabel(pt::tr("★ Рекомендовано", "★ Recommended"));
                     r->setObjectName("badgePill");
                     brow->addWidget(r);
                 }
@@ -717,7 +787,7 @@ class Panel : public QWidget {
             rightCol->setSpacing(3);
             auto *sw = new ToggleSwitch;
             sw->setChecked(applied);
-            auto *st = new QLabel(applied ? "Активно" : "Вимкнено");
+            auto *st = new QLabel(applied ? pt::tr("Активно", "Active") : pt::tr("Вимкнено", "Disabled"));
             st->setObjectName("mutedText");
             st->setAlignment(Qt::AlignRight);
             st->setMinimumWidth(68);
@@ -732,18 +802,19 @@ class Panel : public QWidget {
             connect(sw, &QAbstractButton::toggled, this, [this, pid, name, st, card, sw](bool on) {
                 QString err;
                 if (runPatchesCli({on ? "--apply" : "--revert", pid}, &err)) {
-                    st->setText(on ? "Активно" : "Вимкнено");
+                    st->setText(on ? pt::tr("Активно", "Active") : pt::tr("Вимкнено", "Disabled"));
                     card->setProperty("disabledCard", !on);
                     card->style()->unpolish(card);
                     card->style()->polish(card);
                     cachedPatches = fetchPatches();
                     refreshOverview();
-                    report(QString("Патч «%1» %2.").arg(name, on ? "застосовано" : "вимкнено"));
+                    report(pt::tr("Патч «%1» %2.", "Patch “%1” %2.")
+                               .arg(name, on ? pt::tr("застосовано", "applied") : pt::tr("вимкнено", "reverted")));
                 } else {
                     sw->blockSignals(true);
                     sw->setChecked(!on);
                     sw->blockSignals(false);
-                    report("Помилка патчу «" + name + "»: " + err, true);
+                    report(pt::tr("Помилка патчу «%1»: ", "Patch error “%1”: ").arg(name) + err, true);
                 }
             });
 
@@ -759,8 +830,7 @@ class Panel : public QWidget {
             delete item;
         }
 
-        // Header
-        auto *heading = wrapLabel("Огляд KDE PowerToys");
+        auto *heading = wrapLabel(pt::tr("Огляд KDE PowerToys", "KDE PowerToys Overview"));
         auto hf = heading->font();
         hf.setPointSize(17);
         hf.setBold(true);
@@ -768,10 +838,10 @@ class Panel : public QWidget {
         overviewLayout->addWidget(heading);
 
         overviewLayout->addWidget(wrapLabel(
-            "Усі утиліти працюють локально у Plasma 6 Wayland. Ви можете запускати їх тут, глобальними гарячими клавішами, з трею або через праву кнопку миші в Dolphin.",
+            pt::tr("Усі утиліти працюють локально у Plasma 6 Wayland. Ви можете запускати їх тут, глобальними гарячими клавішами, з трею або через праву кнопку миші в Dolphin.",
+                   "All utilities run locally on Plasma 6 Wayland. Launch them here, via global shortcuts, from the system tray, or through Dolphin’s right-click menu."),
             "mutedText"));
 
-        // Live status strip
         int enabledTotal = 0, enabledFileMenus = 0;
         for (const auto &e : entries) {
             if (e.toggle && e.toggle->isChecked()) {
@@ -808,24 +878,29 @@ class Panel : public QWidget {
             statsGrid->addWidget(box, statIdx / 2, statIdx % 2);
             ++statIdx;
         };
-        addStat("checkmark", "Модулі", QString("%1 / %2 активні").arg(enabledTotal).arg(entries.size()));
-        addStat("folder-open", "Фонова кишеня", isEnabled("shelf") ? "Жест KWin активний" : "Вимкнено");
-        addStat("edit-paste", "Історія буфера", isEnabled("paste") ? "Стеження активне" : "Вимкнено");
+        addStat("checkmark", pt::tr("Модулі", "Modules"),
+                pt::tr("%1 / %2 активні", "%1 / %2 active").arg(enabledTotal).arg(entries.size()));
+        addStat("folder-open", pt::tr("Фонова кишеня", "Drag Shelf"),
+                isEnabled("shelf") ? pt::tr("Жест KWin активний", "KWin shake active")
+                                   : pt::tr("Вимкнено", "Disabled"));
+        addStat("edit-paste", pt::tr("Історія буфера", "Clipboard History"),
+                isEnabled("paste") ? pt::tr("Стеження активне", "Monitoring active")
+                                   : pt::tr("Вимкнено", "Disabled"));
         int appliedPatches = 0;
         for (const auto &p : cachedPatches) {
             if (p.value("applied").toBool()) ++appliedPatches;
         }
-        addStat("configure", "Патчі й твіки Plasma",
-                cachedPatches.isEmpty() ? QString("%1 з %2 ПКМ").arg(enabledFileMenus).arg(fileTools.size())
-                                        : QString("%1 з %2 застосовано").arg(appliedPatches).arg(cachedPatches.size()));
+        addStat("configure", pt::tr("Патчі й твіки Plasma", "Plasma Patches & Tweaks"),
+                cachedPatches.isEmpty()
+                    ? pt::tr("%1 з %2 ПКМ", "%1 of %2 menus").arg(enabledFileMenus).arg(fileTools.size())
+                    : pt::tr("%1 з %2 застосовано", "%1 of %2 applied").arg(appliedPatches).arg(cachedPatches.size()));
         statsGrid->setColumnStretch(0, 1);
         statsGrid->setColumnStretch(1, 1);
         auto *statsWrap = new QWidget;
         statsWrap->setLayout(statsGrid);
         overviewLayout->addWidget(statsWrap);
 
-        // Quick launch section
-        auto *quickTitle = new QLabel("Швидкий запуск");
+        auto *quickTitle = new QLabel(pt::tr("Швидкий запуск", "Quick Launch"));
         auto qf = quickTitle->font();
         qf.setPointSize(12);
         qf.setBold(true);
@@ -851,14 +926,14 @@ class Panel : public QWidget {
             tl->addWidget(ic);
             auto *textCol = new QVBoxLayout;
             textCol->setSpacing(2);
-            auto *name = new QLabel(e.tool.name);
+            auto *name = new QLabel(e.tool.name.get());
             name->setWordWrap(true);
             auto nf = name->font();
             nf.setBold(true);
             name->setFont(nf);
             textCol->addWidget(name);
             const auto key = activeShortcut(e.tool);
-            auto *sub = new QLabel(key.isEmpty() ? e.tool.badge : key);
+            auto *sub = new QLabel(key.isEmpty() ? e.tool.badge.get() : key);
             sub->setObjectName(key.isEmpty() ? "mutedText" : "keycap");
             textCol->addWidget(sub, 0, Qt::AlignLeft);
             tl->addLayout(textCol, 1);
@@ -872,8 +947,7 @@ class Panel : public QWidget {
         grid->setColumnStretch(1, 1);
         overviewLayout->addWidget(gridWrap);
 
-        // Shortcut cheat-sheet
-        auto *sheetTitle = new QLabel("Активні гарячі клавіші");
+        auto *sheetTitle = new QLabel(pt::tr("Активні гарячі клавіші", "Active Global Shortcuts"));
         sheetTitle->setFont(qf);
         overviewLayout->addWidget(sheetTitle);
 
@@ -893,7 +967,7 @@ class Panel : public QWidget {
             int row = sIdx / 2;
             auto *kLabel = new QLabel(key);
             kLabel->setObjectName("keycap");
-            auto *nLabel = new QLabel(e.tool.name);
+            auto *nLabel = new QLabel(e.tool.name.get());
             nLabel->setWordWrap(true);
             sheetGrid->addWidget(kLabel, row, col, Qt::AlignLeft);
             sheetGrid->addWidget(nLabel, row, col + 1);
@@ -902,7 +976,8 @@ class Panel : public QWidget {
         sheetGrid->setColumnStretch(1, 1);
         sheetGrid->setColumnStretch(3, 1);
         if (sIdx == 0) {
-            auto *none = new QLabel("Немає призначених глобальних комбінацій.");
+            auto *none = new QLabel(pt::tr("Немає призначених глобальних комбінацій.",
+                                           "No global shortcuts assigned."));
             none->setObjectName("mutedText");
             sheetGrid->addWidget(none, 0, 0);
         }
@@ -937,7 +1012,7 @@ class Panel : public QWidget {
             auto *col = new QVBoxLayout;
             col->setSpacing(2);
             auto *top = new QHBoxLayout;
-            auto *name = new QLabel(e.tool.name);
+            auto *name = new QLabel(e.tool.name.get());
             auto nf = name->font();
             nf.setBold(true);
             name->setFont(nf);
@@ -953,13 +1028,10 @@ class Panel : public QWidget {
             }
             top->addStretch();
             col->addLayout(top);
-            auto *det = new QLabel(e.tool.detail);
-            det->setObjectName("mutedText");
-            det->setWordWrap(true);
-            col->addWidget(det);
+            col->addWidget(wrapLabel(e.tool.detail.get(), "mutedText"));
             rl->addLayout(col, 1);
 
-            auto *go = new QPushButton("Перейти");
+            auto *go = new QPushButton(pt::tr("Перейти", "Go to"));
             go->setCursor(Qt::PointingHandCursor);
             connect(go, &QPushButton::clicked, this, [this, idx = e.pageIndex] {
                 searchBox->clear();
@@ -967,7 +1039,8 @@ class Panel : public QWidget {
             });
             rl->addWidget(go);
 
-            auto *run = new QPushButton(e.tool.actionLabel.isEmpty() ? "Відкрити" : e.tool.actionLabel);
+            auto *run = new QPushButton(e.tool.actionLabel.isEmpty() ? pt::tr("Відкрити", "Open")
+                                                                     : e.tool.actionLabel.get());
             run->setCursor(Qt::PointingHandCursor);
             run->setEnabled(e.toggle && e.toggle->isChecked());
             connect(run, &QPushButton::clicked, this, [this, tool = e.tool] { triggerTool(tool); });
@@ -977,7 +1050,8 @@ class Panel : public QWidget {
         }
         for (const auto &obj : cachedPatches) {
             const auto haystack = (obj.value("name").toString() + " " + obj.value("summary").toString() + " " +
-                                   obj.value("detail").toString() + " " + obj.value("badge").toString() + " патчі твіки").toLower();
+                                   obj.value("detail").toString() + " " + obj.value("badge").toString() +
+                                   " патчі твіки patches tweaks ark klipper spectacle").toLower();
             if (!haystack.contains(q)) continue;
             ++found;
             auto *rowCard = new QFrame;
@@ -996,17 +1070,14 @@ class Panel : public QWidget {
             nf.setBold(true);
             name->setFont(nf);
             top->addWidget(name);
-            auto *catBadge = new QLabel("Патчі й твіки");
+            auto *catBadge = new QLabel(pt::tr("Патчі й твіки", "Patches & Tweaks"));
             catBadge->setObjectName("badgePill");
             top->addWidget(catBadge);
             top->addStretch();
             col->addLayout(top);
-            auto *det = new QLabel(obj.value("summary").toString());
-            det->setObjectName("mutedText");
-            det->setWordWrap(true);
-            col->addWidget(det);
+            col->addWidget(wrapLabel(obj.value("summary").toString(), "mutedText"));
             rl->addLayout(col, 1);
-            auto *go = new QPushButton("Перейти");
+            auto *go = new QPushButton(pt::tr("Перейти", "Go to"));
             go->setCursor(Qt::PointingHandCursor);
             connect(go, &QPushButton::clicked, this, [this] {
                 searchBox->clear();
@@ -1015,16 +1086,40 @@ class Panel : public QWidget {
             rl->addWidget(go);
             searchResults->addWidget(rowCard);
         }
-        searchHeading->setText(found ? QString("Знайдено модулів: %1").arg(found)
-                                     : QString("За запитом «%1» нічого не знайдено").arg(query.trimmed()));
+        searchHeading->setText(found ? pt::tr("Знайдено: %1", "Found: %1").arg(found)
+                                     : pt::tr("За запитом «%1» нічого не знайдено",
+                                              "No results for “%1”").arg(query.trimmed()));
         searchResults->addStretch();
         stack->setCurrentWidget(searchPage);
     }
 
-public:
-    Panel() {
-        setWindowTitle("KDE PowerToys");
-        setStyleSheet(appStyleSheet(palette()));
+    void rebuildUi(int restorePage = 0) {
+        ready = false;
+        entries.clear();
+        menu.clear();
+        if (auto *oldLayout = layout()) {
+            while (QLayoutItem *item = oldLayout->takeAt(0)) {
+                if (auto *w = item->widget()) w->deleteLater();
+                else if (auto *l = item->layout()) {
+                    while (QLayoutItem *c = l->takeAt(0)) {
+                        if (auto *cw = c->widget()) cw->deleteLater();
+                        delete c;
+                    }
+                }
+                delete item;
+            }
+            delete oldLayout;
+        }
+        statusIcon = nullptr;
+        statusText = nullptr;
+        sidebarSummary = nullptr;
+        navList = nullptr;
+        searchBox = nullptr;
+        stack = nullptr;
+        overviewContainer = nullptr;
+        overviewLayout = nullptr;
+        patchesContainer = nullptr;
+        patchesLayout = nullptr;
 
         auto *root = new QVBoxLayout(this);
         root->setContentsMargins(0, 0, 0, 0);
@@ -1038,10 +1133,10 @@ public:
         // Sidebar
         auto *sidebar = new QWidget;
         sidebar->setObjectName("sidebar");
-        sidebar->setFixedWidth(216);
+        sidebar->setFixedWidth(220);
         auto *sideLayout = new QVBoxLayout(sidebar);
-        sideLayout->setContentsMargins(14, 18, 14, 14);
-        sideLayout->setSpacing(12);
+        sideLayout->setContentsMargins(12, 16, 12, 12);
+        sideLayout->setSpacing(10);
 
         auto *brandRow = new QHBoxLayout;
         brandRow->setSpacing(10);
@@ -1055,7 +1150,7 @@ public:
         bf.setPointSize(12);
         bf.setBold(true);
         brandTitle->setFont(bf);
-        auto *brandSub = new QLabel("Утиліти для Plasma 6");
+        auto *brandSub = new QLabel(pt::tr("Утиліти для Plasma 6", "Plasma 6 Utilities"));
         brandSub->setObjectName("mutedText");
         brandText->addWidget(brandTitle);
         brandText->addWidget(brandSub);
@@ -1064,7 +1159,7 @@ public:
 
         searchBox = new QLineEdit;
         searchBox->setObjectName("searchBox");
-        searchBox->setPlaceholderText("Пошук модулів і функцій…");
+        searchBox->setPlaceholderText(pt::tr("Пошук модулів…", "Search modules…"));
         searchBox->setClearButtonEnabled(true);
         searchBox->addAction(QIcon::fromTheme("search"), QLineEdit::LeadingPosition);
         sideLayout->addWidget(searchBox);
@@ -1076,9 +1171,55 @@ public:
         navList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         sideLayout->addWidget(navList, 1);
 
-        sidebarSummary.setObjectName("mutedText");
-        sidebarSummary.setAlignment(Qt::AlignCenter);
-        sideLayout->addWidget(&sidebarSummary);
+        // Theme + Language selectors
+        auto *prefBox = new QFrame;
+        prefBox->setObjectName("statCard");
+        auto *prefGrid = new QGridLayout(prefBox);
+        prefGrid->setContentsMargins(8, 8, 8, 8);
+        prefGrid->setHorizontalSpacing(6);
+        prefGrid->setVerticalSpacing(6);
+
+        auto *themeLbl = new QLabel(pt::tr("Тема", "Theme"));
+        themeLbl->setObjectName("mutedText");
+        auto *themeCombo = new QComboBox;
+        themeCombo->addItem(QIcon::fromTheme("preferences-desktop-theme"), pt::tr("Авто", "Auto"), "auto");
+        themeCombo->addItem(QIcon::fromTheme("weather-clear"), pt::tr("Світла", "Light"), "light");
+        themeCombo->addItem(QIcon::fromTheme("weather-clear-night"), pt::tr("Темна", "Dark"), "dark");
+        themeCombo->setCurrentIndex(qMax(0, themeCombo->findData(pt::themeSetting())));
+        connect(themeCombo, &QComboBox::currentIndexChanged, this, [this, themeCombo] {
+            const auto mode = themeCombo->currentData().toString();
+            settings.setValue("ui/theme", mode);
+            settings.sync();
+            applyCurrentTheme(mode);
+            report(pt::tr("Тему змінено: ", "Theme updated: ") + themeCombo->currentText());
+        });
+
+        auto *langLbl = new QLabel(pt::tr("Мова", "Lang"));
+        langLbl->setObjectName("mutedText");
+        auto *langCombo = new QComboBox;
+        langCombo->addItem(pt::tr("Авто", "Auto"), "auto");
+        langCombo->addItem("Українська", "uk");
+        langCombo->addItem("English", "en");
+        langCombo->setCurrentIndex(qMax(0, langCombo->findData(pt::langSetting())));
+        connect(langCombo, &QComboBox::currentIndexChanged, this, [this, langCombo] {
+            const auto lang = langCombo->currentData().toString();
+            settings.setValue("ui/lang", lang);
+            settings.sync();
+            const int cur = lastNonSearchRow;
+            QTimer::singleShot(0, this, [this, cur] { rebuildUi(cur); });
+        });
+
+        prefGrid->addWidget(themeLbl, 0, 0);
+        prefGrid->addWidget(themeCombo, 0, 1);
+        prefGrid->addWidget(langLbl, 1, 0);
+        prefGrid->addWidget(langCombo, 1, 1);
+        prefGrid->setColumnStretch(1, 1);
+        sideLayout->addWidget(prefBox);
+
+        sidebarSummary = new QLabel;
+        sidebarSummary->setObjectName("mutedText");
+        sidebarSummary->setAlignment(Qt::AlignCenter);
+        sideLayout->addWidget(sidebarSummary);
 
         body->addWidget(sidebar);
 
@@ -1086,7 +1227,7 @@ public:
         stack = new QStackedWidget;
         body->addWidget(stack, 1);
 
-        menu.addAction(brandAppIcon(), "Відкрити панель", this, [this] { present(); });
+        menu.addAction(brandAppIcon(), pt::tr("Відкрити панель", "Open Panel"), this, [this] { present(); });
         menu.addSeparator();
 
         // Page 0: Overview
@@ -1102,28 +1243,34 @@ public:
             stack->addWidget(widget);
         };
 
-        addNav("Огляд", "go-home", overviewScroll);
-        addNav("Екран і OCR", "video-display",
+        addNav(pt::tr("Огляд", "Overview"), "go-home", overviewScroll);
+        addNav(pt::tr("Екран і OCR", "Screen & OCR"), "video-display",
                buildCategoryPage(
-                   1, "Екран і розпізнавання тексту",
-                   "Швидке зчитування тексту з будь-якої ділянки екрана та закріплення статичних чи живих фрагментів поверх усіх вікон.",
+                   1, pt::tr("Екран і розпізнавання тексту", "Screen Capture & OCR"),
+                   pt::tr("Швидке зчитування тексту з будь-якої ділянки екрана та закріплення статичних чи живих фрагментів поверх усіх вікон.",
+                          "Extract text from any screen region and pin static or live window crops floating above everything."),
                    {}, captureTools));
-        addNav("Робочий стіл", "user-desktop",
+        addNav(pt::tr("Робочий стіл", "Desktop"), "user-desktop",
                buildCategoryPage(
-                   2, "Інструменти робочого столу",
-                   "Кишеня для перетягування файлів, розумний буфер обміну, Quick Look, пошук у KRunner та розширення Dolphin/Gwenview.",
+                   2, pt::tr("Інструменти робочого столу", "Desktop Utilities"),
+                   pt::tr("Кишеня для перетягування файлів, розумний буфер обміну, Quick Look, пошук у KRunner та розширення Dolphin/Gwenview.",
+                          "Universal Drag Shelf, smart clipboard history, Quick Look preview, KRunner content search, and Dolphin/Gwenview hooks."),
                    {}, desktopTools));
-        addNav("Контекстне меню", "document-properties",
+        addNav(pt::tr("Контекстне меню", "Context Menu"), "document-properties",
                buildCategoryPage(
-                   3, "Контекстне меню Dolphin (ПКМ)",
-                   "Інструменти для зображень, відео, книг EPUB, архівів та будь-яких файлів.",
-                   "Увімкнені модулі автоматично додаються у праву кнопку миші в Dolphin. Вимкнення тумблера миттєво приховує відповідне підменю без видалення інструмента.",
+                   3, pt::tr("Контекстне меню Dolphin (ПКМ)", "Dolphin Right-Click Actions"),
+                   pt::tr("Інструменти для зображень, відео, книг EPUB, архівів та будь-яких файлів.",
+                          "Smart right-click tools for images, video, EPUB books, nested archives, and any file."),
+                   pt::tr("Увімкнені модулі автоматично додаються у праву кнопку миші в Dolphin. Вимкнення тумблера миттєво приховує відповідне підменю без видалення інструмента.",
+                          "Enabled modules appear in Dolphin’s right-click menu automatically. Turning a switch off hides its submenu immediately."),
                    fileTools));
-        addNav("Профілі вікон", "preferences-desktop-virtual",
+        addNav(pt::tr("Профілі вікон", "Window Layouts"), "preferences-desktop-virtual",
                buildCategoryPage(
-                   4, "Просторові профілі вікон KWin",
-                   "Перемикайтеся між готовими робочими розкладками однією комбінацією або зберігайте власні профілі.",
-                   "Якщо потрібні програми ще не запущені, менеджер профілів відкриє їх автоматично та масштабує координати під поточний екран.",
+                   4, pt::tr("Просторові профілі вікон KWin", "Spatial KWin Window Layouts"),
+                   pt::tr("Перемикайтеся між готовими робочими розкладками однією комбінацією або зберігайте власні профілі.",
+                          "Switch between named desktop workspaces with a shortcut or save custom multi-window layouts."),
+                   pt::tr("Якщо потрібні програми ще не запущені, менеджер профілів відкриє їх автоматично та масштабує координати під поточний екран.",
+                          "Missing apps launch automatically and coordinates scale cleanly to your active monitor resolution."),
                    layoutTools));
 
         // Page 5: System Patches & Plasma 6 Tweaks
@@ -1133,9 +1280,9 @@ public:
         patchesLayout->setSpacing(12);
         auto *patchesScroll = new FitScrollArea;
         patchesScroll->setWidget(patchesContainer);
-        addNav("Патчі й твіки", "configure", patchesScroll);
+        addNav(pt::tr("Патчі й твіки", "Patches & Tweaks"), "configure", patchesScroll);
 
-        // Search results page (hidden from navList)
+        // Search results page
         auto *searchContent = new QWidget;
         auto *searchOuter = new QVBoxLayout(searchContent);
         searchOuter->setContentsMargins(24, 20, 24, 20);
@@ -1161,7 +1308,6 @@ public:
             stack->setCurrentIndex(row);
         });
         connect(searchBox, &QLineEdit::textChanged, this, &Panel::filterModules);
-        navList->setCurrentRow(0);
 
         // Bottom status bar
         auto *statusBar = new QFrame;
@@ -1169,22 +1315,64 @@ public:
         auto *sLayout = new QHBoxLayout(statusBar);
         sLayout->setContentsMargins(16, 8, 16, 8);
         sLayout->setSpacing(8);
-        statusIcon.setPixmap(QIcon::fromTheme("dialog-information").pixmap(16, 16));
-        sLayout->addWidget(&statusIcon);
-        statusText.setWordWrap(true);
-        statusText.setTextFormat(Qt::PlainText);
-        sLayout->addWidget(&statusText, 1);
-        auto *hideBtn = new QPushButton(QIcon::fromTheme("window-minimize"), "Згорнути в трей");
+        statusIcon = new QLabel;
+        statusIcon->setPixmap(QIcon::fromTheme("dialog-information").pixmap(16, 16));
+        sLayout->addWidget(statusIcon);
+        statusText = new QLabel(pt::tr("Готово · усі модулі керуються з цієї панелі або системного трею.",
+                                       "Ready · manage modules from this panel or the system tray."));
+        statusText->setWordWrap(true);
+        statusText->setTextFormat(Qt::PlainText);
+        sLayout->addWidget(statusText, 1);
+        auto *hideBtn = new QPushButton(QIcon::fromTheme("window-minimize"),
+                                        pt::tr("Згорнути в трей", "Hide to Tray"));
         hideBtn->setFlat(true);
         hideBtn->setCursor(Qt::PointingHandCursor);
         connect(hideBtn, &QPushButton::clicked, this, &QWidget::hide);
         sLayout->addWidget(hideBtn);
         root->addWidget(statusBar);
 
+        menu.addSeparator();
+        menu.addAction(QIcon::fromTheme("application-exit"), pt::tr("Вийти", "Quit"), qApp, &QApplication::quit);
+        if (tray) {
+            tray->setToolTip(brandAppIcon(), windowTitle(),
+                             pt::tr("Натисніть, щоб відкрити панель", "Click to open panel"));
+            tray->setContextMenu(&menu);
+        }
+
+        initialBootDone = true;
         ready = true;
+        navList->setCurrentRow(qBound(0, restorePage, navList->count() - 1));
         refreshSummary();
         refreshPatchesPage();
         refreshOverview();
+    }
+
+protected:
+    bool event(QEvent *e) override {
+        if (e->type() == QEvent::ApplicationPaletteChange && pt::themeSetting() == QLatin1String("auto")) {
+            setStyleSheet(appStyleSheet(qApp->palette()));
+        }
+        return QWidget::event(e);
+    }
+
+public:
+    Panel() {
+        setObjectName("mainWindow");
+        setWindowTitle("KDE PowerToys");
+        applyCurrentTheme();
+
+        tray = std::make_unique<KStatusNotifierItem>("kde-powertoys");
+        tray->setCategory(KStatusNotifierItem::ApplicationStatus);
+        tray->setStatus(KStatusNotifierItem::Active);
+        tray->setIconByName("powertoys");
+        tray->setIconByPixmap(brandAppIcon());
+        tray->setTitle(windowTitle());
+        tray->setStandardActionsEnabled(false);
+        connect(tray.get(), &KStatusNotifierItem::activateRequested, this, [this](bool, const QPoint &) {
+            present(tray->providedToken());
+        });
+
+        rebuildUi(0);
 
         setMinimumSize(720, 520);
         resize(QSize(1020, 740).boundedTo(screen()->availableSize() * 0.92));
@@ -1194,36 +1382,17 @@ public:
             background("shelf", false);
         });
 
-        menu.addSeparator();
-        menu.addAction(QIcon::fromTheme("application-exit"), "Вийти", qApp, &QApplication::quit);
-        // Do NOT pass `this` (QWidget) as parent: otherwise KStatusNotifierItem runs its own
-        // minimizeRestore() handler and conflicts with our Wayland XDG activation token flow.
-        tray = std::make_unique<KStatusNotifierItem>("kde-powertoys");
-        tray->setCategory(KStatusNotifierItem::ApplicationStatus);
-        tray->setStatus(KStatusNotifierItem::Active);
-        tray->setIconByName("powertoys");
-        tray->setIconByPixmap(brandAppIcon());
-        tray->setTitle(windowTitle());
-        tray->setToolTip(brandAppIcon(), windowTitle(), "Натисніть, щоб відкрити панель");
-        tray->setStandardActionsEnabled(false);
-        tray->setContextMenu(&menu);
-        connect(tray.get(), &KStatusNotifierItem::activateRequested, this, [this](bool, const QPoint &) {
-            present(tray->providedToken());
-        });
-
         connect(&process, &QProcess::finished, this, &Panel::finish);
         connect(&process, &QProcess::errorOccurred, this, [this](auto error) {
             if (error == QProcess::FailedToStart) {
                 if (capturing && reopen) show();
                 capturing = false;
-                report("Не вдалося запустити " + process.program(), true);
+                report(pt::tr("Не вдалося запустити ", "Failed to launch ") + process.program(), true);
             }
         });
     }
 
     void present(const QString &xdgToken = {}) {
-        // Re-map an obscured/other-desktop window onto the current virtual desktop,
-        // then forward Plasma's xdg_activation_v1 token directly to KWin.
         if (isVisible() && !isActiveWindow()) hide();
         setWindowState((windowState() & ~Qt::WindowMinimized) | Qt::WindowActive);
         showNormal();
@@ -1256,7 +1425,7 @@ public:
         }
         if (args.size() == 3 && args[1] == "--page") {
             const int idx = args[2].toInt();
-            if (idx >= 0 && idx < navList->count()) navList->setCurrentRow(idx);
+            if (navList && idx >= 0 && idx < navList->count()) navList->setCurrentRow(idx);
             present();
             return;
         }
@@ -1279,6 +1448,7 @@ int main(int argc, char **argv) {
                                 .absoluteFilePath("../share/icons/hicolor/scalable/apps/powertoys.svg");
     app.setWindowIcon(QFile::exists(iconSvg) ? QIcon(iconSvg) : QIcon::fromTheme("powertoys"));
     app.setQuitOnLastWindowClosed(false);
+    pt::baseSystemPalette();
     KDBusService service(KDBusService::Unique);
     Panel panel;
     QObject::connect(&service, &KDBusService::activateRequested, &panel, &Panel::run);
