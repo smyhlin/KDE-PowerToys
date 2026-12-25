@@ -11,7 +11,7 @@
 #include <QPushButton>
 #include <QSettings>
 #include <QVBoxLayout>
-#include "../theme_i18n.h"
+#include "../ui_kit.h"
 
 static bool launch(QString program, QStringList paths)
 {
@@ -20,10 +20,12 @@ static bool launch(QString program, QStringList paths)
     const auto bin = QCoreApplication::applicationDirPath();
     auto plugins = QDir::cleanPath(bin + "/../lib/pt-dolphin");
     if (!QFileInfo::exists(plugins + "/generic/libpt-dolphin-hooks.so")) {
-        QMessageBox::warning(nullptr, "PowerToys", "Модуль не встановлено: " + plugins);
+        QMessageBox::warning(nullptr, "KDE PowerToys",
+                             pt::tr("Модуль не встановлено: %1", "Hook plugin not installed: %1").arg(plugins));
         return false;
     }
-    if (env.contains("QT_PLUGIN_PATH")) plugins += ':' + env.value("QT_PLUGIN_PATH");
+    const QString existingPluginPath = env.value("QT_PLUGIN_PATH");
+    if (!existingPluginPath.isEmpty()) plugins += ':' + existingPluginPath;
     env.insert("QT_PLUGIN_PATH", plugins);
     env.insert("PT_DOLPHIN_BIN", bin);
     child.setProcessEnvironment(env);
@@ -40,7 +42,10 @@ static bool launch(QString program, QStringList paths)
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
-    pt::applyTheme(app);
+    app.setApplicationName("pt-dolphin");
+    app.setDesktopFileName("local.kde-powertoys");
+    app.setWindowIcon(QIcon::fromTheme("system-file-manager"));
+    pt::applyModernStyle(app);
     auto paths = app.arguments().mid(1);
     if (paths.value(0) == "--dolphin" || paths.value(0) == "--gwenview") {
         const auto program = paths.takeFirst().mid(2);

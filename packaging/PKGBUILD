@@ -1,5 +1,5 @@
 pkgname=kde-powertoys
-pkgver=0.3.1
+pkgver=0.3.2
 pkgrel=1
 pkgdesc='Pure C++20 / Qt6 / KDE Frameworks 6 PowerToys suite and Plasma 6 Wayland system patches'
 arch=('x86_64')
@@ -7,6 +7,7 @@ url='https://github.com/smyhlin/KDE-PowerToys'
 license=('MIT')
 depends=(
   'qt6-base'
+  'qt6-tools'
   'layer-shell-qt'
   'kglobalaccel'
   'kdbusaddons'
@@ -14,11 +15,14 @@ depends=(
   'kwindowsystem'
   'karchive'
   'kio'
+  'kde-cli-tools'
   'syntax-highlighting'
   'gstreamer'
   'gst-plugins-base'
   'gst-plugins-good'
+  'gst-plugin-pipewire'
   'wl-clipboard'
+  'libnotify'
   'spectacle'
   'tesseract'
   'ffmpeg'

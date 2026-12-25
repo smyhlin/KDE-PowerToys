@@ -154,7 +154,8 @@ QList<InstalledApp> scanInstalledApps() {
         "/var/lib/flatpak/exports/share/applications",
     };
     QSet<QString> seen;
-    static const QRegularExpression fieldCodeRe(QStringLiteral(R"(\s+%[fFuUdDnNickvm])"));
+    static const QRegularExpression flatpakWrapRe(QStringLiteral(R"(\s+@@u?\s+%[fFuU]\s+@@)"));
+    static const QRegularExpression fieldCodeRe(QStringLiteral(R"(\s+"?%[fFuUdDnNickvm]"?)"));
 
     for (const QString &dirPath : dirs) {
         QDir d(dirPath);
@@ -186,6 +187,7 @@ QList<InstalledApp> scanInstalledApps() {
                 else if (k == "StartupWMClass" && wmClass.isEmpty()) wmClass = v;
             }
             if (type != "Application" || noDisplay || hidden || name.isEmpty() || execCmd.isEmpty()) continue;
+            execCmd.remove(flatpakWrapRe);
             execCmd.remove(fieldCodeRe);
             execCmd = execCmd.trimmed();
             seen.insert(stem);
@@ -299,13 +301,18 @@ constexpr auto kKwinScript = R"JS(
                     if (typeof p.desktop === 'number') {
                         if (p.desktop === -1) {
                             w.onAllDesktops = true;
+                        } else if (p.desktop === -2) {
+                            if (workspace.currentDesktop) {
+                                w.onAllDesktops = false;
+                                w.desktops = [workspace.currentDesktop];
+                            }
                         } else if (p.desktop >= 0 && p.desktop < desktops.length) {
                             w.onAllDesktops = false;
                             w.desktops = [desktops[p.desktop]];
                         }
                     }
                     if (typeof p.keepAbove === 'boolean') w.keepAbove = p.keepAbove;
-                    let targetScreen = w.output;
+                    let targetScreen = workspace.activeScreen || w.output;
                     if (p.output) {
                         for (const sc of screens) {
                             if (sc && String(sc.name) === p.output) { targetScreen = sc; break; }
@@ -322,7 +329,7 @@ constexpr auto kKwinScript = R"JS(
                             height: Math.max(90, Math.round(p.h * area.height))
                         };
                     }
-                    if (p.max) w.setMaximize(Boolean(p.max & 2), Boolean(p.max & 1));
+                    if (p.max) w.setMaximize(Boolean(p.max & 1), Boolean(p.max & 2));
                     if (p.full) w.fullScreen = true;
                 } catch (err) {}
             } else {
@@ -368,14 +375,15 @@ class KWinBridge : public QObject {
     QDBusConnection bus = QDBusConnection::sessionBus();
     QEventLoop *loop = nullptr;
     QString payload;
+    QString expectedToken;
 
 public:
     KWinBridge() {
-        bus.registerObject("/Layouts", "local.PowerToys.Layouts", this, QDBusConnection::ExportAllSlots);
+        bus.registerObject("/Layouts", "local.PowerToys.Layouts", this, QDBusConnection::ExportScriptableSlots);
     }
 
 public slots:
-    void done(const QString &data) {
+    Q_SCRIPTABLE void done(const QString &data) {
         if (loop) {
             payload = data;
             loop->quit();
@@ -384,6 +392,10 @@ public slots:
 
 public:
     QJsonObject runScript(const QJsonObject *placements, QString *errOut = nullptr) {
+        if (loop) {
+            if (errOut) *errOut = "KWin bridge busy";
+            return {};
+        }
         const QString name = "pt-layouts-" + QUuid::createUuid().toString(QUuid::Id128);
         QTemporaryDir tmp(QDir::tempPath() + "/pt-layouts-XXXXXX");
         if (!tmp.isValid()) {
@@ -417,7 +429,7 @@ public:
         connect(&timer, &QTimer::timeout, &ev, &QEventLoop::quit);
         timer.start(3000);
         kwin.call("start");
-        ev.exec();
+        ev.exec(QEventLoop::ExcludeUserInputEvents);
         loop = nullptr;
         kwin.call("unloadScript", name);
 
@@ -449,7 +461,7 @@ public:
             const QString df = o.value("desktopFile").toString();
             const QString mon = o.value("monitor").toString();
             s.app = canonicalApp(cls, df, mon);
-            s.matchClass = s.app;
+            s.matchClass = !cls.isEmpty() ? cls : (!df.isEmpty() ? df : s.app);
             s.appName = o.value("caption").toString().left(28);
             s.icon = "application-x-executable";
             s.command = cmds.value(s.app);
@@ -479,7 +491,8 @@ public:
         return env;
     }
 
-    QString restoreProfile(const LayoutProfile &profile) {
+    QString restoreProfile(LayoutProfile profile, bool *okOut = nullptr) {
+        if (okOut) *okOut = false;
         if (profile.slotsList.isEmpty()) return pt::tr("У профілі немає вікон.", "Layout has no window slots.");
         QString err;
         KWinEnv env = queryEnv(&err);
@@ -490,8 +503,13 @@ public:
             const QString t2 = target.app.toLower();
             const QString w1 = win.app.toLower();
             const QString w2 = win.matchClass.toLower();
-            return (!t1.isEmpty() && (w1 == t1 || w2 == t1 || w1.contains(t1) || t1.contains(w1))) ||
-                   (!t2.isEmpty() && (w1 == t2 || w2 == t2));
+            if (!t1.isEmpty()) {
+                if ((!w1.isEmpty() && (w1 == t1 || w1.contains(t1) || (w1.size() >= 3 && t1.contains(w1)))) ||
+                    (!w2.isEmpty() && (w2 == t1 || w2.contains(t1) || (w2.size() >= 3 && t1.contains(w2)))))
+                    return true;
+            }
+            if (!t2.isEmpty() && ((!w1.isEmpty() && w1 == t2) || (!w2.isEmpty() && w2 == t2))) return true;
+            return false;
         };
 
         QSet<QString> claimedIds;
@@ -534,13 +552,14 @@ public:
 
         // Wait up to 6s for newly launched windows to appear in KWin
         if (!launchedPids.isEmpty()) {
+            const QList<int> launchedIndices = launchedPids.keys();
             QElapsedTimer elapsed;
             elapsed.start();
             while (elapsed.elapsed() < 6000) {
                 QThread::msleep(220);
                 env = queryEnv();
                 int remaining = 0;
-                for (int idx : missingIndices) {
+                for (int idx : launchedIndices) {
                     if (slotToWinId.contains(idx)) continue;
                     const qint64 wantedPid = launchedPids.value(idx, 0);
                     int found = -1;
@@ -573,7 +592,7 @@ public:
                 {"max", s.maxMode}, {"full", s.full}, {"keepAbove", s.keepAbove}
             };
             if (!s.output.isEmpty()) p["output"] = s.output;
-            if (s.desktop != -2) p["desktop"] = s.desktop;
+            p["desktop"] = s.desktop;
             placements[it.value()] = p;
         }
         if (placements.isEmpty()) {
@@ -585,6 +604,7 @@ public:
             QThread::msleep(350);
             runScript(&placements);
         }
+        if (err.isEmpty() && okOut) *okOut = true;
         return err.isEmpty()
             ? pt::tr("Застосовано вікон: %1 з %2", "Placed %1 of %2 window(s).")
                   .arg(placements.size()).arg(profile.slotsList.size())
@@ -703,6 +723,13 @@ public:
         setMouseTracking(true);
     }
 
+    bool slotVisibleHere(const Slot &s) const {
+        if (filterDesktop == -99) return true;
+        if (s.desktop == -1) return true;
+        if (filterDesktop == 0 && s.desktop == -2) return true;
+        return s.desktop == filterDesktop;
+    }
+
 signals:
     void selectionChanged(int idx);
     void slotsModified();
@@ -721,13 +748,6 @@ private:
         double w = avail.width(), h = w / aspect;
         if (h > avail.height()) { h = avail.height(); w = h * aspect; }
         return QRectF(avail.center().x() - w / 2.0, avail.center().y() - h / 2.0, w, h);
-    }
-
-    bool slotVisibleHere(const Slot &s) const {
-        if (filterDesktop == -99) return true;
-        if (s.desktop == -1) return true;
-        if (filterDesktop == 0 && s.desktop == -2) return true;
-        return s.desktop == filterDesktop;
     }
 
     QRectF slotPixelRect(const Slot &s, const QRectF &mon) const {
@@ -1043,9 +1063,17 @@ class LayoutStudioWindow : public QWidget {
             appTitleLbl_->setText(s->appName.isEmpty() ? s->app : s->appName);
             cmdEdit_->setText(s->command);
             classEdit_->setText(s->matchClass);
-            const int dIdx = deskCombo_->findData(s->desktop);
-            deskCombo_->setCurrentIndex(dIdx >= 0 ? dIdx : 0);
-            const int mIdx = monCombo_->findData(s->output);
+            int dIdx = deskCombo_->findData(s->desktop);
+            if (dIdx < 0) {
+                deskCombo_->addItem(QString("Desktop %1").arg(s->desktop + 1), s->desktop);
+                dIdx = deskCombo_->count() - 1;
+            }
+            deskCombo_->setCurrentIndex(dIdx);
+            int mIdx = monCombo_->findData(s->output);
+            if (mIdx < 0 && !s->output.isEmpty()) {
+                monCombo_->addItem(s->output + " (offline)", s->output);
+                mIdx = monCombo_->count() - 1;
+            }
             monCombo_->setCurrentIndex(mIdx >= 0 ? mIdx : 0);
             xSpin_->setValue(qRound(s->x * 100));
             ySpin_->setValue(qRound(s->y * 100));
@@ -1291,9 +1319,8 @@ public:
         // Geometry spins
         auto *geomGrid = new QGridLayout;
         geomGrid->setSpacing(6);
-        auto mkSpin = [] { auto *s = new QSpinBox; s->setRange(0, 100); s->setSuffix("%"); return s; };
-        xSpin_ = mkSpin(); ySpin_ = mkSpin(); wSpin_ = mkSpin(); hSpin_ = mkSpin();
-        wSpin_->setMinimum(5); hSpin_->setMinimum(5);
+        auto mkSpin = [](int lo, int hi) { auto *s = new QSpinBox; s->setRange(lo, hi); s->setSuffix("%"); return s; };
+        xSpin_ = mkSpin(0, 95); ySpin_ = mkSpin(0, 95); wSpin_ = mkSpin(5, 100); hSpin_ = mkSpin(5, 100);
         geomGrid->addWidget(new QLabel("X:"), 0, 0); geomGrid->addWidget(xSpin_, 0, 1);
         geomGrid->addWidget(new QLabel("Y:"), 0, 2); geomGrid->addWidget(ySpin_, 0, 3);
         geomGrid->addWidget(new QLabel("W:"), 1, 0); geomGrid->addWidget(wSpin_, 1, 1);
@@ -1359,7 +1386,17 @@ public:
         });
         connect(desktopBar_, &QTabBar::currentChanged, this, [this](int idx) {
             canvas_->filterDesktop = desktopBar_->tabData(idx).toInt();
+            if (auto *p = curProfile()) {
+                if (canvas_->selectedIdx >= 0 && canvas_->selectedIdx < p->slotsList.size() &&
+                    !canvas_->slotVisibleHere(p->slotsList[canvas_->selectedIdx])) {
+                    canvas_->selectedIdx = -1;
+                    for (int i = 0; i < p->slotsList.size(); ++i) {
+                        if (canvas_->slotVisibleHere(p->slotsList[i])) { canvas_->selectedIdx = i; break; }
+                    }
+                }
+            }
             canvas_->update();
+            syncInspector();
         });
         connect(snapCb, &QCheckBox::toggled, this, [this](bool on) { canvas_->snapGrid = on; });
         connect(canvas_, &LayoutCanvas::selectionChanged, this, [this] { syncInspector(); });
@@ -1375,10 +1412,10 @@ public:
             s->matchClass = classEdit_->text().trimmed();
             s->desktop = deskCombo_->currentData().toInt();
             s->output = monCombo_->currentData().toString();
-            s->x = xSpin_->value() / 100.0;
-            s->y = ySpin_->value() / 100.0;
-            s->w = qMin(1.0 - s->x, wSpin_->value() / 100.0);
-            s->h = qMin(1.0 - s->y, hSpin_->value() / 100.0);
+            s->x = qBound(0.0, xSpin_->value() / 100.0, 0.95);
+            s->y = qBound(0.0, ySpin_->value() / 100.0, 0.95);
+            s->w = qBound(0.05, wSpin_->value() / 100.0, 1.0 - s->x);
+            s->h = qBound(0.05, hSpin_->value() / 100.0, 1.0 - s->y);
             s->maxMode = maxCb_->isChecked() ? 3 : 0;
             s->full = fullCb_->isChecked();
             s->keepAbove = topCb_->isChecked();
@@ -1422,8 +1459,8 @@ public:
             auto *s = curSlot();
             if (!p || !s) return;
             Slot copy = *s;
-            copy.x = qMin(0.85, copy.x + 0.05);
-            copy.y = qMin(0.85, copy.y + 0.05);
+            copy.x = qBound(0.0, copy.x + 0.05, qMax(0.0, 1.0 - copy.w));
+            copy.y = qBound(0.0, copy.y + 0.05, qMax(0.0, 1.0 - copy.h));
             p->slotsList.append(copy);
             persist();
             rebuildProfileList(currentProfile_);
@@ -1510,8 +1547,14 @@ public:
             rebuildProfileList(profiles_.size() - 1);
             statusLbl_->setText(pt::tr("Захоплено вікон: %1", "Captured %1 window(s).").arg(np.slotsList.size()));
         });
-        connect(applyBtn, &QPushButton::clicked, this, [this] {
-            if (auto *p = curProfile()) statusLbl_->setText(bridge_.restoreProfile(*p));
+        connect(applyBtn, &QPushButton::clicked, this, [this, applyBtn] {
+            if (auto *p = curProfile()) {
+                const LayoutProfile snapshot = *p;
+                applyBtn->setEnabled(false);
+                const QString res = bridge_.restoreProfile(snapshot);
+                applyBtn->setEnabled(true);
+                statusLbl_->setText(res);
+            }
         });
         connect(expBtn, &QPushButton::clicked, this, [this] {
             auto *p = curProfile();
@@ -1560,8 +1603,10 @@ int main(int argc, char **argv) {
         const int num = args[pIdx + 1].toInt();
         const auto profiles = loadAllProfiles();
         if (num >= 1 && num <= profiles.size()) {
-            bridge.restoreProfile(profiles[num - 1]);
-            return 0;
+            bool ok = false;
+            const QString msg = bridge.restoreProfile(profiles[num - 1], &ok);
+            if (!ok) QTextStream(stderr) << msg << '\n';
+            return ok ? 0 : 1;
         }
         return 1;
     }
@@ -1570,8 +1615,10 @@ int main(int argc, char **argv) {
         const QString wanted = args[rIdx + 1];
         for (const auto &p : loadAllProfiles()) {
             if (p.id == wanted || p.name == wanted) {
-                bridge.restoreProfile(p);
-                return 0;
+                bool ok = false;
+                const QString msg = bridge.restoreProfile(p, &ok);
+                if (!ok) QTextStream(stderr) << msg << '\n';
+                return ok ? 0 : 1;
             }
         }
         return 1;

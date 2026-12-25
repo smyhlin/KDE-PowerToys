@@ -40,11 +40,13 @@ QString arkLibPath() {
 QString kread(const QString &file, const QString &group, const QString &key, const QString &def = {}) {
     QProcess p;
     p.start("kreadconfig6", {"--file", file, "--group", group, "--key", key, "--default", def});
-    p.waitForFinished(4000);
+    if (!p.waitForFinished(4000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
+        return def;
+    }
     return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
 }
 
-void kwrite(const QString &file, const QString &group, const QString &key, const QString &val) {
+bool kwrite(const QString &file, const QString &group, const QString &key, const QString &val, QString *errOut = nullptr) {
     QStringList args{"--notify", "--file", file, "--group", group, "--key", key};
     if (val == "__DELETE__") {
         args << "--delete";
@@ -54,7 +56,20 @@ void kwrite(const QString &file, const QString &group, const QString &key, const
     }
     QProcess p;
     p.start("kwriteconfig6", args);
-    p.waitForFinished(4000);
+    if (!p.waitForFinished(4000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
+        if (errOut) {
+            const QString se = QString::fromUtf8(p.readAllStandardError()).trimmed();
+            *errOut = QString("kwriteconfig6 failed (%1/%2/%3): %4")
+                          .arg(file, group, key, se.isEmpty() ? p.errorString() : se);
+        }
+        return false;
+    }
+    return true;
+}
+
+QString shSingleQuote(QString s) {
+    s.replace('\'', "'\\''");
+    return "'" + s + "'";
 }
 
 void reloadSubsystem(const QString &kind) {
@@ -230,14 +245,14 @@ const QList<PatchDef> &allPatches() {
             "Tame Baloo: Exclude Dev & Model Folders",
             "Забороняє індексатору Baloo навантажувати CPU й SSD на величезних теках розробки та AI-моделях.",
             "Stops KDE’s Baloo indexer from burning CPU/SSD on build artifacts, virtualenvs, and model weights.",
-            "baloofilerc [Basic Settings]: виключення node_modules, .venv, build, target, .cargo, .git, __pycache__, *.gguf, *.safetensors.",
-            "baloofilerc [Basic Settings]: excludes node_modules, .venv, build, target, .cargo, .git, __pycache__, *.gguf, *.safetensors.",
+            "baloofilerc [General]: виключення node_modules, .venv, build, target, .cargo, .git, __pycache__, *.gguf, *.safetensors.",
+            "baloofilerc [General]: excludes node_modules, .venv, build, target, .cargo, .git, __pycache__, *.gguf, *.safetensors.",
             {
-                {"baloofilerc", "Basic Settings", "exclude filters",
+                {"baloofilerc", "General", "exclude filters",
                  "*~,*.part,*.o,*.la,*.lo,*.loT,*.moc,moc_*.cpp,qrc_*.cpp,ui_*.h,cmake_install.cmake,CMakeCache.txt,CTestTestfile.cmake,libtool,config.status,confdefs.h,autom4te,conftest,confstat,Makefile.am,*.gcode,.ninja_deps,.ninja_log,build.ninja,*.csproj,*.m4,*.rej,*.gmo,*.pc,*.omf,*.aux,*.tmp,*.po,*.vm*,*.nvram,*.rcore,*.swp,*.swap,lzo,litmain.sh,*.orig,.histfile.*,.xsession-errors*,*.map,*.so,*.a,*.db,*.qrc,*.ini,*.init,*.img,*.vdi,*.vbox*,vbox.log,*.qcow2,*.vmdk,*.vhd,*.vhdx,*.sql,*.sql.gz,*.ytdl,*.class,*.pyc,*.pyo,*.elc,*.qmlc,*.jsc,*.fastq,*.fq,*.gb,*.fasta,*.fna,*.gbff,*.faa,po,CVS,.svn,.git,_darcs,.bzr,.hg,CMakeFiles,CMakeTmp,CMakeTmpQmake,.moc,.obj,.pch,.uic,.npm,.yarn,.yarn-cache,__pycache__,node_modules,node_packages,nbproject,.venv,venv,build,target,.cargo,*.gguf,*.safetensors,*.pth,*.ckpt",
                  "__DELETE__"},
             },
-            "baloofilerc", "Basic Settings", "exclude filters", ""
+            "baloofilerc", "General", "exclude filters", ""
         },
         {
             "okular_power", "okular", "", true,
@@ -300,11 +315,11 @@ const QList<PatchDef> &allPatches() {
             "Wayland: Disable Middle-Click Paste",
             "Прибирає випадкову вставку виділеного тексту при натисканні на коліщатко миші — миттєво наживо (Wayland, XWayland, GTK, Klipper) без перелогіну.",
             "Stops accidental primary-selection pasting on middle-click immediately (Wayland, XWayland, GTK, Klipper) — no logout needed.",
-            "kwinrc EnablePrimarySelection=false + gtk-3/4 gtk-enable-primary-paste=false + klipperrc IgnoreSelection=true + живий нейтралізатор у фоні.",
-            "kwinrc EnablePrimarySelection=false + gtk-3/4 gtk-enable-primary-paste=false + klipperrc IgnoreSelection=true + live background neutralizer.",
+            "kwinrc EnablePrimarySelection=false + gtk-3/4 gtk-enable-primary-paste=false + klipperrc SaveSelection=false + живий нейтралізатор у фоні.",
+            "kwinrc EnablePrimarySelection=false + gtk-3/4 gtk-enable-primary-paste=false + klipperrc SaveSelection=false + live background neutralizer.",
             {
                 {"kwinrc", "Wayland", "EnablePrimarySelection", "false", "true"},
-                {"klipperrc", "General", "IgnoreSelection", "true", "false"},
+                {"klipperrc", "General", "SaveSelection", "false", "true"},
                 {"klipperrc", "General", "SyncClipboards", "false", "false"},
             },
             "kwinrc", "Wayland", "EnablePrimarySelection", "false"
@@ -329,7 +344,7 @@ bool isApplied(const QString &id) {
         return hasManagedBlock(QDir::homePath() + "/.config/electron-flags.conf");
     }
     if (id == "tame_baloo") {
-        return kread("baloofilerc", "Basic Settings", "exclude filters").contains("*.safetensors");
+        return kread("baloofilerc", "General", "exclude filters").contains("*.safetensors");
     }
     for (const auto &p : allPatches()) {
         if (p.id == id) {
@@ -341,9 +356,6 @@ bool isApplied(const QString &id) {
 
 bool setPatch(const QString &id, bool enable, QString *errOut = nullptr) {
     if (id == "ark_dnd") {
-        QSettings s("KDEPowerToys", "kde-powertoys");
-        s.setValue("patches/ark_dnd", enable);
-        s.sync();
         const QString bin = QDir::homePath() + "/.local/bin/ark";
         const QString desk = QDir::homePath() + "/.local/share/applications/org.kde.ark.desktop";
         if (enable) {
@@ -353,39 +365,46 @@ bool setPatch(const QString &id, bool enable, QString *errOut = nullptr) {
                 return false;
             }
             const QString script = QString(
-                "#!/bin/sh\n%1\nLIB=\"%2\"\n"
+                "#!/bin/sh\n%1\nLIB=%2\n"
                 "if [ ! -r \"$LIB\" ]; then LIB=\"$HOME/.local/lib/pt-patches/libpt-ark-dnd.so\"; fi\n"
                 "if [ ! -r \"$LIB\" ]; then LIB=\"/usr/lib/pt-patches/libpt-ark-dnd.so\"; fi\n"
                 "if [ -r \"$LIB\" ]; then\n    export LD_PRELOAD=\"$LIB${LD_PRELOAD:+:$LD_PRELOAD}\"\nfi\n"
-                "exec /usr/bin/ark \"$@\"\n").arg(kArkMarker, lib);
+                "exec /usr/bin/ark \"$@\"\n").arg(kArkMarker, shSingleQuote(lib));
             if (!writeFileText(bin, script,
                                QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner |
                                QFile::ReadGroup | QFile::ExeGroup | QFile::ReadOther | QFile::ExeOther)) {
                 if (errOut) *errOut = "Cannot write " + bin;
                 return false;
             }
+            const QString quotedBin = bin.contains(' ') ? ('"' + bin + '"') : bin;
             QString sysDesk;
             if (readFileText("/usr/share/applications/org.kde.ark.desktop", sysDesk)) {
                 QStringList outLines;
                 for (auto line : sysDesk.split('\n')) {
-                    if (line.startsWith("Exec=/usr/bin/ark")) line.replace(0, 17, "Exec=" + bin);
-                    else if (line.startsWith("Exec=ark")) line.replace(0, 8, "Exec=" + bin);
+                    if (line.startsWith("Exec=/usr/bin/ark")) line.replace(0, 17, "Exec=" + quotedBin);
+                    else if (line.startsWith("Exec=ark")) line.replace(0, 8, "Exec=" + quotedBin);
                     outLines << line;
                 }
-                writeFileText(desk, outLines.join('\n'));
+                if (!writeFileText(desk, outLines.join('\n'))) {
+                    if (errOut) *errOut = "Cannot write " + desk;
+                    return false;
+                }
                 QProcess::startDetached("kbuildsycoca6", {});
             }
         } else {
             QString txt;
             if (readFileText(bin, txt) && txt.contains(kArkMarker)) {
                 QFile::remove(bin);
-                QString dtxt;
-                if (readFileText(desk, dtxt) && dtxt.contains(bin)) {
-                    QFile::remove(desk);
-                    QProcess::startDetached("kbuildsycoca6", {});
-                }
+            }
+            QString dtxt;
+            if (readFileText(desk, dtxt) && dtxt.contains(bin)) {
+                QFile::remove(desk);
+                QProcess::startDetached("kbuildsycoca6", {});
             }
         }
+        QSettings s("KDEPowerToys", "kde-powertoys");
+        s.setValue("patches/ark_dnd", enable);
+        s.sync();
         return true;
     }
     if (id == "portal_everywhere") {
@@ -402,28 +421,81 @@ bool setPatch(const QString &id, bool enable, QString *errOut = nullptr) {
         }
         return ok;
     }
+    if (id == "tame_baloo") {
+        const QStringList devExcludes = {
+            ".git", "__pycache__", "node_modules", "node_packages", ".venv", "venv",
+            "build", "target", ".cargo", "*.gguf", "*.safetensors", "*.pth", "*.ckpt"
+        };
+        // Clean up any legacy [Basic Settings] key from older versions
+        kwrite("baloofilerc", "Basic Settings", "exclude filters", "__DELETE__");
+        const QString current = kread("baloofilerc", "General", "exclude filters");
+        QStringList items = current.split(',', Qt::SkipEmptyParts);
+        for (auto &it : items) it = it.trimmed();
+        if (enable) {
+            if (items.isEmpty()) {
+                // Start from KDE Baloo defaults + dev/model excludes
+                for (const auto &p : allPatches()) {
+                    if (p.id == "tame_baloo" && !p.kentries.isEmpty()) {
+                        items = p.kentries.first().onVal.split(',', Qt::SkipEmptyParts);
+                        break;
+                    }
+                }
+            }
+            for (const QString &ex : devExcludes) {
+                if (!items.contains(ex)) items << ex;
+            }
+            if (!kwrite("baloofilerc", "General", "exclude filters", items.join(','), errOut)) return false;
+        } else {
+            for (const QString &ex : devExcludes) items.removeAll(ex);
+            const QString val = items.isEmpty() ? QStringLiteral("__DELETE__") : items.join(',');
+            if (!kwrite("baloofilerc", "General", "exclude filters", val, errOut)) return false;
+        }
+        reloadSubsystem("baloo");
+        return true;
+    }
     if (id == "wayland_no_midpaste") {
-        kwrite("kwinrc", "Wayland", "EnablePrimarySelection", enable ? "false" : "true");
-        kwrite("klipperrc", "General", "IgnoreSelection", enable ? "true" : "false");
+        if (!kwrite("kwinrc", "Wayland", "EnablePrimarySelection", enable ? "false" : "true", errOut)) return false;
+        if (!kwrite("klipperrc", "General", "SaveSelection", enable ? "false" : "true", errOut)) return false;
         kwrite("klipperrc", "General", "SyncClipboards", "false");
+        // Clean up legacy Plasma 5 key if written by older PowerToys version
+        kwrite("klipperrc", "General", "IgnoreSelection", "__DELETE__");
         for (const char *ver : {"gtk-3.0", "gtk-4.0"}) {
             const QString iniPath = QDir::homePath() + QString("/.config/%1/settings.ini").arg(ver);
             QString text;
             readFileText(iniPath, text);
-            QStringList lines = text.split('\n');
-            bool hasSettings = false, replaced = false;
-            for (auto &line : lines) {
-                if (line.trimmed() == "[Settings]") hasSettings = true;
-                if (line.trimmed().startsWith("gtk-enable-primary-paste=")) {
-                    line = QString("gtk-enable-primary-paste=%1").arg(enable ? "false" : "true");
-                    replaced = true;
+            QStringList lines = text.isEmpty() ? QStringList{} : text.split('\n');
+            bool inSettings = false, hasSettings = false, replaced = false;
+            int insertIdx = -1;
+            for (int i = 0; i < lines.size(); ++i) {
+                const QString trLine = lines[i].trimmed();
+                if (trLine.startsWith('[') && trLine.endsWith(']')) {
+                    if (inSettings && !replaced && insertIdx < 0) insertIdx = i;
+                    inSettings = (trLine == "[Settings]");
+                    if (inSettings) hasSettings = true;
+                    continue;
+                }
+                if (inSettings && trLine.contains('=')) {
+                    const QString keyName = trLine.section('=', 0, 0).trimmed();
+                    if (keyName == QLatin1String("gtk-enable-primary-paste")) {
+                        lines[i] = QString("gtk-enable-primary-paste=%1").arg(enable ? "false" : "true");
+                        replaced = true;
+                    }
                 }
             }
+            const QString kv = QString("gtk-enable-primary-paste=%1").arg(enable ? "false" : "true");
             if (!replaced) {
-                if (!hasSettings) lines << "[Settings]";
-                lines << QString("gtk-enable-primary-paste=%1").arg(enable ? "false" : "true");
+                if (!hasSettings) {
+                    lines << "[Settings]" << kv;
+                } else if (insertIdx >= 0) {
+                    lines.insert(insertIdx, kv);
+                } else {
+                    lines << kv;
+                }
             }
-            writeFileText(iniPath, lines.join('\n').trimmed() + "\n");
+            if (!writeFileText(iniPath, lines.join('\n').trimmed() + "\n")) {
+                if (errOut) *errOut = "Cannot write " + iniPath;
+                return false;
+            }
         }
         QProcess::execute("gsettings", {"set", "org.gnome.desktop.interface", "gtk-enable-primary-paste",
                                         enable ? "false" : "true"});
@@ -441,7 +513,7 @@ bool setPatch(const QString &id, bool enable, QString *errOut = nullptr) {
     for (const auto &p : allPatches()) {
         if (p.id != id) continue;
         for (const auto &e : p.kentries) {
-            kwrite(e.file, e.group, e.key, enable ? e.onVal : e.offVal);
+            if (!kwrite(e.file, e.group, e.key, enable ? e.onVal : e.offVal, errOut)) return false;
         }
         reloadSubsystem(p.reload);
         return true;
@@ -501,11 +573,21 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (rawArgs.contains("--reset-all")) {
-            for (const auto &p : allPatches()) setPatch(p.id, false, &err);
-            return 0;
+            bool ok = true;
+            for (const auto &p : allPatches()) {
+                if (!setPatch(p.id, false, &err)) {
+                    QTextStream(stderr) << err << "\n";
+                    ok = false;
+                }
+            }
+            return ok ? 0 : 1;
         }
-        for (int i = 0; i + 1 < rawArgs.size(); ++i) {
+        for (int i = 0; i < rawArgs.size(); ++i) {
             if (rawArgs[i] == "--apply" || rawArgs[i] == "--revert") {
+                if (i + 1 >= rawArgs.size()) {
+                    QTextStream(stderr) << "Missing patch id for " << rawArgs[i] << "\n";
+                    return 2;
+                }
                 if (!setPatch(rawArgs[i + 1], rawArgs[i] == "--apply", &err)) {
                     QTextStream(stderr) << err << "\n";
                     return 2;
@@ -513,10 +595,13 @@ int main(int argc, char **argv) {
                 return 0;
             }
         }
-        return 0;
+        return 2;
     }
 
     QApplication app(argc, argv);
+    app.setApplicationName("pt-patches");
+    app.setDesktopFileName("local.kde-powertoys");
+    app.setWindowIcon(QIcon::fromTheme("configure"));
     pt::applyModernStyle(app);
     if (!langOverride.isEmpty()) pt::setLangOverride(langOverride);
 
@@ -615,14 +700,28 @@ int main(int argc, char **argv) {
         }
     };
     QObject::connect(recBtn, &QPushButton::clicked, &win, [&] {
-        for (const auto &p : allPatches()) if (p.recommended) setPatch(p.id, true);
+        QStringList errs;
+        for (const auto &p : allPatches()) {
+            QString e;
+            if (p.recommended && !setPatch(p.id, true, &e)) errs << e;
+        }
         refresh();
-        status->setText(pt::tr("Рекомендовані патчі застосовано.", "Recommended patches applied."));
+        if (!errs.isEmpty()) QMessageBox::warning(&win, "KDE PowerToys", errs.join('\n'));
+        status->setText(errs.isEmpty()
+                            ? pt::tr("Рекомендовані патчі застосовано.", "Recommended patches applied.")
+                            : pt::tr("Застосовано з помилками: %1", "Applied with %1 error(s).").arg(errs.size()));
     });
     QObject::connect(rstBtn, &QPushButton::clicked, &win, [&] {
-        for (const auto &p : allPatches()) setPatch(p.id, false);
+        QStringList errs;
+        for (const auto &p : allPatches()) {
+            QString e;
+            if (!setPatch(p.id, false, &e)) errs << e;
+        }
         refresh();
-        status->setText(pt::tr("Усі твіки скинуто.", "All tweaks reset."));
+        if (!errs.isEmpty()) QMessageBox::warning(&win, "KDE PowerToys", errs.join('\n'));
+        status->setText(errs.isEmpty()
+                            ? pt::tr("Усі твіки скинуто.", "All tweaks reset.")
+                            : pt::tr("Скинуто з помилками: %1", "Reset with %1 error(s).").arg(errs.size()));
     });
 
     win.show();

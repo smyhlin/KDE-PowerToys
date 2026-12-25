@@ -1,14 +1,15 @@
 [Unit]
 Description=KDE PowerToys panel and shortcuts
 PartOf=graphical-session.target
-After=graphical-session-pre.target
+After=plasma-workspace.target graphical-session-pre.target
 
 [Service]
 Type=dbus
 BusName=local.kde-powertoys
 ExecStart=@POWERTOYS_EXEC@ --background
 Restart=on-failure
-TimeoutStartSec=12
+RestartSec=2
+TimeoutStartSec=15
 TimeoutStopSec=5
 
 [Install]

@@ -3,7 +3,8 @@ set -euo pipefail
 build=$1
 shift
 prefix="$HOME/.local"
-exec 9>"$XDG_RUNTIME_DIR/kde-powertoys-deploy.lock"
+lock_dir="${XDG_RUNTIME_DIR:-/tmp}"
+exec 9>"$lock_dir/kde-powertoys-deploy-$(id -u).lock"
 flock 9
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -39,6 +40,10 @@ if ! systemctl --user is-active --quiet powertoys-panel.service; then
         systemctl --user stop kde-powertoys.service
     elif qdbus6 | grep -Fx ' local.kde-powertoys' >/dev/null; then
         "$prefix/bin/kde-powertoys" --quit
+        for _ in {1..30}; do
+            qdbus6 | grep -Fx ' local.kde-powertoys' >/dev/null || break
+            sleep 0.1
+        done
     fi
     systemctl --user start powertoys-panel.service
 elif [[ -n $changes ]]; then
@@ -47,6 +52,9 @@ elif [[ -n $changes ]]; then
     fi
     if grep -qE 'bin/pt-paste' <<<"$changes"; then
         "$prefix/bin/pt-paste" --quit >/dev/null 2>&1 || true
+    fi
+    if grep -qE 'bin/pt-search' <<<"$changes"; then
+        pkill -u "$(id -u)" -f 'pt-search --runner' >/dev/null 2>&1 || true
     fi
     systemctl --user restart powertoys-panel.service
 fi

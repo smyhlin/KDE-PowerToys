@@ -17,8 +17,8 @@ const QHash<QChar, QChar> &enToUkMap() {
         {u'h', u'р'}, {u'j', u'о'}, {u'k', u'л'}, {u'l', u'д'}, {u';', u'ж'},
         {u'\'', u'є'},
         {u'z', u'я'}, {u'x', u'ч'}, {u'c', u'с'}, {u'v', u'м'}, {u'b', u'и'},
-        {u'n', u'т'}, {u'm', u'ь'}, {u',', u'б'}, {u'.', u'ю'},
-        {u'`', u'\''}, {u'~', u'₴'},
+        {u'n', u'т'}, {u'm', u'ь'}, {u',', u'б'}, {u'.', u'ю'}, {u'/', u'.'},
+        {u'\\', u'ґ'}, {u'`', u'\''}, {u'~', u'₴'},
         {u'Q', u'Й'}, {u'W', u'Ц'}, {u'E', u'У'}, {u'R', u'К'}, {u'T', u'Е'},
         {u'Y', u'Н'}, {u'U', u'Г'}, {u'I', u'Ш'}, {u'O', u'Щ'}, {u'P', u'З'},
         {u'{', u'Х'}, {u'}', u'Ї'},
@@ -26,7 +26,8 @@ const QHash<QChar, QChar> &enToUkMap() {
         {u'H', u'Р'}, {u'J', u'О'}, {u'K', u'Л'}, {u'L', u'Д'}, {u':', u'Ж'},
         {u'"', u'Є'},
         {u'Z', u'Я'}, {u'X', u'Ч'}, {u'C', u'С'}, {u'V', u'М'}, {u'B', u'И'},
-        {u'N', u'Т'}, {u'M', u'Ь'}, {u'<', u'Б'}, {u'>', u'Ю'},
+        {u'N', u'Т'}, {u'M', u'Ь'}, {u'<', u'Б'}, {u'>', u'Ю'}, {u'?', u','},
+        {u'|', u'Ґ'},
     };
     return map;
 }
@@ -38,6 +39,7 @@ const QHash<QChar, QChar> &enToRuMap() {
         m.insert(u'\'', u'э'); m.insert(u'"', u'Э');
         m.insert(u']', u'ъ'); m.insert(u'}', u'Ъ');
         m.insert(u'`', u'ё'); m.insert(u'~', u'Ё');
+        m.remove(u'\\'); m.remove(u'|');
         return m;
     }();
     return map;
@@ -113,29 +115,42 @@ struct CleanReport {
 QString cleanUrl(const QString &raw, QStringList *removedParams = nullptr) {
     QString urlStr = raw;
     QString suffix;
-    while (!urlStr.isEmpty() && QStringLiteral(".,;:!?)>]\"'").contains(urlStr.back())) {
-        suffix.prepend(urlStr.back());
+    while (!urlStr.isEmpty()) {
+        const QChar back = urlStr.back();
+        if (back == ')' && urlStr.count(')') <= urlStr.count('(')) break;
+        if (back == ']' && urlStr.count(']') <= urlStr.count('[')) break;
+        if (!QStringLiteral(".,;:!?)>]\"'").contains(back)) break;
+        suffix.prepend(back);
         urlStr.chop(1);
     }
-    QUrl url(urlStr);
+    QUrl url(urlStr, QUrl::StrictMode);
+    if (!url.isValid()) url = QUrl(urlStr);
     if (!url.isValid() || !url.hasQuery()) return raw;
 
-    QUrlQuery q(url);
-    const auto items = q.queryItems(QUrl::FullyDecoded);
-    QUrlQuery cleaned;
+    // Operate on raw percent-encoded query pairs to preserve %26, %3D, %2B, and bare flags losslessly
+    const QString rawQuery = url.query(QUrl::FullyEncoded);
+    const QStringList parts = rawQuery.split('&', Qt::KeepEmptyParts);
+    QStringList kept;
     bool removedAny = false;
-    for (const auto &pair : items) {
-        if (isTrackingParam(pair.first)) {
+    for (const QString &part : parts) {
+        const int eq = part.indexOf('=');
+        const QString rawKey = (eq >= 0) ? part.left(eq) : part;
+        const QString decodedKey = QUrl::fromPercentEncoding(rawKey.toUtf8());
+        if (isTrackingParam(decodedKey)) {
             removedAny = true;
-            if (removedParams && !removedParams->contains(pair.first)) {
-                removedParams->append(pair.first);
+            if (removedParams && !removedParams->contains(decodedKey)) {
+                removedParams->append(decodedKey);
             }
         } else {
-            cleaned.addQueryItem(pair.first, pair.second);
+            kept.append(part);
         }
     }
     if (!removedAny) return raw;
-    url.setQuery(cleaned);
+    if (kept.isEmpty()) {
+        url.setQuery(QString());
+    } else {
+        url.setQuery(kept.join('&'), QUrl::StrictMode);
+    }
     return url.toString(QUrl::FullyEncoded) + suffix;
 }
 
@@ -202,7 +217,7 @@ QString cleanText(QString text) {
 
 // Ukrainian transliteration (KMU 2010 standard)
 QString transliterateUaToLatin(const QString &input) {
-    static const QHash<QChar, QString> table = {
+    static const QHash<QChar, QString> lowerMap = {
         {u'а', "a"}, {u'б', "b"}, {u'в', "v"}, {u'г', "h"}, {u'ґ', "g"},
         {u'д', "d"}, {u'е', "e"}, {u'є', "ie"}, {u'ж', "zh"}, {u'з', "z"},
         {u'и', "y"}, {u'і', "i"}, {u'ї', "i"}, {u'й', "i"}, {u'к', "k"},
@@ -210,28 +225,43 @@ QString transliterateUaToLatin(const QString &input) {
         {u'р', "r"}, {u'с', "s"}, {u'т', "t"}, {u'у', "u"}, {u'ф', "f"},
         {u'х', "kh"}, {u'ц', "ts"}, {u'ч', "ch"}, {u'ш', "sh"}, {u'щ', "shch"},
         {u'ь', ""}, {u'ю', "iu"}, {u'я', "ia"}, {u'\'', ""},
-        {u'А', "A"}, {u'Б', "B"}, {u'В', "V"}, {u'Г', "H"}, {u'Ґ', "G"},
-        {u'Д', "D"}, {u'Е', "E"}, {u'Є', "Ye"}, {u'Ж', "Zh"}, {u'З', "Z"},
-        {u'И', "Y"}, {u'І', "I"}, {u'Ї', "Yi"}, {u'Й', "Y"}, {u'К', "K"},
-        {u'Л', "L"}, {u'М', "M"}, {u'Н', "N"}, {u'О', "O"}, {u'П', "P"},
-        {u'Р', "R"}, {u'С', "S"}, {u'Т', "T"}, {u'У', "U"}, {u'Ф', "F"},
-        {u'Х', "Kh"}, {u'Ц', "Ts"}, {u'Ч', "Ch"}, {u'Ш', "Sh"}, {u'Щ', "Shch"},
-        {u'Ь', ""}, {u'Ю', "Yu"}, {u'Я', "Ya"},
     };
     QString out;
     out.reserve(input.size() * 2);
     for (int i = 0; i < input.size(); ++i) {
         const QChar c = input[i];
+        const bool isUpper = c.isUpper();
+        const QChar low = c.toLower();
         const bool wordStart = (i == 0 || !input[i - 1].isLetter());
+
+        QString rep;
+        bool matched = false;
         if (wordStart) {
-            if (c == u'є') { out += "ye"; continue; }
-            if (c == u'ї') { out += "yi"; continue; }
-            if (c == u'й') { out += "y"; continue; }
-            if (c == u'ю') { out += "yu"; continue; }
-            if (c == u'я') { out += "ya"; continue; }
+            if (low == u'є') { rep = "ye"; matched = true; }
+            else if (low == u'ї') { rep = "yi"; matched = true; }
+            else if (low == u'й') { rep = "y"; matched = true; }
+            else if (low == u'ю') { rep = "yu"; matched = true; }
+            else if (low == u'я') { rep = "ya"; matched = true; }
         }
-        auto it = table.constFind(c);
-        out += (it != table.cend()) ? it.value() : QString(c);
+        if (!matched) {
+            auto it = lowerMap.constFind(low);
+            if (it != lowerMap.cend()) {
+                rep = it.value();
+                matched = true;
+            }
+        }
+        if (!matched) {
+            out += c;
+            continue;
+        }
+        if (isUpper && !rep.isEmpty()) {
+            const bool nextUpper = (i + 1 < input.size() && input[i + 1].isUpper());
+            const bool prevUpper = (i > 0 && input[i - 1].isUpper());
+            const bool nextLower = (i + 1 < input.size() && input[i + 1].isLower());
+            if (nextUpper || (prevUpper && !nextLower)) rep = rep.toUpper();
+            else rep[0] = rep[0].toUpper();
+        }
+        out += rep;
     }
     return out;
 }
@@ -287,20 +317,22 @@ QString invertCase(const QString &input) {
 // Heuristic: check if short clipboard snippet looks like mistyped QWERTY-for-Cyrillic
 bool looksLikeMistypedLayout(const QString &s) {
     const QString t = s.trimmed();
-    if (t.isEmpty() || t.size() > 300 || t.contains("://") || t.contains('\n')) return false;
+    if (t.isEmpty() || t.size() > 300 || t.contains("://") || t.contains('\n') ||
+        t.contains('/') || t.contains('\\') || t.contains('_')) {
+        return false;
+    }
     int latin = 0, cyr = 0, punctInWord = 0;
     for (int i = 0; i < t.size(); ++i) {
         const QChar c = t[i];
         const ushort u = c.unicode();
         if ((u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z')) ++latin;
         else if (u >= 0x0400 && u <= 0x04FF) ++cyr;
-        else if ((c == ';' || c == '\'' || c == '[' || c == ']' || c == ',' || c == '.') &&
+        else if ((c == ';' || c == '[' || c == ']') &&
                  i > 0 && i + 1 < t.size() && t[i - 1].isLetter() && t[i + 1].isLetter()) {
             ++punctInWord;
         }
     }
     if (latin > 4 && cyr == 0) {
-        // High consonant density or Ukrainian-key punctuation inside letters (e.g. "ghbdsn", "crhbgnb")
         if (punctInWord > 0) return true;
         int vowels = 0;
         for (const QChar c : t.toLower()) {
@@ -309,7 +341,6 @@ bool looksLikeMistypedLayout(const QString &s) {
         if (vowels == 0 || (latin >= 6 && vowels * 5 < latin)) return true;
     }
     if (cyr > 4 && latin == 0) {
-        // Cyrillic text typed for English often has weird clusters like "руддщ" or "цщкдв"
         int cyrVowels = 0;
         for (const QChar c : t.toLower()) {
             if (QStringLiteral("аеєиіїоуюяыэё").contains(c)) ++cyrVowels;
@@ -320,10 +351,13 @@ bool looksLikeMistypedLayout(const QString &s) {
 }
 
 QString readClipboardText() {
-    QProcess p;
-    p.start("wl-paste", {"-n", "-t", "text/plain"});
-    if (p.waitForFinished(1200) && p.exitCode() == 0) {
-        return QString::fromUtf8(p.readAllStandardOutput());
+    if (!QStandardPaths::findExecutable("wl-paste").isEmpty()) {
+        QProcess p;
+        p.setStandardErrorFile(QProcess::nullDevice());
+        p.start("wl-paste", {"-n"});
+        if (p.waitForFinished(1200) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0) {
+            return QString::fromUtf8(p.readAllStandardOutput());
+        }
     }
     if (auto *cb = QApplication::clipboard()) {
         return cb->text();
@@ -335,11 +369,15 @@ void writeClipboardText(const QString &text, bool keepAliveInWayland) {
     if (auto *cb = QApplication::clipboard()) {
         cb->setText(text);
     }
-    if (keepAliveInWayland) {
+    if (keepAliveInWayland && !QStandardPaths::findExecutable("wl-copy").isEmpty()) {
+        // Omit --type so wl-copy advertises standard text/plain;charset=utf-8 AND text/plain & UTF8_STRING
         QProcess p;
-        p.start("wl-copy", {"--type", "text/plain;charset=utf-8"});
+        p.setStandardOutputFile(QProcess::nullDevice());
+        p.setStandardErrorFile(QProcess::nullDevice());
+        p.start("wl-copy", {});
         if (p.waitForStarted(1000)) {
             p.write(text.toUtf8());
+            p.waitForBytesWritten(1000);
             p.closeWriteChannel();
             p.waitForFinished(1500);
         }
@@ -364,6 +402,7 @@ class TyposWindow final : public QWidget {
     Q_OBJECT
 public:
     TyposWindow() {
+        setProperty("ptRoot", true);
         setWindowTitle(pt::tr("Розумний текст і розкладка · KDE PowerToys", "Smart Text & Layout · KDE PowerToys"));
         setWindowIcon(QIcon::fromTheme("preferences-desktop-keyboard"));
         resize(880, 620);
@@ -373,7 +412,6 @@ public:
         root->setContentsMargins(16, 16, 16, 16);
         root->setSpacing(12);
 
-        // Header
         auto *pullBtn = new QPushButton(QIcon::fromTheme("edit-paste"),
                                         pt::tr("З буфера", "From Clipboard"));
         auto *switchBtn = new QPushButton(QIcon::fromTheme("input-keyboard"),
@@ -385,7 +423,6 @@ public:
                    "Fix mistyped QWERTY ↔ Ukrainian/Russian text, strip URL trackers & invisible Unicode, and transform text."),
             {pullBtn, switchBtn}));
 
-        // Smart Clipboard Banner (auto-shown when clipboard has trackers or mistyped text)
         smartBanner_ = new QFrame();
         smartBanner_->setProperty("ptBanner", true);
         auto *banLay = new QHBoxLayout(smartBanner_);
@@ -408,7 +445,6 @@ public:
         smartBanner_->setVisible(false);
         root->addWidget(smartBanner_);
 
-        // Main Tabs
         tabs_ = new QTabWidget();
         tabs_->addTab(buildLayoutTab(), QIcon::fromTheme("input-keyboard"),
                       pt::tr("Виправлення розкладки", "Layout Fixer"));
@@ -418,7 +454,6 @@ public:
                       pt::tr("Текстові трансформації", "Text Transforms"));
         root->addWidget(tabs_, 1);
 
-        // Status bar
         auto *footer = new QHBoxLayout();
         status_ = new QLabel(pt::tr("Гарячі клавіші: Ctrl+C → Meta+Shift+K (виправити) або Meta+Shift+U (очистити) → Ctrl+V",
                                     "Instant flow: Ctrl+C → Meta+Shift+K (fix layout) or Meta+Shift+U (clean paste) → Ctrl+V"));
@@ -426,7 +461,6 @@ public:
         footer->addWidget(status_, 1);
         root->addLayout(footer);
 
-        // Connections
         connect(pullBtn, &QPushButton::clicked, this, &TyposWindow::pullFromClipboardToActiveTab);
         connect(switchBtn, &QPushButton::clicked, this, [this] {
             if (switchKeyboardLayout()) {
@@ -435,10 +469,9 @@ public:
                 status_->setText(pt::tr("Не вдалося перемкнути розкладку через KWin D-Bus.", "Could not switch layout via KWin D-Bus."));
             }
         });
-        connect(banRefresh, &QToolButton::clicked, this, &TyposWindow::scanClipboardBanner);
+        connect(banRefresh, &QToolButton::clicked, this, [this] { scanClipboardBanner(readClipboardText()); });
         connect(smartBannerBtn_, &QPushButton::clicked, this, &TyposWindow::applySmartBannerAction);
 
-        // Initial clipboard inspection
         const QString clip = readClipboardText();
         if (!clip.isEmpty() && clip.size() < 8192) {
             layoutIn_->setPlainText(clip);
@@ -449,7 +482,7 @@ public:
                 tabs_->setCurrentIndex(1);
             }
         }
-        scanClipboardBanner();
+        scanClipboardBanner(clip);
     }
 
 private:
@@ -459,7 +492,6 @@ private:
         lay->setContentsMargins(12, 12, 12, 12);
         lay->setSpacing(10);
 
-        // Direction chips + example presets
         auto *bar = new QHBoxLayout();
         bar->setSpacing(6);
         dirGroup_ = new QButtonGroup(this);
@@ -496,11 +528,10 @@ private:
             });
             bar->addWidget(b);
         };
-        addExample("ghbdsn cdіn", "ghbdsn cdіn!");
+        addExample("ghbdsn cdsn", "ghbdsn cdsn!");
         addExample("Руддщ цщкдв", "Руддщ цщкдв!");
         lay->addLayout(bar);
 
-        // Side-by-side cards with centered Swap button
         auto *panes = new QHBoxLayout();
         panes->setSpacing(8);
 
@@ -549,7 +580,6 @@ private:
         panes->addWidget(rightCard, 1);
         lay->addLayout(panes, 1);
 
-        // Action row
         auto *actions = new QHBoxLayout();
         auto *clearBtn = new QPushButton(QIcon::fromTheme("edit-clear"), pt::tr("Очистити", "Clear"));
         auto *copySwitchBtn = new QPushButton(QIcon::fromTheme("object-flip-horizontal"),
@@ -567,7 +597,14 @@ private:
         connect(dirGroup_, &QButtonGroup::idClicked, this, [this](int) { recomputeLayout(); });
         connect(swapBtn, &QToolButton::clicked, this, [this] {
             const QString out = layoutOut_->toPlainText();
-            if (!out.isEmpty()) layoutIn_->setPlainText(out);
+            if (out.isEmpty()) return;
+            const auto curDir = static_cast<Direction>(dirGroup_->checkedId());
+            if (curDir == Direction::EnToUk || curDir == Direction::EnToRu) {
+                if (auto *b = dirGroup_->button(static_cast<int>(Direction::UkToEn))) b->setChecked(true);
+            } else if (curDir == Direction::UkToEn) {
+                if (auto *b = dirGroup_->button(static_cast<int>(Direction::EnToUk))) b->setChecked(true);
+            }
+            layoutIn_->setPlainText(out);
         });
         connect(clearBtn, &QPushButton::clicked, this, [this] { layoutIn_->clear(); });
         connect(copyBtn, &QPushButton::clicked, this, [this] {
@@ -592,7 +629,6 @@ private:
         lay->setContentsMargins(12, 12, 12, 12);
         lay->setSpacing(10);
 
-        // Options row
         auto *opts = new QHBoxLayout();
         cbTrackers_ = new QCheckBox(pt::tr("Видаляти URL-трекери (utm_*, fbclid, si, gclid…)", "Strip URL trackers (utm_*, fbclid, si, gclid…)"));
         cbTrackers_->setChecked(true);
@@ -609,14 +645,12 @@ private:
         opts->addWidget(exUrlBtn);
         lay->addLayout(opts);
 
-        // Removed items chip strip
         auto *chipCard = pt::makeCard();
         removedChipsLay_ = new QHBoxLayout(chipCard);
         removedChipsLay_->setContentsMargins(10, 6, 10, 6);
         removedChipsLay_->setSpacing(6);
         lay->addWidget(chipCard);
 
-        // Split input/output
         auto *split = new QSplitter(Qt::Horizontal);
         auto *inCard = pt::makeCard();
         auto *inLay = new QVBoxLayout(inCard);
@@ -641,7 +675,6 @@ private:
         split->setStretchFactor(1, 1);
         lay->addWidget(split, 1);
 
-        // Actions
         auto *actions = new QHBoxLayout();
         auto *pasteBtn = new QPushButton(QIcon::fromTheme("edit-paste"), pt::tr("Вставити з буфера", "Paste Clipboard"));
         auto *copyBtn = new QPushButton(QIcon::fromTheme("edit-copy"), pt::tr("Копіювати чистий текст", "Copy Clean Text"));
@@ -678,7 +711,6 @@ private:
         lay->setContentsMargins(12, 12, 12, 12);
         lay->setSpacing(10);
 
-        // Row 1: Case transforms
         auto *row1 = new QHBoxLayout();
         row1->setSpacing(6);
         auto addTx = [&](QHBoxLayout *row, const QString &label, std::function<QString(const QString &)> fn) {
@@ -703,7 +735,6 @@ private:
         row1->addStretch();
         lay->addLayout(row1);
 
-        // Row 2: Structure & Ukrainian utilities
         auto *row2 = new QHBoxLayout();
         row2->setSpacing(6);
         addTx(row2, pt::tr("З'єднати рядки", "Join Lines"), [](const QString &s) {
@@ -744,7 +775,6 @@ private:
         row2->addStretch();
         lay->addLayout(row2);
 
-        // Main editor card
         auto *edCard = pt::makeCard();
         auto *edLay = new QVBoxLayout(edCard);
         edLay->setContentsMargins(10, 10, 10, 10);
@@ -768,7 +798,6 @@ private:
         edLay->addWidget(transEdit_, 1);
         lay->addWidget(edCard, 1);
 
-        // Actions
         auto *actions = new QHBoxLayout();
         auto *pasteBtn = new QPushButton(QIcon::fromTheme("edit-paste"), pt::tr("Вставити з буфера", "Paste Clipboard"));
         transUndoBtn_ = new QPushButton(QIcon::fromTheme("edit-undo"), pt::tr("Скасувати крок", "Undo Step"));
@@ -860,8 +889,7 @@ private:
         statsBytes_->setText(pt::formatBytes(t.toUtf8().size()));
     }
 
-    void scanClipboardBanner() {
-        const QString clip = readClipboardText();
+    void scanClipboardBanner(const QString &clip) {
         bannerFixedResult_.clear();
         if (clip.isEmpty() || clip.size() > 8192) {
             smartBanner_->setVisible(false);
@@ -869,9 +897,10 @@ private:
         }
         const auto rep = cleanTextDetailed(clip);
         if (!rep.removedTrackers.isEmpty() || rep.invisibleCount > 0) {
-            QStringList items = rep.removedTrackers;
+            QStringList items;
+            for (const QString &k : rep.removedTrackers) items.append(k.toHtmlEscaped());
             if (rep.invisibleCount > 0) {
-                items.append(pt::tr("%1 невидимих", "%1 invisible chars").arg(rep.invisibleCount));
+                items.append(pt::tr("%1 невидимих", "%1 invisible chars").arg(rep.invisibleCount).toHtmlEscaped());
             }
             smartBannerText_->setText(
                 pt::tr("<b>У буфері обміну виявлено трекери:</b> %1",
@@ -913,7 +942,7 @@ private:
         if (idx == 0) layoutIn_->setPlainText(clip);
         else if (idx == 1) cleanIn_->setPlainText(clip);
         else transEdit_->setPlainText(clip);
-        scanClipboardBanner();
+        scanClipboardBanner(clip);
     }
 
     QTabWidget *tabs_ = nullptr;

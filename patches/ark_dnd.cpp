@@ -8,6 +8,7 @@
 #include <QMetaObject>
 #include <QMimeData>
 #include <QObject>
+#include <QPointer>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -23,6 +24,24 @@ namespace {
 
 std::mutex g_dirsMutex;
 std::vector<std::unique_ptr<QTemporaryDir>> g_extractDirs;
+bool g_quitHookInstalled = false;
+constexpr size_t kMaxRetainedDirs = 5;
+
+void registerExtractDir(std::unique_ptr<QTemporaryDir> dir) {
+    if (!dir) return;
+    std::lock_guard<std::mutex> lock(g_dirsMutex);
+    if (!g_quitHookInstalled && QCoreApplication::instance()) {
+        g_quitHookInstalled = true;
+        QObject::connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, [] {
+            std::lock_guard<std::mutex> lk(g_dirsMutex);
+            g_extractDirs.clear();
+        });
+    }
+    while (g_extractDirs.size() >= kMaxRetainedDirs) {
+        g_extractDirs.erase(g_extractDirs.begin());
+    }
+    g_extractDirs.push_back(std::move(dir));
+}
 
 // Remove ourselves from LD_PRELOAD immediately so child apps launched by Ark
 // (Kate, Gwenview, browsers, etc.) never inherit this interposer.
@@ -53,7 +72,7 @@ bool isEnabled() {
     return s.value("patches/ark_dnd", true).toBool();
 }
 
-void populateArkDragUrls(QMimeData *data) {
+void populateArkDragUrls(QPointer<QDrag> selfGuard, QPointer<QMimeData> data) {
     if (!data || data->hasUrls()) return;
     if (!data->hasFormat(QStringLiteral("application/x-kde-ark-dndextract-path"))) return;
     if (!isEnabled()) return;
@@ -62,34 +81,52 @@ void populateArkDragUrls(QMimeData *data) {
         data->data(QStringLiteral("application/x-kde-ark-dndextract-path")));
     if (dbusPath.isEmpty()) return;
 
-    QObject *target = QDBusConnection::sessionBus().objectRegisteredAt(dbusPath);
+    QPointer<QObject> target = QDBusConnection::sessionBus().objectRegisteredAt(dbusPath);
     if (!target) return;
-
-    // Avoid re-entrancy if Ark is currently busy
-    bool busy = false;
-    if (target->metaObject()->indexOfMethod("isBusy()") >= 0) {
-        QMetaObject::invokeMethod(target, "isBusy", Qt::DirectConnection, Q_RETURN_ARG(bool, busy));
-        if (busy) return;
-    }
 
     auto dir = std::make_unique<QTemporaryDir>(QDir::tempPath() + QStringLiteral("/pt-ark-dnd-XXXXXX"));
     if (!dir->isValid()) return;
 
     QEventLoop loop;
-    bool finished = false;
+    bool completed = false;
+    bool sawBusy = false;
     const QMetaObject *mo = target->metaObject();
+    const bool hasReadySignal = (mo->indexOfSignal("ready()") >= 0);
+    const bool hasBusySignal = (mo->indexOfSignal("busy()") >= 0);
+
     QMetaObject::Connection readyConn;
-    if (mo->indexOfSignal("ready()") >= 0) {
+    QMetaObject::Connection busyConn;
+    QMetaObject::Connection destroyedConn;
+
+    if (hasReadySignal) {
         readyConn = QObject::connect(target, SIGNAL(ready()), &loop, SLOT(quit()));
     }
+    // Use a helper QObject lambda receiver to track completion accurately
+    QObject receiver;
+    if (hasReadySignal) {
+        QObject::connect(target, SIGNAL(ready()), &receiver, SLOT(deleteLater()));
+        QObject::connect(&receiver, &QObject::destroyed, &loop, [&] {
+            completed = true;
+            loop.quit();
+        });
+    }
+    QObject busyTracker;
+    if (hasBusySignal) {
+        QObject::connect(target, SIGNAL(busy()), &busyTracker, SLOT(deleteLater()));
+        QObject::connect(&busyTracker, &QObject::destroyed, &loop, [&] {
+            sawBusy = true;
+        });
+    }
+    destroyedConn = QObject::connect(target, &QObject::destroyed, &loop, &QEventLoop::quit);
+
     QTimer timeout;
     timeout.setSingleShot(true);
     QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
 
-    QObject *invoker = target;
+    QObject *invoker = target.data();
     if (invoker->metaObject()->indexOfMethod("extractSelectedFilesTo(QString)") < 0) {
         for (QObject *child : target->children()) {
-            if (child->metaObject()->indexOfMethod("extractSelectedFilesTo(QString)") >= 0) {
+            if (child && child->metaObject()->indexOfMethod("extractSelectedFilesTo(QString)") >= 0) {
                 invoker = child;
                 break;
             }
@@ -101,31 +138,21 @@ void populateArkDragUrls(QMimeData *data) {
         invoker, "extractSelectedFilesTo", Qt::DirectConnection, Q_ARG(QString, dir->path()));
     if (!invoked) {
         if (readyConn) QObject::disconnect(readyConn);
+        if (destroyedConn) QObject::disconnect(destroyedConn);
         return;
     }
 
-    // If Ark started an asynchronous ExtractJob (it emits busy() / isBusy() == true),
-    // wait for ready() signal with a safe fallback timer.
-    bool stillBusy = false;
-    if (mo->indexOfMethod("isBusy()") >= 0) {
-        QMetaObject::invokeMethod(target, "isBusy", Qt::DirectConnection, Q_RETURN_ARG(bool, stillBusy));
-    }
-    if (stillBusy || QDir(dir->path()).entryList(QDir::NoDotAndDotDot | QDir::AllEntries).isEmpty()) {
-        timeout.start(10000);
-        // Also poll briefly in case a version of Ark doesn't emit ready() on DndExtract
+    // If Ark started an asynchronous ExtractJob (it emits busy() then ready()), wait cleanly
+    // without ExcludeUserInputEvents so password prompts for encrypted archives remain usable.
+    if (!completed && (sawBusy || hasReadySignal || QDir(dir->path()).entryList(QDir::NoDotAndDotDot | QDir::AllEntries).isEmpty())) {
+        // Give Ark up to 30s (encrypted archives / solid .7z) when ready() signal exists, else short poll
+        timeout.start(hasReadySignal ? 30000 : 10000);
         QTimer poll;
         int stableTicks = 0;
         qint64 lastTotalSize = -1;
-        QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
-            if (mo->indexOfMethod("isBusy()") >= 0) {
-                bool b = false;
-                QMetaObject::invokeMethod(target, "isBusy", Qt::DirectConnection, Q_RETURN_ARG(bool, b));
-                if (!b && !QDir(dir->path()).entryList(QDir::NoDotAndDotDot | QDir::AllEntries).isEmpty()) {
-                    finished = true;
-                    loop.quit();
-                    return;
-                }
-            } else {
+        if (!hasReadySignal) {
+            QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
+                if (!target || !data || !selfGuard) { loop.quit(); return; }
                 qint64 total = 0;
                 int count = 0;
                 QDirIterator it(dir->path(), QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
@@ -135,24 +162,31 @@ void populateArkDragUrls(QMimeData *data) {
                     ++count;
                 }
                 if (count > 0 && total == lastTotalSize) {
-                    if (++stableTicks >= 2) {
-                        finished = true;
+                    if (++stableTicks >= 4) {
+                        completed = true;
                         loop.quit();
-                        return;
                     }
                 } else {
                     stableTicks = 0;
                     lastTotalSize = total;
                 }
-            }
-        });
-        poll.start(80);
-        loop.exec(QEventLoop::ExcludeUserInputEvents);
+            });
+            poll.start(100);
+        }
+        loop.exec();
         poll.stop();
         timeout.stop();
-        (void)finished;
     }
+
     if (readyConn) QObject::disconnect(readyConn);
+    if (destroyedConn) QObject::disconnect(destroyedConn);
+
+    // If extraction timed out or target/drag died before ready(), keep temp dir alive until quit
+    // (never delete out from under a running ExtractJob) and do NOT attach partial files!
+    if (!completed || !target || !data || !selfGuard) {
+        registerExtractDir(std::move(dir));
+        return;
+    }
 
     // Collect extracted entries safely (reject symlinks to prevent link attacks)
     QList<QUrl> urls;
@@ -160,18 +194,23 @@ void populateArkDragUrls(QMimeData *data) {
                          QDirIterator::Subdirectories);
     while (checkIt.hasNext()) {
         checkIt.next();
-        if (checkIt.fileInfo().isSymLink()) return;
+        if (checkIt.fileInfo().isSymLink()) {
+            registerExtractDir(std::move(dir));
+            return;
+        }
     }
     const auto topEntries = QDir(dir->path()).entryInfoList(QDir::NoDotAndDotDot | QDir::AllEntries | QDir::Hidden);
     for (const auto &info : topEntries) {
-        if (info.isSymLink()) return;
+        if (info.isSymLink()) {
+            registerExtractDir(std::move(dir));
+            return;
+        }
         urls.append(QUrl::fromLocalFile(info.absoluteFilePath()));
     }
     if (urls.isEmpty()) return;
 
     data->setUrls(urls);
-    std::lock_guard<std::mutex> lock(g_dirsMutex);
-    g_extractDirs.push_back(std::move(dir));
+    registerExtractDir(std::move(dir));
 }
 
 } // namespace
@@ -181,10 +220,15 @@ extern "C" void _ZN5QDrag11setMimeDataEP9QMimeData(QDrag *self, QMimeData *data)
     using RealFn = void (*)(QDrag *, QMimeData *);
     static RealFn realFn = reinterpret_cast<RealFn>(dlsym(RTLD_NEXT, "_ZN5QDrag11setMimeDataEP9QMimeData"));
     static thread_local bool inHook = false;
+    QPointer<QDrag> selfGuard(self);
+    QPointer<QMimeData> dataGuard(data);
     if (!inHook) {
-        inHook = true;
-        populateArkDragUrls(data);
-        inHook = false;
+        struct Guard {
+            bool &flag;
+            explicit Guard(bool &f) : flag(f) { flag = true; }
+            ~Guard() { flag = false; }
+        } guard(inHook);
+        populateArkDragUrls(selfGuard, dataGuard);
     }
-    if (realFn) realFn(self, data);
+    if (realFn && selfGuard) realFn(selfGuard.data(), dataGuard.data());
 }

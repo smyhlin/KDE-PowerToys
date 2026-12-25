@@ -1,7 +1,9 @@
 #include <KDBusService>
 #include <QtWidgets>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QUrlQuery>
+#include <unistd.h>
 #include "../ui_kit.h"
 
 namespace {
@@ -14,6 +16,7 @@ struct ClipEntry {
     QString text;
     QList<QUrl> urls;
     QString imagePath;
+    QByteArray imageHash;
     QSize imageSize;
     QDateTime when;
     bool pinned = false;
@@ -58,7 +61,7 @@ QString markdownTable(QString text) {
 
 class ClipListWidget : public QListWidget {
 public:
-    std::function<QList<QUrl>(const QList<QListWidgetItem *> &)> urlsForItems;
+    std::function<QMimeData *(const QList<QListWidgetItem *> &)> mimeForItems;
     ClipListWidget() {
         setIconSize({36, 36});
         setSpacing(3);
@@ -67,20 +70,18 @@ public:
         setDefaultDropAction(Qt::CopyAction);
         setSelectionMode(QAbstractItemView::ExtendedSelection);
     }
-    QStringList mimeTypes() const override { return {"text/uri-list", "text/plain"}; }
+    QStringList mimeTypes() const override { return {"text/uri-list", "text/plain", "image/png"}; }
     QMimeData *mimeData(const QList<QListWidgetItem *> &items) const override {
-        auto *data = new QMimeData;
-        if (urlsForItems) {
-            const auto urls = urlsForItems(items);
-            if (!urls.isEmpty()) data->setUrls(urls);
+        if (mimeForItems) {
+            if (auto *m = mimeForItems(items)) return m;
         }
-        if (!items.isEmpty()) data->setText(items.first()->data(Qt::UserRole + 1).toString());
-        return data;
+        return new QMimeData;
     }
 };
 
 class Paste : public QWidget {
     QList<ClipEntry> history_;
+    QStringList ephemeralFiles_;
     QString filterCategory_ = "all";
     QLineEdit *searchEdit_ = nullptr;
     ClipListWidget *listWidget_ = nullptr;
@@ -93,12 +94,26 @@ class Paste : public QWidget {
     QLabel *statusLbl_ = nullptr;
     QFileIconProvider icons_;
     QProcess watcher_, archive_;
+    QTimer watchDebounce_;
     QString runtimeDir_;
+    QByteArray lastWrittenHash_;
     bool background_ = false;
-    bool selfWriting_ = false;
+
+    void trackEphemeral(const QString &path) {
+        if (path.isEmpty()) return;
+        ephemeralFiles_.append(path);
+        while (ephemeralFiles_.size() > 24) {
+            QFile::remove(ephemeralFiles_.takeFirst());
+        }
+    }
+
+    void notifyCli(const QString &body) {
+        QProcess::startDetached("notify-send", {"-a", "KDE PowerToys", "-i", "edit-paste",
+                                                pt::tr("Розумний буфер", "Smart Clipboard"), body});
+    }
 
     void display() {
-        refreshFromLiveClipboard();
+        if (history_.isEmpty()) refreshFromLiveClipboard();
         show();
         raise();
         activateWindow();
@@ -115,38 +130,45 @@ class Paste : public QWidget {
     QStringList pasteTypes() {
         QProcess q;
         q.start("wl-paste", {"--list-types"});
-        if (!q.waitForFinished(2000) || q.exitCode() != 0) return {};
+        if (!q.waitForFinished(1500) || q.exitStatus() != QProcess::NormalExit || q.exitCode() != 0) return {};
         return QString::fromUtf8(q.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
     }
 
     QByteArray pasteBytes(const QString &type) {
         QProcess p;
         p.start("wl-paste", {"-n", "-t", type});
-        if (!p.waitForFinished(5000) || p.exitCode() != 0) return {};
+        if (!p.waitForFinished(3000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) return {};
         return p.readAllStandardOutput();
     }
 
-    void writeClipboard(const QString &mimeType, const QByteArray &data) {
-        selfWriting_ = true;
+    bool writeClipboard(const QString &mimeType, const QByteArray &data) {
+        lastWrittenHash_ = QCryptographicHash::hash(data, QCryptographicHash::Sha256);
         QProcess p;
-        p.start("wl-copy", {"--type", mimeType});
-        if (p.waitForStarted(1000)) {
-            p.write(data);
-            p.closeWriteChannel();
-            p.waitForFinished(2000);
+        p.setStandardOutputFile(QProcess::nullDevice());
+        p.setStandardErrorFile(QProcess::nullDevice());
+        const QStringList args = mimeType.isEmpty() ? QStringList{} : QStringList{"--type", mimeType};
+        p.start("wl-copy", args);
+        if (!p.waitForStarted(1000)) {
+            statusLbl_->setText(pt::tr("Не знайдено wl-copy (пакет wl-clipboard).", "wl-copy not found (install wl-clipboard)."));
+            return false;
         }
-        QTimer::singleShot(350, this, [this] { selfWriting_ = false; });
+        p.write(data);
+        p.waitForBytesWritten(1500);
+        p.closeWriteChannel();
+        if (!p.waitForFinished(2000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
+            statusLbl_->setText(pt::tr("Не вдалося записати в буфер обміну.", "Failed to write to clipboard."));
+            return false;
+        }
+        return true;
     }
 
     void addEntry(ClipEntry e) {
-        // Deduplicate against existing entries (keep pinned flag)
         for (int i = 0; i < history_.size(); ++i) {
             const auto &cur = history_[i];
             const bool same = (cur.kind == e.kind) &&
                 ((e.kind == ClipKind::Files && cur.urls == e.urls) ||
                  ((e.kind == ClipKind::Text || e.kind == ClipKind::Url) && cur.text == e.text) ||
-                 (e.kind == ClipKind::Image && !cur.imagePath.isEmpty() && !e.imagePath.isEmpty() &&
-                  cur.imageSize == e.imageSize && QFileInfo(cur.imagePath).size() == QFileInfo(e.imagePath).size()));
+                 (e.kind == ClipKind::Image && !cur.imageHash.isEmpty() && cur.imageHash == e.imageHash));
             if (same) {
                 e.pinned = cur.pinned;
                 if (e.kind == ClipKind::Image && cur.imagePath != e.imagePath) QFile::remove(cur.imagePath);
@@ -168,11 +190,15 @@ class Paste : public QWidget {
     }
 
     void refreshFromLiveClipboard() {
-        if (selfWriting_) return;
         const auto types = pasteTypes();
         if (types.isEmpty()) return;
         if (types.contains("text/uri-list")) {
-            const auto urls = localUrls(pasteBytes("text/uri-list"));
+            const QByteArray raw = pasteBytes("text/uri-list");
+            if (!lastWrittenHash_.isEmpty() && QCryptographicHash::hash(raw, QCryptographicHash::Sha256) == lastWrittenHash_) {
+                lastWrittenHash_.clear();
+                return;
+            }
+            const auto urls = localUrls(raw);
             if (!urls.isEmpty()) {
                 ClipEntry e;
                 e.kind = ClipKind::Files;
@@ -184,32 +210,54 @@ class Paste : public QWidget {
                 return;
             }
         }
-        for (const QString &t : types) {
-            if (t == "image/png" || t == "image/jpeg" || t == "image/webp") {
-                const QByteArray raw = pasteBytes(t);
-                QImage img;
-                if (!raw.isEmpty() && img.loadFromData(raw)) {
-                    const QString path = makeTempFile("png");
-                    if (!path.isEmpty() && img.save(path, "PNG")) {
-                        ClipEntry e;
-                        e.kind = ClipKind::Image;
-                        e.imagePath = path;
-                        e.imageSize = img.size();
-                        e.urls = {QUrl::fromLocalFile(path)};
-                        e.text = QString("Image %1×%2 (%3)").arg(img.width()).arg(img.height()).arg(pt::formatBytes(QFileInfo(path).size()));
-                        addEntry(e);
-                        return;
-                    }
+        QString imgType;
+        if (types.contains("image/png")) imgType = "image/png";
+        else {
+            for (const QString &t : types) {
+                if (t == "image/webp" || t == "image/jpeg" || t == "image/bmp" || t == "image/tiff" || t == "image/gif") {
+                    imgType = t;
+                    break;
+                }
+            }
+        }
+        if (!imgType.isEmpty()) {
+            const QByteArray raw = pasteBytes(imgType);
+            const QByteArray hash = QCryptographicHash::hash(raw, QCryptographicHash::Sha256);
+            if (!lastWrittenHash_.isEmpty() && hash == lastWrittenHash_) {
+                lastWrittenHash_.clear();
+                return;
+            }
+            QImage img;
+            if (!raw.isEmpty() && img.loadFromData(raw)) {
+                const QString path = makeTempFile("png");
+                if (!path.isEmpty() && img.save(path, "PNG")) {
+                    ClipEntry e;
+                    e.kind = ClipKind::Image;
+                    e.imagePath = path;
+                    e.imageHash = hash;
+                    e.imageSize = img.size();
+                    e.urls = {QUrl::fromLocalFile(path)};
+                    e.text = QString("Image %1×%2 (%3)").arg(img.width()).arg(img.height()).arg(pt::formatBytes(QFileInfo(path).size()));
+                    addEntry(e);
+                    return;
+                } else if (!path.isEmpty()) {
+                    QFile::remove(path);
                 }
             }
         }
         if (types.contains("text/plain;charset=utf-8") || types.contains("text/plain")) {
-            const QString txt = QString::fromUtf8(pasteBytes(types.contains("text/plain;charset=utf-8") ? "text/plain;charset=utf-8" : "text/plain"));
+            const QByteArray raw = pasteBytes(types.contains("text/plain;charset=utf-8") ? "text/plain;charset=utf-8" : "text/plain");
+            if (!lastWrittenHash_.isEmpty() && QCryptographicHash::hash(raw, QCryptographicHash::Sha256) == lastWrittenHash_) {
+                lastWrittenHash_.clear();
+                return;
+            }
+            const QString txt = QString::fromUtf8(raw);
             if (!txt.trimmed().isEmpty()) {
                 ClipEntry e;
                 const QString tr = txt.trimmed();
-                e.kind = (tr.startsWith("http://") || tr.startsWith("https://")) && !tr.contains('\n')
-                         ? ClipKind::Url : ClipKind::Text;
+                const bool isUrl = (tr.startsWith("http://") || tr.startsWith("https://")) && !tr.contains('\n') && !tr.contains(' ');
+                e.kind = isUrl ? ClipKind::Url : ClipKind::Text;
+                if (isUrl) e.urls = {QUrl(tr)};
                 e.text = txt;
                 addEntry(e);
             }
@@ -227,18 +275,15 @@ class Paste : public QWidget {
     }
 
     const ClipEntry *currentEntry() const {
-        if (!listWidget_ || !listWidget_->currentItem()) return history_.isEmpty() ? nullptr : &history_.first();
+        if (!listWidget_ || !listWidget_->currentItem()) return nullptr;
         return entryById(listWidget_->currentItem()->data(Qt::UserRole).toString());
     }
 
     QList<QUrl> selectedUrls() const {
         QList<QUrl> urls;
         for (auto *it : listWidget_->selectedItems()) {
-            if (const auto *e = entryById(it->data(Qt::UserRole).toString())) urls << e->urls;
-        }
-        if (urls.isEmpty()) {
-            for (const auto &e : history_) {
-                if (!e.urls.isEmpty()) { urls = e.urls; break; }
+            if (const auto *e = entryById(it->data(Qt::UserRole).toString())) {
+                if (e->kind == ClipKind::Files || e->kind == ClipKind::Image) urls << e->urls;
             }
         }
         return urls;
@@ -341,7 +386,7 @@ class Paste : public QWidget {
             }
             data += u.toEncoded() + "\r\n";
         }
-        writeClipboard("text/uri-list", data);
+        if (!writeClipboard("text/uri-list", data)) return false;
         statusLbl_->setText(pt::tr("Скопійовано файлів у буфер: %1", "Copied %1 file(s) to clipboard.").arg(urls.size()));
         return true;
     }
@@ -353,16 +398,23 @@ class Paste : public QWidget {
         } else if (e->kind == ClipKind::Image) {
             QFile f(e->imagePath);
             if (f.open(QIODevice::ReadOnly)) {
-                writeClipboard("image/png", f.readAll());
-                statusLbl_->setText(pt::tr("Зображення повернуто в буфер обміну.", "Image copied back to clipboard."));
+                if (writeClipboard("image/png", f.readAll()))
+                    statusLbl_->setText(pt::tr("Зображення повернуто в буфер обміну.", "Image copied back to clipboard."));
             }
         } else {
-            writeClipboard("text/plain;charset=utf-8", e->text.toUtf8());
-            statusLbl_->setText(pt::tr("Текст скопійовано в буфер обміну.", "Text copied to clipboard."));
+            if (writeClipboard({}, e->text.toUtf8()))
+                statusLbl_->setText(pt::tr("Текст скопійовано в буфер обміну.", "Text copied to clipboard."));
         }
     }
 
-    void handleImage(QList<QUrl> urls, bool telegram) {
+    void handleImage(QList<QUrl> urls, bool telegram, bool fromCli = false) {
+        auto failOut = [&](const QString &msg) {
+            statusLbl_->setText(msg);
+            if (fromCli) {
+                notifyCli(msg);
+                if (!background_) qApp->quit();
+            }
+        };
         QImage bitmap;
         if (urls.isEmpty()) {
             const auto types = pasteTypes();
@@ -375,25 +427,33 @@ class Paste : public QWidget {
         }
         if (!urls.isEmpty() && bitmap.isNull()) {
             if (!bitmap.load(urls.first().toLocalFile())) {
-                statusLbl_->setText(pt::tr("Вибраний файл не є зображенням.", "Selected item is not an image."));
-                return;
+                return failOut(pt::tr("Вибраний файл не є зображенням.", "Selected item is not an image."));
             }
         }
         if (bitmap.isNull()) {
-            statusLbl_->setText(pt::tr("У буфері або виборі немає зображення.", "No image in selection or clipboard."));
-            return;
+            return failOut(pt::tr("У буфері або виборі немає зображення.", "No image in selection or clipboard."));
         }
-        if (!telegram || urls.isEmpty() || !urls.first().toLocalFile().endsWith(".png", Qt::CaseInsensitive)) {
+        QList<QUrl> outUrls;
+        if (telegram && !urls.isEmpty() && urls.first().toLocalFile().endsWith(".png", Qt::CaseInsensitive)) {
+            outUrls = {urls.first()};
+        } else {
             const QString path = makeTempFile("png");
             if (path.isEmpty() || !bitmap.save(path, "PNG")) {
-                statusLbl_->setText(pt::tr("Не вдалося зберегти PNG.", "Failed to save PNG."));
-                return;
+                if (!path.isEmpty()) QFile::remove(path);
+                return failOut(pt::tr("Не вдалося зберегти PNG.", "Failed to save PNG."));
             }
-            urls = {QUrl::fromLocalFile(path)};
+            trackEphemeral(path);
+            outUrls = {QUrl::fromLocalFile(path)};
         }
-        if (!publishUrls(urls) || !telegram) return;
+        if (!publishUrls(outUrls)) {
+            if (fromCli && !background_) qApp->quit();
+            return;
+        }
+        if (!telegram) return;
         QProcess::startDetached("telegram-desktop", {});
-        statusLbl_->setText(pt::tr("Готово · натисніть Ctrl+V у потрібному чаті Telegram.", "Ready · press Ctrl+V in Telegram."));
+        const QString readyMsg = pt::tr("Готово · натисніть Ctrl+V у потрібному чаті Telegram.", "Ready · press Ctrl+V in Telegram.");
+        statusLbl_->setText(readyMsg);
+        if (fromCli) notifyCli(readyMsg);
         hide();
         if (!background_) qApp->quit();
     }
@@ -404,15 +464,26 @@ class Paste : public QWidget {
         if (urls.isEmpty()) { statusLbl_->setText(pt::tr("Оберіть файли для ZIP.", "Select files to pack.")); return; }
         QStringList args;
         QSet<QString> names;
+        int skipped = 0;
         for (const auto &u : urls) {
             QFileInfo fi(u.toLocalFile());
-            if (!fi.isFile() || fi.isSymLink() || names.contains(fi.fileName())) continue;
+            if (!fi.isFile() || fi.isSymLink() || names.contains(fi.fileName())) { ++skipped; continue; }
             names.insert(fi.fileName());
             args << "-C" << fi.absolutePath() << "./" + fi.fileName();
         }
-        if (args.isEmpty()) return;
+        if (args.isEmpty()) {
+            statusLbl_->setText(pt::tr("Немає звичайних файлів для пакування (теки/симлінки пропущено).", "No regular files selected to pack."));
+            return;
+        }
         const QString out = makeTempFile("zip");
-        statusLbl_->setText(pt::tr("Пакую ZIP…", "Packing ZIP…"));
+        if (out.isEmpty()) {
+            statusLbl_->setText(pt::tr("Не вдалося створити тимчасовий ZIP.", "Failed to create temporary ZIP."));
+            return;
+        }
+        trackEphemeral(out);
+        statusLbl_->setText(skipped > 0
+            ? pt::tr("Пакую ZIP… (пропущено непідтримуваних: %1)", "Packing ZIP… (%1 skipped)").arg(skipped)
+            : pt::tr("Пакую ZIP…", "Packing ZIP…"));
         archive_.start("bsdtar", QStringList{"-cf", out, "--format", "zip"} + args);
     }
 
@@ -424,9 +495,13 @@ public:
         resize(980, 620);
 
         runtimeDir_ = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
-        if (runtimeDir_.isEmpty()) runtimeDir_ = QDir::tempPath();
-        runtimeDir_ += "/pt-paste-hist";
+        if (runtimeDir_.isEmpty()) {
+            runtimeDir_ = QDir::tempPath() + QString("/pt-paste-hist-%1").arg(::getuid());
+        } else {
+            runtimeDir_ += "/pt-paste-hist";
+        }
         QDir().mkpath(runtimeDir_);
+        QFile::setPermissions(runtimeDir_, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
 
         auto *root = new QVBoxLayout(this);
         root->setContentsMargins(16, 14, 16, 12);
@@ -477,10 +552,30 @@ public:
         ll->setContentsMargins(10, 10, 10, 10);
 
         listWidget_ = new ClipListWidget;
-        listWidget_->urlsForItems = [this](const QList<QListWidgetItem *> &items) {
-            QList<QUrl> out;
-            for (auto *it : items) if (const auto *e = entryById(it->data(Qt::UserRole).toString())) out << e->urls;
-            return out;
+        listWidget_->mimeForItems = [this](const QList<QListWidgetItem *> &items) -> QMimeData * {
+            auto *data = new QMimeData;
+            QList<QUrl> urls;
+            QStringList texts;
+            QImage firstImg;
+            for (auto *it : items) {
+                const auto *e = entryById(it->data(Qt::UserRole).toString());
+                if (!e) continue;
+                if (e->kind == ClipKind::Files) {
+                    urls << e->urls;
+                } else if (e->kind == ClipKind::Image) {
+                    urls << e->urls;
+                    if (firstImg.isNull()) firstImg.load(e->imagePath);
+                } else if (e->kind == ClipKind::Url) {
+                    urls << e->urls;
+                    texts << e->text.trimmed();
+                } else {
+                    texts << e->text;
+                }
+            }
+            if (!urls.isEmpty()) data->setUrls(urls);
+            if (!firstImg.isNull()) data->setImageData(firstImg);
+            if (!texts.isEmpty()) data->setText(texts.join('\n'));
+            return data;
         };
 
         auto *empty = new QWidget;
@@ -553,27 +648,39 @@ public:
             handleImage(e ? e->urls : QList<QUrl>{}, false);
         });
         addAct(2, 0, 1, "edit-clear-history", pt::tr("Очистити URL / HTML", "Clean Paste && URLs"), false, [this] {
-            QProcess::startDetached(QCoreApplication::applicationDirPath() + "/pt-typos", {"--clean"});
-            statusLbl_->setText(pt::tr("Очищено через pt-typos --clean.", "Cleaned clipboard via pt-typos --clean."));
+            if (const auto *e = currentEntry(); e && (e->kind == ClipKind::Text || e->kind == ClipKind::Url)) {
+                writeClipboard({}, e->text.toUtf8());
+            }
+            if (QProcess::startDetached(QCoreApplication::applicationDirPath() + "/pt-typos", {"--clean"}))
+                statusLbl_->setText(pt::tr("Очищено через pt-typos --clean.", "Cleaned clipboard via pt-typos --clean."));
+            else
+                statusLbl_->setText(pt::tr("Не вдалося запустити pt-typos.", "Failed to launch pt-typos."));
         });
         addAct(2, 1, 1, "preferences-desktop-keyboard", pt::tr("Виправити розкладку", "Fix Layout Typo"), false, [this] {
-            QProcess::startDetached(QCoreApplication::applicationDirPath() + "/pt-typos", {"--fix"});
-            statusLbl_->setText(pt::tr("Розкладку виправлено.", "Fixed keyboard layout."));
+            if (const auto *e = currentEntry(); e && (e->kind == ClipKind::Text || e->kind == ClipKind::Url)) {
+                writeClipboard({}, e->text.toUtf8());
+            }
+            if (QProcess::startDetached(QCoreApplication::applicationDirPath() + "/pt-typos", {"--fix"}))
+                statusLbl_->setText(pt::tr("Розкладку виправлено.", "Fixed keyboard layout."));
+            else
+                statusLbl_->setText(pt::tr("Не вдалося запустити pt-typos.", "Failed to launch pt-typos."));
         });
         addAct(3, 0, 1, "utilities-terminal", pt::tr("Шляхи для термінала", "Shell-Quoted Paths"), false, [this] {
             QStringList ps;
             for (const auto &u : selectedUrls()) ps << "'" + u.toLocalFile().replace("'", "'\\''") + "'";
             if (ps.isEmpty()) { statusLbl_->setText(pt::tr("Оберіть файли.", "Select files first.")); return; }
-            writeClipboard("text/plain;charset=utf-8", ps.join(' ').toUtf8());
-            statusLbl_->setText(pt::tr("Екрановані шляхи скопійовано.", "Shell-quoted paths copied."));
+            if (writeClipboard({}, ps.join(' ').toUtf8()))
+                statusLbl_->setText(pt::tr("Екрановані шляхи скопійовано.", "Shell-quoted paths copied."));
         });
         addAct(3, 1, 1, "text-markdown", pt::tr("TSV/CSV → Markdown", "TSV/CSV → Markdown"), false, [this] {
             const auto *e = currentEntry();
-            const QString src = (e && (e->kind == ClipKind::Text || e->kind == ClipKind::Url)) ? e->text : QApplication::clipboard()->text();
+            QString src = (e && (e->kind == ClipKind::Text || e->kind == ClipKind::Url)) ? e->text : QString();
+            if (src.isEmpty()) src = QString::fromUtf8(pasteBytes("text/plain;charset=utf-8"));
+            if (src.isEmpty()) src = QString::fromUtf8(pasteBytes("text/plain"));
             const QString md = markdownTable(src);
             if (md.isEmpty()) { statusLbl_->setText(pt::tr("Це не таблиця TSV/CSV.", "Not a rectangular TSV/CSV table.")); return; }
-            writeClipboard("text/plain;charset=utf-8", md.toUtf8());
-            statusLbl_->setText(pt::tr("Markdown-таблицю скопійовано.", "Markdown table copied."));
+            if (writeClipboard({}, md.toUtf8()))
+                statusLbl_->setText(pt::tr("Markdown-таблицю скопійовано.", "Markdown table copied."));
         });
         addAct(4, 0, 2, "application-zip", pt::tr("Запакувати вибрані файли → ZIP у буфер", "Pack Selected Files → ZIP Clipboard"), false, [this] { packZip(); });
         rl->addLayout(tGrid);
@@ -621,6 +728,13 @@ public:
             rebuildList();
         });
 
+        connect(&archive_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
+            if (err == QProcess::FailedToStart) {
+                const QString out = archive_.arguments().value(1);
+                if (!out.isEmpty()) QFile::remove(out);
+                statusLbl_->setText(pt::tr("Не знайдено bsdtar для створення ZIP.", "bsdtar not found to create ZIP."));
+            }
+        });
         connect(&archive_, &QProcess::finished, this, [this](int code, QProcess::ExitStatus st) {
             const QString out = archive_.arguments().value(1);
             if (code || st != QProcess::NormalExit) {
@@ -631,24 +745,42 @@ public:
             publishUrls({QUrl::fromLocalFile(out)});
         });
 
-        // Universal event-driven clipboard watcher (fires on ANY clipboard change: files, images, text, URLs!)
+        // Universal event-driven clipboard watcher (single coalesced debounce timer)
+        watchDebounce_.setSingleShot(true);
+        connect(&watchDebounce_, &QTimer::timeout, this, &Paste::refreshFromLiveClipboard);
+        connect(&watcher_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
+            if (err == QProcess::FailedToStart) {
+                statusLbl_->setText(pt::tr("wl-paste не знайдено — фоновий моніторинг вимкнено.",
+                                           "wl-paste not found — live clipboard monitor unavailable."));
+            }
+        });
         connect(&watcher_, &QProcess::readyReadStandardOutput, this, [this] {
             watcher_.readAllStandardOutput();
-            QTimer::singleShot(80, this, [this] { refreshFromLiveClipboard(); });
+            watchDebounce_.start(90);
         });
+        watcher_.setStandardErrorFile(QProcess::nullDevice());
         watcher_.start("wl-paste", {"--watch", "sh", "-c", "printf '1\\n'"});
         QTimer::singleShot(150, this, [this] { refreshFromLiveClipboard(); });
     }
 
     ~Paste() override {
+        watchDebounce_.stop();
         watcher_.disconnect(this);
-        watcher_.terminate();
-        watcher_.waitForFinished(800);
+        if (watcher_.state() != QProcess::NotRunning) {
+            watcher_.terminate();
+            if (!watcher_.waitForFinished(800)) { watcher_.kill(); watcher_.waitForFinished(400); }
+        }
+        archive_.disconnect(this);
+        if (archive_.state() != QProcess::NotRunning) {
+            archive_.terminate();
+            if (!archive_.waitForFinished(800)) { archive_.kill(); archive_.waitForFinished(400); }
+        }
         for (const auto &e : history_) if (!e.imagePath.isEmpty()) QFile::remove(e.imagePath);
+        for (const auto &f : ephemeralFiles_) QFile::remove(f);
     }
 
     void run(QStringList args, const QString &cwd) {
-        args.removeFirst();
+        if (!args.isEmpty()) args.removeFirst();
         if (args.contains("--quit")) return qApp->quit();
         if (args.removeAll("--background")) {
             background_ = true;
@@ -661,7 +793,7 @@ public:
             auto url = arg.startsWith("file:") ? QUrl(arg) : QUrl::fromLocalFile(QDir(cwd).absoluteFilePath(arg));
             if (QFileInfo::exists(url.toLocalFile())) urls << url;
         }
-        if (telegram) return handleImage(urls, true);
+        if (telegram) return handleImage(urls, true, true);
         if (!urls.isEmpty()) {
             ClipEntry e;
             e.kind = ClipKind::Files;
@@ -679,6 +811,8 @@ public:
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
+    app.setApplicationName("pt-paste");
+    app.setDesktopFileName("local.kde-powertoys");
     pt::applyModernStyle(app);
     app.setOrganizationDomain("kde-powertoys.local");
     KDBusService service(KDBusService::Unique);

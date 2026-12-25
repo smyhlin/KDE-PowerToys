@@ -1,5 +1,10 @@
 #include <QtWidgets>
+#include <QImageReader>
+#include <QStringDecoder>
 #include <QUuid>
+#include <KZip>
+#include <cerrno>
+#include <cstring>
 #include "../ui_kit.h"
 
 namespace {
@@ -21,60 +26,220 @@ QStringList tarFormatArgs(const QString &path) {
     return {};
 }
 
+QString processFailureDetail(QProcess &p, const QString &fallback) {
+    if (p.error() == QProcess::FailedToStart)
+        return pt::tr("Не вдалося запустити bsdtar (встановіть libarchive).", "Failed to start bsdtar (install libarchive).");
+    if (p.exitStatus() != QProcess::NormalExit)
+        return pt::tr("Процес bsdtar аварійно завершився.", "bsdtar crashed unexpectedly.");
+    const QString se = QString::fromUtf8(p.readAllStandardError()).trimmed();
+    return se.isEmpty() ? fallback : se;
+}
+
 bool safeExtract(const QString &archive, const QString &destDir, QString &err) {
-    QProcess chk;
-    chk.start("bsdtar", {"-tf", archive});
-    if (!chk.waitForFinished(30000) || chk.exitCode() != 0) {
-        err = QString::fromUtf8(chk.readAllStandardError()).trimmed();
+    if (QStandardPaths::findExecutable("bsdtar").isEmpty()) {
+        err = pt::tr("Не знайдено bsdtar (пакунок libarchive).", "bsdtar (libarchive) was not found.");
         return false;
     }
-    for (const auto &line : QString::fromUtf8(chk.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts)) {
-        if (line.startsWith('/') || line.contains("../") || line == ".." || line.contains('\\')) {
+
+    // 1. Inspect entry types BEFORE extracting to block symlinks, hardlinks, FIFOs, and device nodes
+    QProcess chkMode;
+    chkMode.start("bsdtar", {"-tvf", archive});
+    if (!chkMode.waitForFinished(30000) || chkMode.exitStatus() != QProcess::NormalExit || chkMode.exitCode() != 0) {
+        err = processFailureDetail(chkMode, pt::tr("Не вдалося прочитати заголовок архіву.", "Failed to inspect archive."));
+        return false;
+    }
+    for (const auto &rawLine : QString::fromUtf8(chkMode.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts)) {
+        const QString line = rawLine.trimmed();
+        if (line.isEmpty()) continue;
+        const QChar mode = line[0];
+        if (mode != u'-' && mode != u'd') {
+            err = pt::tr("Спеціальні файли, жорсткі або символічні посилання в архіві заборонені з міркувань безпеки.",
+                         "Symlinks, hardlinks, FIFOs, and device nodes inside archives are rejected for safety.");
+            return false;
+        }
+    }
+
+    // 2. Inspect entry paths BEFORE extracting to block absolute paths & path traversal
+    QProcess chkPaths;
+    chkPaths.start("bsdtar", {"-tf", archive});
+    if (!chkPaths.waitForFinished(30000) || chkPaths.exitStatus() != QProcess::NormalExit || chkPaths.exitCode() != 0) {
+        err = processFailureDetail(chkPaths, pt::tr("Не вдалося прочитати список файлів архіву.", "Failed to list archive entries."));
+        return false;
+    }
+    for (QString line : QString::fromUtf8(chkPaths.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts)) {
+        if (line.endsWith('\r')) line.chop(1);
+        const QStringList segs = line.split('/', Qt::KeepEmptyParts);
+        if (line.startsWith('/') || line.contains('\\') || segs.contains("..")) {
             err = pt::tr("Небезпечний шлях в архіві: ", "Unsafe archive path: ") + line;
             return false;
         }
     }
+
+    // 3. Extract without restoring hostile permissions/ownership
     QProcess p;
-    p.start("bsdtar", {"-xf", archive, "-C", destDir});
-    if (!p.waitForFinished(60000) || p.exitCode() != 0) {
-        err = QString::fromUtf8(p.readAllStandardError()).trimmed();
+    p.start("bsdtar", {"-xf", archive, "--no-same-permissions", "--no-same-owner", "-C", destDir});
+    if (!p.waitForFinished(60000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
+        err = processFailureDetail(p, pt::tr("Помилка розпакування архіву.", "Archive extraction failed."));
         return false;
     }
+
+    // 4. Defense-in-depth post-check + ensure extracted entries are owner-writable for editing & cleanup
     QDirIterator it(destDir, QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         it.next();
-        if (it.fileInfo().isSymLink()) {
-            err = pt::tr("Символічні посилання в архіві заборонені з міркувань безпеки.", "Symlinks inside archives are rejected for safety.");
+        const QFileInfo fi = it.fileInfo();
+        if (fi.isSymLink()) {
+            err = pt::tr("Символічні посилання в архіві заборонені з міркувань безпеки.",
+                         "Symlinks inside archives are rejected for safety.");
             return false;
+        }
+        auto perms = fi.permissions();
+        if (fi.isDir()) {
+            const auto need = QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner;
+            if ((perms & need) != need) QFile::setPermissions(fi.filePath(), perms | need);
+        } else {
+            const auto need = QFileDevice::ReadOwner | QFileDevice::WriteOwner;
+            if ((perms & need) != need) QFile::setPermissions(fi.filePath(), perms | need);
         }
     }
     return true;
 }
 
-bool repackDir(const QString &srcDir, const QString &targetArchive, bool makeBackup, QString &err) {
-    QFileInfo fi(targetArchive);
-    const QString tmpOut = fi.dir().filePath(".pt-archive-tmp-" + QUuid::createUuid().toString(QUuid::Id128).left(8) + "-" + fi.fileName());
-    QStringList args{"-cf", tmpOut};
-    args << tarFormatArgs(targetArchive) << "-C" << srcDir;
-    const auto top = QDir(srcDir).entryList(QDir::NoDotAndDotDot | QDir::AllEntries | QDir::Hidden);
-    if (top.isEmpty()) { err = "Archive cannot be empty"; return false; }
-    for (const auto &e : top) args << e;
-
-    QProcess p;
-    p.start("bsdtar", args);
-    if (!p.waitForFinished(120000) || p.exitCode() != 0) {
-        QFile::remove(tmpOut);
-        err = QString::fromUtf8(p.readAllStandardError()).trimmed();
+bool repackEpubWithKZip(const QString &srcDir, const QString &tmpOut, QString &err) {
+    KZip dst(tmpOut);
+    if (!dst.open(QIODevice::WriteOnly)) {
+        err = dst.errorString();
         return false;
     }
-    if (makeBackup) {
-        const QString backup = targetArchive + ".bak";
-        QFile::remove(backup);
-        QFile::copy(targetArchive, backup);
+
+    // EPUB OCF requirement: mimetype MUST be first, uncompressed, and without ZIP extra fields
+    QByteArray mtBytes("application/epub+zip");
+    QFile mtFile(srcDir + "/mimetype");
+    if (mtFile.exists() && mtFile.open(QIODevice::ReadOnly)) {
+        mtBytes = mtFile.readAll();
     }
-    if (::rename(tmpOut.toLocal8Bit().constData(), targetArchive.toLocal8Bit().constData()) != 0) {
+    dst.setCompression(KZip::NoCompression);
+    dst.setExtraField(KZip::NoExtraField);
+    if (!dst.writeFile("mimetype", mtBytes)) {
+        err = dst.errorString();
+        dst.close();
         QFile::remove(tmpOut);
-        err = pt::tr("Не вдалося атомарно замінити архів.", "Atomic replace failed.");
+        return false;
+    }
+    dst.setExtraField(KZip::DefaultExtraField);
+    dst.setCompression(KZip::DeflateCompression);
+
+    bool ok = true;
+    std::function<void(const QString &, const QString &)> walk = [&](const QString &dirPath, const QString &prefix) {
+        if (!ok) return;
+        QDir d(dirPath);
+        const auto entries = d.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden, QDir::Name);
+        if (entries.isEmpty() && !prefix.isEmpty()) {
+            if (!dst.writeDir(prefix)) { err = dst.errorString(); ok = false; }
+            return;
+        }
+        for (const QFileInfo &fi : entries) {
+            if (!ok) return;
+            const QString rel = prefix.isEmpty() ? fi.fileName() : (prefix + "/" + fi.fileName());
+            if (fi.isDir()) {
+                walk(fi.absoluteFilePath(), rel);
+            } else if (rel != "mimetype") {
+                QFile f(fi.absoluteFilePath());
+                if (!f.open(QIODevice::ReadOnly)) {
+                    err = pt::tr("Не вдалося прочитати файл: ", "Failed to read file: ") + rel;
+                    ok = false;
+                    return;
+                }
+                if (!dst.writeFile(rel, f.readAll())) {
+                    err = dst.errorString();
+                    ok = false;
+                    return;
+                }
+            }
+        }
+    };
+    walk(srcDir, {});
+    if (!ok || !dst.close()) {
+        if (err.isEmpty()) err = dst.errorString();
+        QFile::remove(tmpOut);
+        return false;
+    }
+    return true;
+}
+
+bool repackDir(const QString &srcDir, const QString &targetArchive, bool makeBackup, QString &err) {
+    if (!isArchiveName(targetArchive)) {
+        err = pt::tr("Непідтримуваний формат для перепакування: %1", "Unsupported format for repacking: %1")
+                  .arg(QFileInfo(targetArchive).fileName());
+        return false;
+    }
+    const auto top = QDir(srcDir).entryList(QDir::NoDotAndDotDot | QDir::AllEntries | QDir::Hidden, QDir::Name);
+    if (top.isEmpty()) {
+        err = pt::tr("Архів не може бути порожнім.", "Archive cannot be empty.");
+        return false;
+    }
+
+    QFileInfo fi(targetArchive);
+    const QString tmpOut = fi.dir().filePath(".pt-archive-tmp-" + QUuid::createUuid().toString(QUuid::Id128).left(8) + "-" + fi.fileName());
+
+    if (targetArchive.endsWith(".epub", Qt::CaseInsensitive)) {
+        if (!repackEpubWithKZip(srcDir, tmpOut, err)) return false;
+    } else {
+        if (QStandardPaths::findExecutable("bsdtar").isEmpty()) {
+            err = pt::tr("Не знайдено bsdtar (пакунок libarchive).", "bsdtar (libarchive) was not found.");
+            return false;
+        }
+        // Pass top-level names NUL-delimited via stdin (--null -T -) to prevent -flag or @archive injection
+        QStringList args{"-cf", tmpOut};
+        args << tarFormatArgs(targetArchive) << "-C" << srcDir << "--null" << "-T" << "-";
+
+        QProcess p;
+        p.start("bsdtar", args);
+        if (!p.waitForStarted(10000)) {
+            err = processFailureDetail(p, pt::tr("Не вдалося запустити bsdtar.", "Failed to start bsdtar."));
+            return false;
+        }
+        QByteArray manifest;
+        for (const auto &e : top) {
+            manifest.append(QFile::encodeName(e));
+            manifest.append('\0');
+        }
+        p.write(manifest);
+        p.closeWriteChannel();
+        if (!p.waitForFinished(120000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
+            QFile::remove(tmpOut);
+            err = processFailureDetail(p, pt::tr("Помилка перепакування архіву.", "Archive repacking failed."));
+            return false;
+        }
+    }
+
+    if (fi.exists()) {
+        QFile::setPermissions(tmpOut, QFile::permissions(targetArchive));
+    }
+
+    if (makeBackup && fi.exists()) {
+        const QString backup = targetArchive + ".bak";
+        const QString tmpBak = fi.dir().filePath(".pt-archive-bak-" + QUuid::createUuid().toString(QUuid::Id128).left(8));
+        if (!QFile::copy(targetArchive, tmpBak)) {
+            QFile::remove(tmpOut);
+            QFile::remove(tmpBak);
+            err = pt::tr("Не вдалося створити резервну копію .bak — оригінал не змінено.",
+                         "Failed to create .bak backup — original untouched.");
+            return false;
+        }
+        if (::rename(QFile::encodeName(tmpBak).constData(), QFile::encodeName(backup).constData()) != 0) {
+            const QString reason = QString::fromLocal8Bit(std::strerror(errno));
+            QFile::remove(tmpOut);
+            QFile::remove(tmpBak);
+            err = pt::tr("Не вдалося зберегти резервну копію .bak: %1", "Failed to save .bak backup: %1").arg(reason);
+            return false;
+        }
+    }
+
+    if (::rename(QFile::encodeName(tmpOut).constData(), QFile::encodeName(targetArchive).constData()) != 0) {
+        const QString reason = QString::fromLocal8Bit(std::strerror(errno));
+        QFile::remove(tmpOut);
+        err = pt::tr("Не вдалося атомарно замінити архів: %1", "Atomic replace failed: %1").arg(reason);
         return false;
     }
     return true;
@@ -90,6 +255,7 @@ class ArchiveExplorer : public QWidget {
     Q_OBJECT
     QList<ArchiveLevel> stack_;
     QString curPreviewFile_;
+    bool switchingItem_ = false;
 
     QStackedWidget *mainStack_ = nullptr;
     QLabel *crumbLbl_ = nullptr, *dirtyBadge_ = nullptr, *previewTitle_ = nullptr, *statusLbl_ = nullptr;
@@ -100,19 +266,97 @@ class ArchiveExplorer : public QWidget {
     QLabel *imgLbl_ = nullptr;
     QPushButton *upBtn_ = nullptr, *saveFileBtn_ = nullptr, *repackBtn_ = nullptr;
 
+    bool hasUnsavedText() const {
+        return !curPreviewFile_.isEmpty() && !textEd_->isReadOnly() && textEd_->document()->isModified();
+    }
+
+    bool anyDirtyLevel() const {
+        for (const auto &l : stack_) if (l.dirty) return true;
+        return false;
+    }
+
+    bool saveCurrentTextToStaging() {
+        if (curPreviewFile_.isEmpty() || stack_.isEmpty() || textEd_->isReadOnly()) return true;
+        QSaveFile f(curPreviewFile_);
+        if (!f.open(QIODevice::WriteOnly)) {
+            QMessageBox::warning(this, "Archive Explorer",
+                                 pt::tr("Не вдалося відкрити файл для запису: %1", "Failed to open file for writing: %1")
+                                     .arg(f.errorString()));
+            return false;
+        }
+        const QByteArray data = textEd_->toPlainText().toUtf8();
+        if (f.write(data) != data.size() || !f.commit()) {
+            QMessageBox::warning(this, "Archive Explorer",
+                                 pt::tr("Не вдалося зберегти файл: %1", "Failed to save file: %1").arg(f.errorString()));
+            return false;
+        }
+        textEd_->document()->setModified(false);
+        stack_.last().dirty = true;
+        updateDirtyBadge();
+        statusLbl_->setText(pt::tr("Збережено у тимчасову копію — натисніть «Зберегти й перепакувати».",
+                                   "Saved to staging — click Save & Repack to commit to archive."));
+        return true;
+    }
+
+    bool ensureInlineTextHandled(bool autoSave) {
+        if (!hasUnsavedText()) return true;
+        if (autoSave) return saveCurrentTextToStaging();
+        const auto ans = QMessageBox::question(
+            this, pt::tr("Незбережені зміни", "Unsaved Changes"),
+            pt::tr("Файл «%1» було змінено. Зберегти зміни у тимчасову копію?",
+                   "File \"%1\" has unsaved edits. Save changes to staging?")
+                .arg(QFileInfo(curPreviewFile_).fileName()),
+            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+        if (ans == QMessageBox::Cancel) return false;
+        if (ans == QMessageBox::Save) return saveCurrentTextToStaging();
+        textEd_->document()->setModified(false);
+        updateDirtyBadge();
+        return true;
+    }
+
+    void clearPreview() {
+        curPreviewFile_.clear();
+        saveFileBtn_->setEnabled(false);
+        previewTitle_->setText(pt::tr("Перегляд і редагування", "Preview & Inline Editor"));
+        textEd_->setReadOnly(true);
+        textEd_->clear();
+        textEd_->document()->setModified(false);
+        previewStack_->setCurrentIndex(0);
+    }
+
     void cleanupAll() {
+        clearPreview();
         for (const auto &lvl : stack_) QDir(lvl.workDir).removeRecursively();
         stack_.clear();
     }
 
+    bool confirmDiscardArchiveChanges() {
+        if (!hasUnsavedText() && !anyDirtyLevel()) return true;
+        const auto ans = QMessageBox::question(
+            this, pt::tr("Незбережені зміни в архіві", "Unsaved Archive Changes"),
+            pt::tr("В архіві є незбережені зміни. Перепакувати архів перед продовженням?",
+                   "This archive has unsaved changes. Save & Repack before continuing?"),
+            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+        if (ans == QMessageBox::Cancel) return false;
+        if (ans == QMessageBox::Save) return saveAndRepackAll();
+        textEd_->document()->setModified(false);
+        return true;
+    }
+
     void openRootArchive(const QString &path) {
         if (path.isEmpty() || !QFileInfo::exists(path)) return;
+        if (!stack_.isEmpty() && !confirmDiscardArchiveChanges()) return;
         cleanupAll();
-        if (!drillInto(path)) return;
+        if (!drillInto(path)) {
+            mainStack_->setCurrentIndex(0);
+            updateDirtyBadge();
+            return;
+        }
         mainStack_->setCurrentIndex(1);
     }
 
     bool drillInto(const QString &archivePath) {
+        if (!ensureInlineTextHandled(false)) return false;
         QTemporaryDir td(QDir::tempPath() + "/pt-arc-XXXXXX");
         if (!td.isValid()) return false;
         td.setAutoRemove(false);
@@ -122,6 +366,7 @@ class ArchiveExplorer : public QWidget {
             QMessageBox::warning(this, "Archive Explorer", err);
             return false;
         }
+        clearPreview();
         stack_.append({archivePath, td.path(), false});
         refreshView();
         return true;
@@ -129,12 +374,15 @@ class ArchiveExplorer : public QWidget {
 
     void goUpLevel() {
         if (stack_.size() <= 1) return;
+        if (!ensureInlineTextHandled(false)) return;
+        clearPreview();
         const auto top = stack_.takeLast();
         if (top.dirty) {
             QString err;
             if (!repackDir(top.workDir, top.archiveFile, false, err)) {
                 QMessageBox::warning(this, "Archive Explorer", err);
                 stack_.append(top);
+                refreshView();
                 return;
             }
             stack_.last().dirty = true;
@@ -143,27 +391,27 @@ class ArchiveExplorer : public QWidget {
         refreshView();
     }
 
-    void saveAndRepackAll() {
-        if (stack_.isEmpty()) return;
+    bool saveAndRepackAll() {
+        if (stack_.isEmpty()) return false;
+        if (!ensureInlineTextHandled(true)) return false;
         for (int i = stack_.size() - 1; i >= 0; --i) {
             QString err;
             const bool isRoot = (i == 0);
             if (!repackDir(stack_[i].workDir, stack_[i].archiveFile, isRoot, err)) {
                 QMessageBox::warning(this, "Archive Explorer", err);
-                return;
+                return false;
             }
             stack_[i].dirty = false;
         }
         updateDirtyBadge();
         statusLbl_->setText(pt::tr("Архів безпечно перепаковано (резервна копія .bak збережена).",
                                    "Archive safely repacked (.bak backup saved)."));
+        return true;
     }
 
     void updateDirtyBadge() {
-        bool anyDirty = false;
-        for (const auto &l : stack_) if (l.dirty) anyDirty = true;
-        dirtyBadge_->setVisible(anyDirty);
-        repackBtn_->setEnabled(!stack_.isEmpty());
+        dirtyBadge_->setVisible(anyDirtyLevel() || hasUnsavedText());
+        repackBtn_->setEnabled(!stack_.isEmpty() && isArchiveName(stack_.first().archiveFile));
     }
 
     void refreshView() {
@@ -174,6 +422,7 @@ class ArchiveExplorer : public QWidget {
         upBtn_->setEnabled(stack_.size() > 1);
         updateDirtyBadge();
 
+        switchingItem_ = true;
         tree_->clear();
         const QString rootDir = stack_.last().workDir;
         const QString filter = filterEd_->text().trimmed().toLower();
@@ -202,6 +451,8 @@ class ArchiveExplorer : public QWidget {
             }
         };
         populate(rootDir, nullptr);
+        switchingItem_ = false;
+        if (!curPreviewFile_.isEmpty() && !QFileInfo::exists(curPreviewFile_)) clearPreview();
     }
 
     QString selectedPath() const {
@@ -210,22 +461,30 @@ class ArchiveExplorer : public QWidget {
     }
 
     void previewFile(const QString &path) {
-        curPreviewFile_.clear();
-        saveFileBtn_->setEnabled(false);
+        clearPreview();
         QFileInfo fi(path);
         if (!fi.isFile()) {
             previewTitle_->setText(fi.fileName());
-            textEd_->clear();
-            previewStack_->setCurrentIndex(0);
             return;
         }
         previewTitle_->setText(fi.fileName() + "  ·  " + pt::formatBytes(fi.size()));
         const QString ext = fi.suffix().toLower();
         if (QStringList({"png", "jpg", "jpeg", "webp", "bmp", "gif", "svg"}).contains(ext)) {
-            QImage img(path);
-            imgLbl_->setPixmap(pt::compositeOnCheckerboard(img, {440, 340}));
-            previewStack_->setCurrentIndex(1);
-            return;
+            QImageReader reader(path);
+            reader.setAutoTransform(true);
+            const QImage img = reader.read();
+            if (!img.isNull()) {
+                imgLbl_->setPixmap(pt::compositeOnCheckerboard(img, {440, 340}));
+                previewStack_->setCurrentIndex(1);
+                return;
+            }
+            if (ext != "svg") {
+                textEd_->setReadOnly(true);
+                textEd_->setPlainText(pt::tr("Не вдалося відобразити зображення (%1).", "Could not render image (%1).")
+                                          .arg(reader.errorString()));
+                previewStack_->setCurrentIndex(0);
+                return;
+            }
         }
         if (isArchiveName(fi.fileName())) {
             textEd_->setPlainText(pt::tr("Це вкладений архів. Двічі клацніть по ньому зліва, щоб відкрити його вміст!",
@@ -238,17 +497,28 @@ class ArchiveExplorer : public QWidget {
         if (fi.size() < 2 * 1024 * 1024 && f.open(QIODevice::ReadOnly)) {
             const QByteArray raw = f.readAll();
             if (!raw.contains('\0')) {
-                curPreviewFile_ = path;
-                textEd_->setReadOnly(false);
-                textEd_->setPlainText(QString::fromUtf8(raw));
-                saveFileBtn_->setEnabled(true);
+                QStringDecoder utf8Dec(QStringDecoder::Utf8);
+                const QString decoded = utf8Dec.decode(raw);
+                if (utf8Dec.hasError()) {
+                    textEd_->setReadOnly(true);
+                    textEd_->setPlainText(QString::fromLatin1(raw));
+                    textEd_->document()->setModified(false);
+                    statusLbl_->setText(pt::tr("Кодування не UTF-8 — відкрито лише для перегляду (скористайтесь Kate для редагування).",
+                                               "Non-UTF-8 encoding — opened read-only (use Edit in Kate to preserve encoding)."));
+                } else {
+                    curPreviewFile_ = path;
+                    textEd_->setReadOnly(false);
+                    textEd_->setPlainText(decoded);
+                    textEd_->document()->setModified(false);
+                    saveFileBtn_->setEnabled(true);
+                }
                 previewStack_->setCurrentIndex(0);
                 return;
             }
         }
         textEd_->setReadOnly(true);
-        textEd_->setPlainText(pt::tr("Бінарний файл (%1). Скористайтесь кнопкою «Відкрити зовні» або «Витягти».",
-                                     "Binary file (%1). Use Open Externally or Extract.").arg(pt::formatBytes(fi.size())));
+        textEd_->setPlainText(pt::tr("Бінарний файл (%1). Скористайтесь кнопкою «У Kate» або «Витягти».",
+                                     "Binary file (%1). Use Edit in Kate or Extract.").arg(pt::formatBytes(fi.size())));
         previewStack_->setCurrentIndex(0);
     }
 
@@ -343,6 +613,7 @@ public:
 
         previewStack_ = new QStackedWidget;
         textEd_ = new QPlainTextEdit;
+        textEd_->setReadOnly(true);
         auto *imgCard = pt::makeCheckerboardPreview(imgLbl_, 280);
         previewStack_->addWidget(textEd_);
         previewStack_->addWidget(imgCard);
@@ -364,34 +635,40 @@ public:
             openRootArchive(QFileDialog::getOpenFileName(this, pt::tr("Вибрати архів", "Open Archive")));
         });
         connect(upBtn_, &QPushButton::clicked, this, &ArchiveExplorer::goUpLevel);
-        connect(repackBtn_, &QPushButton::clicked, this, &ArchiveExplorer::saveAndRepackAll);
-        connect(filterEd_, &QLineEdit::textChanged, this, &ArchiveExplorer::refreshView);
-        connect(tree_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *cur) {
+        connect(repackBtn_, &QPushButton::clicked, this, [this] { saveAndRepackAll(); });
+        connect(filterEd_, &QLineEdit::textChanged, this, [this] {
+            if (hasUnsavedText()) saveCurrentTextToStaging();
+            refreshView();
+        });
+        connect(textEd_->document(), &QTextDocument::modificationChanged, this, [this](bool) {
+            updateDirtyBadge();
+        });
+        connect(tree_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *cur, QTreeWidgetItem *prev) {
+            if (switchingItem_) return;
+            if (!ensureInlineTextHandled(false)) {
+                switchingItem_ = true;
+                tree_->setCurrentItem(prev);
+                switchingItem_ = false;
+                return;
+            }
             if (cur) previewFile(cur->data(0, Qt::UserRole).toString());
+            else clearPreview();
         });
         connect(tree_, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem *it) {
+            if (!it) return;
             const QString p = it->data(0, Qt::UserRole).toString();
             if (QFileInfo(p).isFile() && isArchiveName(p)) drillInto(p);
         });
-        connect(saveFileBtn_, &QPushButton::clicked, this, [this] {
-            if (curPreviewFile_.isEmpty() || stack_.isEmpty()) return;
-            QSaveFile f(curPreviewFile_);
-            if (f.open(QIODevice::WriteOnly)) {
-                f.write(textEd_->toPlainText().toUtf8());
-                f.commit();
-                stack_.last().dirty = true;
-                updateDirtyBadge();
-                statusLbl_->setText(pt::tr("Збережено у тимчасову копію — натисніть «Зберегти й перепакувати».",
-                                           "Saved to staging — click Save & Repack to commit to archive."));
-            }
-        });
+        connect(saveFileBtn_, &QPushButton::clicked, this, [this] { saveCurrentTextToStaging(); });
         connect(kateBtn, &QPushButton::clicked, this, [this] {
             const QString p = selectedPath();
-            if (QFileInfo(p).isFile() && !stack_.isEmpty()) {
-                QProcess::startDetached("kate", {p});
-                stack_.last().dirty = true;
-                updateDirtyBadge();
+            if (!QFileInfo(p).isFile() || stack_.isEmpty()) return;
+            if (hasUnsavedText() && !saveCurrentTextToStaging()) return;
+            if (!QProcess::startDetached("kate", {p})) {
+                QDesktopServices::openUrl(QUrl::fromLocalFile(p));
             }
+            stack_.last().dirty = true;
+            updateDirtyBadge();
         });
         connect(addFBtn, &QPushButton::clicked, this, [this] {
             if (stack_.isEmpty()) return;
@@ -400,25 +677,62 @@ public:
             QString destDir = stack_.last().workDir;
             const QString sel = selectedPath();
             if (QFileInfo(sel).isDir()) destDir = sel;
+            int added = 0;
             for (const QString &src : fs) {
                 const QString dst = destDir + "/" + QFileInfo(src).fileName();
-                QFile::remove(dst);
-                QFile::copy(src, dst);
+                const QString tmp = destDir + "/.pt-add-" + QUuid::createUuid().toString(QUuid::Id128).left(8);
+                if (!QFile::copy(src, tmp) ||
+                    ::rename(QFile::encodeName(tmp).constData(), QFile::encodeName(dst).constData()) != 0) {
+                    QFile::remove(tmp);
+                    QMessageBox::warning(this, "Archive Explorer",
+                                         pt::tr("Не вдалося додати файл: %1", "Failed to add file: %1").arg(QFileInfo(src).fileName()));
+                } else {
+                    ++added;
+                }
             }
-            stack_.last().dirty = true;
-            refreshView();
+            if (added > 0) {
+                stack_.last().dirty = true;
+                refreshView();
+            }
         });
         connect(extFBtn, &QPushButton::clicked, this, [this] {
             const QString sel = selectedPath();
             if (!QFileInfo(sel).isFile()) return;
             const QString dst = QFileDialog::getSaveFileName(this, pt::tr("Витягти файл", "Extract File"), QFileInfo(sel).fileName());
-            if (!dst.isEmpty()) { QFile::remove(dst); QFile::copy(sel, dst); statusLbl_->setText(pt::tr("Витягнуто: ", "Extracted: ") + dst); }
+            if (dst.isEmpty()) return;
+            const QString tmp = QFileInfo(dst).dir().filePath(".pt-ext-" + QUuid::createUuid().toString(QUuid::Id128).left(8));
+            if (!QFile::copy(sel, tmp) ||
+                ::rename(QFile::encodeName(tmp).constData(), QFile::encodeName(dst).constData()) != 0) {
+                QFile::remove(tmp);
+                QMessageBox::warning(this, "Archive Explorer",
+                                     pt::tr("Не вдалося витягти файл у: %1", "Failed to extract file to: %1").arg(dst));
+                return;
+            }
+            statusLbl_->setText(pt::tr("Витягнуто: ", "Extracted: ") + dst);
         });
         connect(delFBtn, &QPushButton::clicked, this, [this] {
             const QString sel = selectedPath();
             if (sel.isEmpty() || stack_.isEmpty()) return;
+            const QDir rootDir(stack_.last().workDir);
+            const auto topEntries = rootDir.entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden);
+            if (topEntries.size() == 1 && QFileInfo(sel).dir().canonicalPath() == rootDir.canonicalPath()) {
+                QMessageBox::warning(this, "Archive Explorer",
+                                     pt::tr("Не можна видалити останній елемент в архіві.", "Cannot delete the last entry in an archive."));
+                return;
+            }
+            if (QMessageBox::question(this, pt::tr("Видалити з архіву", "Delete Entry"),
+                                      pt::tr("Видалити «%1» з архіву?", "Delete \"%1\" from archive?")
+                                          .arg(QFileInfo(sel).fileName())) != QMessageBox::Yes) return;
+            if (!curPreviewFile_.isEmpty() && (curPreviewFile_ == sel || curPreviewFile_.startsWith(sel + "/"))) {
+                clearPreview();
+            }
             QFileInfo fi(sel);
-            if (fi.isDir()) QDir(sel).removeRecursively(); else QFile::remove(sel);
+            const bool removed = fi.isDir() ? QDir(sel).removeRecursively() : QFile::remove(sel);
+            if (!removed) {
+                QMessageBox::warning(this, "Archive Explorer",
+                                     pt::tr("Не вдалося видалити елемент.", "Failed to remove entry."));
+                return;
+            }
             stack_.last().dirty = true;
             refreshView();
         });
@@ -429,6 +743,13 @@ public:
     ~ArchiveExplorer() override { cleanupAll(); }
 
 protected:
+    void closeEvent(QCloseEvent *e) override {
+        if (!confirmDiscardArchiveChanges()) {
+            e->ignore();
+            return;
+        }
+        e->accept();
+    }
     void dragEnterEvent(QDragEnterEvent *e) override { if (e->mimeData()->hasUrls()) e->acceptProposedAction(); }
     void dropEvent(QDropEvent *e) override {
         for (const QUrl &u : e->mimeData()->urls()) {
@@ -447,9 +768,11 @@ int main(int argc, char **argv) {
     pt::applyModernStyle(app);
 
     QString archive;
+    bool endOfOpts = false;
     for (int i = 1; i < argc; ++i) {
         const QString a = QString::fromLocal8Bit(argv[i]);
-        if (!a.startsWith("--")) { archive = a; break; }
+        if (!endOfOpts && a == "--") { endOfOpts = true; continue; }
+        if (endOfOpts || !a.startsWith("--")) { archive = a; break; }
     }
     ArchiveExplorer w(archive);
     w.show();

@@ -42,7 +42,9 @@ jobs:
           test -f "$root/lib/pt-dolphin/generic/libpt-dolphin-hooks.so"
           test -f "$root/lib/pt-patches/libpt-ark-dnd.so"
           test -f "$root/share/icons/hicolor/scalable/apps/powertoys.svg"
-          test -f "$root/share/systemd/user/powertoys-panel.service"
+          test -f "$root/lib/systemd/user/powertoys-panel.service"
+          test -x "$root/share/kio/servicemenus/pt-rename.desktop"
+          test -x "$root/share/kio/servicemenus/pt-locksmith.desktop"
           locale_count=$(find "$root/share/kde-powertoys/locales" -maxdepth 1 -name '*.json' | wc -l)
           test "$locale_count" -eq 28
           test -z "$(find . -name '*.py')"

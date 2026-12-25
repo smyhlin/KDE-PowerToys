@@ -19,7 +19,7 @@
 #include <QQmlContext>
 #include <QQuickWidget>
 #endif
-#include "../theme_i18n.h"
+#include "../ui_kit.h"
 
 namespace {
 
@@ -56,45 +56,55 @@ public:
 
 class EpubChapterBrowser : public SafeBrowser {
 public:
-    QString bookPath, chapterName;
+    std::shared_ptr<KZip> zip;
+    QString chapterName;
     QVariant loadResource(int type, const QUrl &url) override {
-        if (type == QTextDocument::ImageResource && url.isRelative()) {
-            KZip zip(bookPath);
-            if (zip.open(QIODevice::ReadOnly)) {
+        if (type == QTextDocument::ImageResource && url.isRelative() && zip && zip->isOpen() && zip->directory()) {
+            const QString up = url.path();
+            QString target;
+            if (up.startsWith('/')) {
+                target = QDir::cleanPath(up.mid(1));
+            } else {
                 const QString dir = QFileInfo(chapterName).path();
-                const QString target = QDir::cleanPath((dir == "." || dir.isEmpty()) ? url.path() : dir + "/" + url.path());
-                if (const auto *e = zip.directory()->entry(target); e && e->isFile())
-                    return QImage::fromData(static_cast<const KArchiveFile *>(e)->data());
+                target = QDir::cleanPath((dir == "." || dir.isEmpty()) ? up : dir + "/" + up);
             }
+            if (const auto *e = zip->directory()->entry(target); e && e->isFile())
+                return QImage::fromData(static_cast<const KArchiveFile *>(e)->data());
         }
         return {};
     }
 };
 
 QWidget *buildEpubView(const QString &path) {
-    KZip zip(path);
-    if (!zip.open(QIODevice::ReadOnly)) return nullptr;
+    auto zip = std::make_shared<KZip>(path);
+    if (!zip->open(QIODevice::ReadOnly) || !zip->directory()) return nullptr;
     auto readEntry = [&](const QString &p) -> QByteArray {
-        const auto *e = zip.directory()->entry(p);
+        const auto *e = zip->directory()->entry(p);
         return (e && e->isFile()) ? static_cast<const KArchiveFile *>(e)->data() : QByteArray{};
     };
     QDomDocument cont;
     if (!cont.setContent(readEntry("META-INF/container.xml"), QDomDocument::ParseOption::UseNamespaceProcessing)) return nullptr;
-    const auto rf = cont.elementsByTagName("rootfile");
+    auto rf = cont.elementsByTagNameNS("urn:oasis:names:tc:opendocument:xmlns:container", "rootfile");
+    if (rf.isEmpty()) rf = cont.elementsByTagName("rootfile");
     if (rf.isEmpty()) return nullptr;
-    const QString opfPath = rf.at(0).toElement().attribute("full-path");
+    QString opfPath = rf.at(0).toElement().attribute("full-path");
+    while (opfPath.startsWith("./")) opfPath.remove(0, 2);
+    while (opfPath.startsWith('/')) opfPath.remove(0, 1);
     QDomDocument opf;
     if (!opf.setContent(readEntry(opfPath), QDomDocument::ParseOption::UseNamespaceProcessing)) return nullptr;
     QMap<QString, QString> manifest;
     const QString baseDir = QFileInfo(opfPath).path();
-    const auto items = opf.elementsByTagName("item");
+    auto items = opf.elementsByTagNameNS("http://www.idpf.org/2007/opf", "item");
+    if (items.isEmpty()) items = opf.elementsByTagName("item");
     for (int i = 0; i < items.count(); ++i) {
         const auto el = items.at(i).toElement();
-        const QString href = QUrl::fromPercentEncoding(el.attribute("href").toUtf8());
+        QString href = QUrl::fromPercentEncoding(el.attribute("href").toUtf8());
+        while (href.startsWith('/')) href.remove(0, 1);
         manifest[el.attribute("id")] = QDir::cleanPath((baseDir == "." || baseDir.isEmpty()) ? href : baseDir + "/" + href);
     }
     QStringList spine;
-    const auto refs = opf.elementsByTagName("itemref");
+    auto refs = opf.elementsByTagNameNS("http://www.idpf.org/2007/opf", "itemref");
+    if (refs.isEmpty()) refs = opf.elementsByTagName("itemref");
     for (int i = 0; i < refs.count(); ++i) {
         const QString p = manifest.value(refs.at(i).toElement().attribute("idref"));
         if (!p.isEmpty()) spine << p;
@@ -107,18 +117,15 @@ QWidget *buildEpubView(const QString &path) {
     for (int i = 0; i < spine.size(); ++i)
         combo->addItem(QString("%1 · %2").arg(i + 1).arg(QFileInfo(spine[i]).fileName()));
     auto *view = new EpubChapterBrowser;
-    view->bookPath = path;
+    view->zip = zip;
     lay->addWidget(combo);
     lay->addWidget(view, 1);
 
-    auto showChap = [path, spine, view](int idx) {
-        if (idx < 0 || idx >= spine.size()) return;
+    auto showChap = [zip, spine, view](int idx) {
+        if (idx < 0 || idx >= spine.size() || !zip->directory()) return;
         view->chapterName = spine[idx];
-        KZip z(path);
-        if (z.open(QIODevice::ReadOnly)) {
-            if (const auto *e = z.directory()->entry(view->chapterName); e && e->isFile())
-                view->setHtml(QString::fromUtf8(static_cast<const KArchiveFile *>(e)->data()));
-        }
+        if (const auto *e = zip->directory()->entry(view->chapterName); e && e->isFile())
+            view->setHtml(QString::fromUtf8(static_cast<const KArchiveFile *>(e)->data()));
     };
     QObject::connect(combo, &QComboBox::currentIndexChanged, panel, showChap);
     showChap(0);
@@ -129,11 +136,36 @@ QWidget *buildArchiveView(const QString &path) {
     auto *text = new QPlainTextEdit(pt::tr("Читання архіву…", "Reading archive…"));
     text->setReadOnly(true);
     auto *p = new QProcess(text);
-    QObject::connect(p, &QProcess::finished, text, [p, text](int code) {
-        auto out = p->readAllStandardOutput();
-        if (code) out += p->readAllStandardError();
-        if (out.size() > 1024 * 1024) out = out.left(1024 * 1024) + "\n…";
-        text->setPlainText(out.isEmpty() ? pt::tr("Порожній архів", "Empty archive") : QString::fromUtf8(out));
+    auto buf = std::make_shared<QByteArray>();
+    auto truncated = std::make_shared<bool>(false);
+    QObject::connect(p, &QProcess::readyReadStandardOutput, text, [p, buf, truncated] {
+        const QByteArray chunk = p->readAllStandardOutput();
+        if (buf->size() < 512 * 1024) {
+            buf->append(chunk.left(512 * 1024 - buf->size()));
+        } else if (!*truncated) {
+            *truncated = true;
+            p->kill();
+        }
+    });
+    QObject::connect(p, &QProcess::errorOccurred, text, [p, text](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart) {
+            text->setPlainText(pt::tr("Не знайдено утиліту bsdtar.", "bsdtar utility is not installed."));
+        }
+    });
+    QObject::connect(p, &QProcess::finished, text, [p, text, buf, truncated](int code, QProcess::ExitStatus st) {
+        buf->append(p->readAllStandardOutput().left(qMax(0, 512 * 1024 - int(buf->size()))));
+        if (!*truncated && (code != 0 || st != QProcess::NormalExit)) {
+            buf->append(p->readAllStandardError());
+        }
+        QString s = QString::fromUtf8(*buf);
+        if (*truncated) s += QStringLiteral("\n…");
+        text->setPlainText(s.isEmpty() ? pt::tr("Порожній архів", "Empty archive") : s);
+    });
+    QObject::connect(text, &QObject::destroyed, [p] {
+        if (p->state() != QProcess::NotRunning) {
+            p->kill();
+            p->waitForFinished(500);
+        }
     });
     p->start("bsdtar", {"-tf", path});
     return text;
@@ -143,7 +175,10 @@ QWidget *buildFontView(const QString &path) {
     const int handle = QFontDatabase::addApplicationFont(path);
     if (handle < 0) return nullptr;
     const auto fams = QFontDatabase::applicationFontFamilies(handle);
-    if (fams.isEmpty()) return nullptr;
+    if (fams.isEmpty()) {
+        QFontDatabase::removeApplicationFont(handle);
+        return nullptr;
+    }
     auto *view = new SafeBrowser;
     QObject::connect(view, &QObject::destroyed, [handle] { QFontDatabase::removeApplicationFont(handle); });
     view->setFont(QFont(fams.first(), 24));
@@ -175,7 +210,8 @@ QWidget *buildCodeOrDocView(const QString &path, const QString &ext) {
 
     static KSyntaxHighlighting::Repository repo;
     const auto def = repo.definitionForFileName(path);
-    if (def.isValid()) {
+    const bool likelyMinified = (src.size() > 20000 && src.count('\n') < 10);
+    if (def.isValid() && !likelyMinified) {
         auto *hl = new KSyntaxHighlighting::SyntaxHighlighter(edit->document());
         hl->setDefinition(def);
         const bool dark = pt::isDark(edit->palette());
@@ -186,7 +222,24 @@ QWidget *buildCodeOrDocView(const QString &path, const QString &ext) {
 }
 
 QWidget *buildPreview(const QString &path) {
-    const QString ext = QFileInfo(path).suffix().toLower();
+    const QFileInfo fi(path);
+    if (fi.isDir()) {
+        auto *view = new QPlainTextEdit;
+        view->setReadOnly(true);
+        QDir d(path);
+        const auto list = d.entryInfoList(QDir::NoDotAndDotDot | QDir::AllEntries, QDir::DirsFirst | QDir::Name);
+        QStringList lines;
+        for (const auto &e : list) {
+            lines << QString("%1 %2  (%3)")
+                         .arg(e.isDir() ? QStringLiteral("📁") : QStringLiteral("📄"),
+                              e.fileName(),
+                              e.isDir() ? pt::tr("тека", "folder") : pt::formatBytes(e.size()));
+        }
+        view->setPlainText(lines.isEmpty() ? pt::tr("Порожня тека", "Empty folder") : lines.join('\n'));
+        return view;
+    }
+    const QString fn = fi.fileName().toLower();
+    const QString ext = fi.suffix().toLower();
     if (ext == "epub") return buildEpubView(path);
     if (ext == "pdf") {
 #ifdef PT_HAS_PDF
@@ -200,7 +253,8 @@ QWidget *buildPreview(const QString &path) {
 #else
         QProcess p;
         p.start("pdftoppm", {"-png", "-f", "1", "-l", "1", "-singlefile", path, "-"});
-        if (p.waitForFinished(8000) && p.exitCode() == 0) {
+        if (!p.waitForFinished(8000)) { p.kill(); p.waitForFinished(500); return nullptr; }
+        if (p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0) {
             QPixmap pix;
             if (pix.loadFromData(p.readAllStandardOutput(), "PNG")) {
                 auto *lbl = new QLabel;
@@ -213,7 +267,8 @@ QWidget *buildPreview(const QString &path) {
 #endif
     }
     if (QStringList{"ttf", "otf", "ttc", "woff", "woff2"}.contains(ext)) return buildFontView(path);
-    if (QStringList{"zip", "rar", "7z", "tar", "tgz", "gz", "xz", "bz2", "zst", "tbz2", "txz", "jar", "cbz", "cbr"}.contains(ext))
+    if (QStringList{"zip", "rar", "7z", "tar", "tgz", "tbz2", "txz", "tzst", "jar", "cbz", "cbr"}.contains(ext) ||
+        fn.endsWith(".tar.gz") || fn.endsWith(".tar.xz") || fn.endsWith(".tar.bz2") || fn.endsWith(".tar.zst"))
         return buildArchiveView(path);
 #ifdef PT_HAS_QUICK
     if (QStringList{"gltf", "glb", "obj", "stl", "fbx", "dae", "ply"}.contains(ext)) {
@@ -247,9 +302,11 @@ QWidget *buildPreview(const QString &path) {
                 }
             }
         )QML", QUrl());
-        if (!comp->isError()) {
-            view->setContent(QUrl(), comp, comp->create());
-            return view;
+        if (comp->status() == QQmlComponent::Ready && !comp->isError()) {
+            if (QObject *obj = comp->create()) {
+                view->setContent(QUrl(), comp, obj);
+                return view;
+            }
         }
         delete view;
     }
@@ -261,14 +318,31 @@ QWidget *buildPreview(const QString &path) {
         delete pv;
     }
 #ifdef PT_HAS_MULTIMEDIA
-    if (mime.startsWith("video/")) {
+    if (mime.startsWith("video/") || mime.startsWith("audio/")) {
         auto *panel = new QWidget;
         auto *lay = new QVBoxLayout(panel);
-        auto *vid = new QVideoWidget;
-        lay->addWidget(vid, 1);
+        // Create player BEFORE vid so Qt destroys player before QVideoWidget
         auto *player = new QMediaPlayer(panel);
-        player->setVideoOutput(vid);
         player->setAudioOutput(new QAudioOutput(player));
+        if (mime.startsWith("video/")) {
+            auto *vid = new QVideoWidget(panel);
+            lay->addWidget(vid, 1);
+            player->setVideoOutput(vid);
+            QObject::connect(panel, &QObject::destroyed, player, [player] {
+                player->stop();
+                player->setVideoOutput(nullptr);
+            });
+        } else {
+            auto *ic = new QLabel;
+            ic->setAlignment(Qt::AlignCenter);
+            ic->setPixmap(QIcon::fromTheme("audio-x-generic").pixmap(96, 96));
+            auto *nameLbl = new QLabel("<b>" + fi.fileName().toHtmlEscaped() + "</b>");
+            nameLbl->setAlignment(Qt::AlignCenter);
+            lay->addStretch();
+            lay->addWidget(ic);
+            lay->addWidget(nameLbl);
+            lay->addStretch();
+        }
         auto *ctrl = new QHBoxLayout;
         auto *play = new QPushButton(pt::tr("Пауза", "Pause"));
         auto *seek = new QSlider(Qt::Horizontal);
@@ -282,8 +356,13 @@ QWidget *buildPreview(const QString &path) {
             play->setText(on ? pt::tr("Пауза", "Pause") : pt::tr("Відтворити", "Play"));
         });
         QObject::connect(player, &QMediaPlayer::durationChanged, seek, [seek](qint64 d) { seek->setMaximum(int(d)); });
-        QObject::connect(player, &QMediaPlayer::positionChanged, seek, [seek](qint64 p) { if (!seek->isSliderDown()) seek->setValue(int(p)); });
-        QObject::connect(seek, &QSlider::sliderMoved, player, &QMediaPlayer::setPosition);
+        QObject::connect(player, &QMediaPlayer::positionChanged, seek, [seek](qint64 p) {
+            if (!seek->isSliderDown()) {
+                QSignalBlocker b(seek);
+                seek->setValue(int(p));
+            }
+        });
+        QObject::connect(seek, &QSlider::valueChanged, player, [player](int pos) { player->setPosition(pos); });
         player->setSource(QUrl::fromLocalFile(path));
         player->play();
         return panel;
@@ -328,8 +407,16 @@ class Viewer : public QMainWindow {
         if (ev->type() == QEvent::KeyPress && isActiveWindow() && !QApplication::activePopupWidget()) {
             const int k = static_cast<QKeyEvent *>(ev)->key();
             if (k == Qt::Key_Space || k == Qt::Key_Escape) { close(); return true; }
-            if (k == Qt::Key_Left) { step(-1); return true; }
-            if (k == Qt::Key_Right) { step(1); return true; }
+            if (k == Qt::Key_Left || k == Qt::Key_Right) {
+                if (auto *fw = QApplication::focusWidget()) {
+                    if (qobject_cast<QAbstractSlider *>(fw) || qobject_cast<QComboBox *>(fw)) return false;
+                    if (auto *pe = qobject_cast<QPlainTextEdit *>(fw)) {
+                        if (pe->horizontalScrollBar() && pe->horizontalScrollBar()->maximum() > 0) return false;
+                    }
+                }
+                step(k == Qt::Key_Left ? -1 : 1);
+                return true;
+            }
         }
         return false;
     }
@@ -353,9 +440,12 @@ public:
 
     void load(const QStringList &input) {
         paths.clear();
-        for (const auto &p : input) if (QFileInfo(p).isFile()) paths << QFileInfo(p).absoluteFilePath();
+        for (const auto &raw : input) {
+            const QString p = raw.startsWith("file://") ? QUrl(raw).toLocalFile() : raw;
+            if (QFileInfo::exists(p)) paths << QFileInfo(p).absoluteFilePath();
+        }
         index = 0;
-        if (paths.size() == 1) {
+        if (paths.size() == 1 && QFileInfo(paths.first()).isFile()) {
             const QFileInfo first(paths.first());
             QStringList sibs;
             for (const auto &fi : first.dir().entryInfoList(QDir::Files | QDir::NoDotAndDotDot, QDir::Name | QDir::IgnoreCase))
@@ -371,7 +461,9 @@ public:
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
-    pt::applyTheme(app);
+    app.setApplicationName("pt-look");
+    app.setDesktopFileName("local.kde-powertoys");
+    pt::applyModernStyle(app);
     Viewer viewer(app.arguments().mid(1));
     viewer.show();
     return app.exec();

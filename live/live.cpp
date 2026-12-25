@@ -3,6 +3,7 @@
 #include <LayerShellQt/Window>
 #include <gst/app/gstappsink.h>
 #include <gst/video/video.h>
+#include <utility>
 #include "../theme_i18n.h"
 
 namespace {
@@ -12,6 +13,11 @@ constexpr auto cast = "org.freedesktop.portal.ScreenCast";
 constexpr auto request = "org.freedesktop.portal.Request";
 constexpr auto session = "org.freedesktop.portal.Session";
 using Layer = LayerShellQt::Window;
+
+struct MappedFrame {
+    GstSample *sample = nullptr;
+    GstVideoFrame frame{};
+};
 
 class Preview : public QWidget {
 public:
@@ -23,6 +29,7 @@ private:
     QPoint start, end;
     bool dragging = false;
     QRect bounds() const {
+        if (image.isNull() || size().isEmpty()) return {};
         QRect r(QPoint(), image.size().scaled(size(), Qt::KeepAspectRatio));
         r.moveCenter(rect().center());
         return r;
@@ -31,10 +38,12 @@ private:
         QPainter p(this);
         p.fillRect(rect(), Qt::black);
         if (image.isNull()) return;
+        const QRect b = bounds();
+        if (b.isEmpty()) return;
         p.setRenderHint(QPainter::SmoothPixmapTransform);
-        p.drawImage(bounds(), image);
+        p.drawImage(b, image);
         if (dragging) {
-            QRect box = QRect(start, end).normalized().intersected(bounds());
+            QRect box = QRect(start, end).normalized().intersected(b);
             p.setPen(QPen(Qt::white, 2));
             p.setBrush(QColor(35, 140, 245, 70));
             p.drawRect(box);
@@ -54,12 +63,13 @@ private:
         dragging = false;
         update();
         const QRect b = bounds();
+        if (b.width() <= 0 || b.height() <= 0) return;
         QRect r = QRect(start, e->pos()).normalized().intersected(b);
         if (r.width() < 4 || r.height() < 4) return;
         r.translate(-b.topLeft());
         crop = QRectF(double(r.x()) / b.width(), double(r.y()) / b.height(),
                       double(r.width()) / b.width(), double(r.height()) / b.height());
-        selected();
+        if (selected) selected();
     }
 };
 
@@ -68,26 +78,32 @@ class Pin : public QWidget {
     Layer *layer = nullptr;
     QPoint grabPoint;
     QPoint offset{32, 60};
+    QSize safeScreenSize() const {
+        QScreen *sc = screen() ? screen() : QGuiApplication::primaryScreen();
+        return sc ? sc->size() : QSize(1920, 1080);
+    }
     void place() {
         if (!layer) return;
-        QSize area = screen()->size();
-        offset.setX(qBound(0, offset.x(), area.width() - width()));
-        offset.setY(qBound(0, offset.y(), area.height() - height()));
+        const QSize area = safeScreenSize();
+        offset.setX(qBound(0, offset.x(), qMax(0, area.width() - width())));
+        offset.setY(qBound(0, offset.y(), qMax(0, area.height() - height())));
         layer->setMargins({offset.x(), offset.y(), 0, 0});
+        update();
     }
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
         p.fillRect(rect(), Qt::black);
         const auto &img = source.image;
         const auto r = source.crop;
-        QRectF src(r.x()*img.width(), r.y()*img.height(), r.width()*img.width(), r.height()*img.height());
+        if (img.isNull() || r.width() <= 0.0 || r.height() <= 0.0) return;
+        QRectF src(r.x() * img.width(), r.y() * img.height(), r.width() * img.width(), r.height() * img.height());
         p.setRenderHint(QPainter::SmoothPixmapTransform);
         p.drawImage(rect(), img, src);
     }
     void mousePressEvent(QMouseEvent *e) override {
         if (e->button() == Qt::LeftButton) {
             grabPoint = e->pos();
-            if (!layer) windowHandle()->startSystemMove();
+            if (!layer && windowHandle()) windowHandle()->startSystemMove();
         }
     }
     void mouseMoveEvent(QMouseEvent *e) override {
@@ -97,12 +113,19 @@ class Pin : public QWidget {
         }
     }
     void wheelEvent(QWheelEvent *e) override {
-        scale(width() * (e->angleDelta().y() > 0 ? 1.12 : 1/1.12));
+        scale(qRound(width() * (e->angleDelta().y() > 0 ? 1.12 : 1.0 / 1.12)));
+    }
+    void closeEvent(QCloseEvent *e) override {
+        if (onClosed) onClosed();
+        QWidget::closeEvent(e);
     }
     void scale(int w) {
-        const double ratio = source.crop.height()*source.image.height() / (source.crop.width()*source.image.width());
-        QSize s(qMax(120, w), qMax(48, qRound(qMax(120, w)*ratio)));
-        const QSize limit = screen()->size()*0.85;
+        const double cw = source.crop.width() * source.image.width();
+        const double ch = source.crop.height() * source.image.height();
+        const double ratio = (cw > 1.0 && ch > 1.0) ? (ch / cw) : (9.0 / 16.0);
+        const int clampedW = qMax(120, w);
+        QSize s(clampedW, qMax(48, qRound(clampedW * ratio)));
+        const QSize limit = safeScreenSize() * 0.85;
         if (s.width() > limit.width() || s.height() > limit.height()) s.scale(limit, Qt::KeepAspectRatio);
         s = s.expandedTo({64, 42});
         setFixedSize(s);
@@ -110,8 +133,10 @@ class Pin : public QWidget {
         place();
     }
 public:
+    std::function<void()> onClosed;
     explicit Pin(Preview &preview) : QWidget(nullptr, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint), source(preview) {
         setWindowTitle(pt::tr("Живий фрагмент", "Live Crop"));
+        setWindowIcon(QIcon::fromTheme("video-display"));
         setCursor(Qt::SizeAllCursor);
         auto closeButton = new QPushButton("×", this);
         closeButton->setToolTip(pt::tr("Зупинити трансляцію", "Stop stream"));
@@ -123,13 +148,17 @@ public:
         row->addWidget(closeButton, 0, Qt::AlignTop | Qt::AlignRight);
         if (QGuiApplication::platformName().startsWith("wayland")) {
             winId();
-            layer = Layer::get(windowHandle());
-            layer->setScope("pt-live");
-            layer->setLayer(Layer::LayerOverlay);
-            layer->setAnchors({Layer::AnchorTop, Layer::AnchorLeft});
-            layer->setExclusiveZone(-1);
-            layer->setKeyboardInteractivity(Layer::KeyboardInteractivityNone);
-            layer->setCloseOnDismissed(true);
+            if (windowHandle()) {
+                layer = Layer::get(windowHandle());
+                if (layer) {
+                    layer->setScope("pt-live");
+                    layer->setLayer(Layer::LayerOverlay);
+                    layer->setAnchors({Layer::AnchorTop, Layer::AnchorLeft});
+                    layer->setExclusiveZone(-1);
+                    layer->setKeyboardInteractivity(Layer::KeyboardInteractivityNone);
+                    layer->setCloseOnDismissed(true);
+                }
+            }
         }
         scale(420);
     }
@@ -170,13 +199,18 @@ class Live : public QWidget {
     }
     void fail(const QString &why) {
         stop();
-        pin.reset();
+        if (pin) {
+            pin->onClosed = {};
+            pin.reset();
+        }
         preview.hide();
         status->setText(why);
         choose->show();
         show();
     }
     void ask(const QString &method, QVariantList args, QVariantMap options) {
+        if (!bus.isConnected() || bus.baseService().isEmpty())
+            return fail(pt::tr("Сеансова шина D-Bus недоступна.", "Session D-Bus is unavailable."));
         stage = method;
         const QString token = "live" + QUuid::createUuid().toString(QUuid::Id128);
         options.insert("handle_token", token);
@@ -201,46 +235,59 @@ class Live : public QWidget {
             .arg(remote.fileDescriptor()).arg(node).toUtf8();
         GError *error = nullptr;
         pipeline = gst_parse_launch(description.constData(), &error);
-        if (error) {
-            QString reason = QString::fromUtf8(error->message);
-            g_error_free(error);
+        if (error || !pipeline) {
+            QString reason = error ? QString::fromUtf8(error->message) : pt::tr("Невідома помилка GStreamer.", "Unknown GStreamer error.");
+            if (error) g_error_free(error);
             return fail(pt::tr("Не вдалося відкрити відеопотік: ", "Failed to open video stream: ") + reason);
         }
-        sink = GST_APP_SINK(gst_bin_get_by_name(GST_BIN(pipeline), "frames"));
+        GstElement *sinkEl = gst_bin_get_by_name(GST_BIN(pipeline), "frames");
+        if (!sinkEl) return fail(pt::tr("Не вдалося знайти appsink у конвеєрі GStreamer.", "Failed to locate GStreamer appsink."));
+        sink = GST_APP_SINK(sinkEl);
         messages = gst_element_get_bus(pipeline);
+        if (!messages) return fail(pt::tr("Не вдалося отримати шину GStreamer.", "Failed to get GStreamer bus."));
         if (gst_element_set_state(pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE)
             return fail(pt::tr("Не вдалося запустити трансляцію.", "Failed to start playback."));
         status->setText(pt::tr("Очікуємо на перший кадр…", "Waiting for first frame…"));
         timer.start(33);
     }
     void refresh() {
+        if (!sink || !messages) return;
         if (auto m = gst_bus_pop_filtered(messages, GstMessageType(GST_MESSAGE_ERROR | GST_MESSAGE_EOS))) {
             gst_message_unref(m);
             return fail(pt::tr("Трансляцію завершено.", "Stream ended."));
         }
         auto sample = gst_app_sink_try_pull_sample(sink, 0);
         if (!sample) return;
-        GstVideoInfo info;
-        auto frame = new GstVideoFrame{};
-        if (!gst_video_info_from_caps(&info, gst_sample_get_caps(sample)) ||
-            !gst_video_frame_map(frame, &info, gst_sample_get_buffer(sample), GST_MAP_READ)) {
-            delete frame;
+        GstCaps *caps = gst_sample_get_caps(sample);
+        GstBuffer *buf = gst_sample_get_buffer(sample);
+        if (!caps || !buf) {
             gst_sample_unref(sample);
+            return fail(pt::tr("Не вдалося прочитати кадр.", "Failed to read video frame."));
+        }
+        GstVideoInfo info;
+        auto *mapped = new MappedFrame{sample, {}};
+        if (!gst_video_info_from_caps(&info, caps) ||
+            !gst_video_frame_map(&mapped->frame, &info, buf, GST_MAP_READ)) {
+            gst_sample_unref(mapped->sample);
+            delete mapped;
             return fail(pt::tr("Не вдалося прочитати кадр.", "Failed to map video frame."));
         }
-        gst_sample_unref(sample);
         const bool first = preview.image.isNull();
-        preview.image = QImage(static_cast<const uchar *>(GST_VIDEO_FRAME_PLANE_DATA(frame, 0)),
-            info.width, info.height, GST_VIDEO_FRAME_PLANE_STRIDE(frame, 0), QImage::Format_RGB32,
+        // Hold GstSample reference until QImage is destroyed so the mapped GstBuffer never becomes a dangling pointer
+        preview.image = QImage(static_cast<const uchar *>(GST_VIDEO_FRAME_PLANE_DATA(&mapped->frame, 0)),
+            info.width, info.height, GST_VIDEO_FRAME_PLANE_STRIDE(&mapped->frame, 0), QImage::Format_RGB32,
             [](void *data) {
-                auto f = static_cast<GstVideoFrame *>(data);
-                gst_video_frame_unmap(f);
-                delete f;
-            }, frame);
+                auto *m = static_cast<MappedFrame *>(data);
+                gst_video_frame_unmap(&m->frame);
+                gst_sample_unref(m->sample);
+                delete m;
+            }, mapped);
         if (first) {
             status->setText(pt::tr("Обведіть фрагмент мишею. Перетягуйте закріплене вікно, коліщатком змінюйте розмір. × — зупинити.",
                                    "Drag to crop a region. Drag the floating window to move, scroll to resize, × to stop."));
-            resize(screen()->availableGeometry().size()*0.7);
+            if (QScreen *sc = screen() ? screen() : QGuiApplication::primaryScreen()) {
+                resize(sc->availableGeometry().size() * 0.7);
+            }
             preview.show();
         }
         if (pin) pin->update(); else preview.update();
@@ -278,6 +325,7 @@ private slots:
 public:
     Live() {
         setWindowTitle(pt::tr("Живий фрагмент", "Live Screen Crop"));
+        setWindowIcon(QIcon::fromTheme("video-display"));
         auto layout = new QVBoxLayout(this);
         status->setWordWrap(true);
         status->setTextFormat(Qt::PlainText);
@@ -296,6 +344,10 @@ public:
         connect(&timer, &QTimer::timeout, this, &Live::refresh);
         preview.selected = [this] {
             pin = std::make_unique<Pin>(preview);
+            pin->onClosed = [this] {
+                stop();
+                QTimer::singleShot(0, qApp, &QCoreApplication::quit);
+            };
             pin->show();
             hide();
         };
@@ -306,6 +358,8 @@ public:
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
+    app.setApplicationName("pt-live");
+    app.setDesktopFileName("local.kde-powertoys");
     pt::applyTheme(app);
     gst_init(nullptr, nullptr);
     Live live;

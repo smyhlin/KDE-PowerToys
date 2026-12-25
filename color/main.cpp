@@ -1,7 +1,9 @@
 #include <QtWidgets>
 #include <QtDBus>
+#include <QUuid>
 #include <cmath>
 #include <numbers>
+#include <optional>
 #include "../ui_kit.h"
 
 namespace {
@@ -68,24 +70,91 @@ QString wcagBadge(double ratio) {
     return QStringLiteral("Fail");
 }
 
+class PortalColorWaiter : public QObject {
+    Q_OBJECT
+public:
+    std::optional<QColor> color;
+    QEventLoop loop;
+
+public slots:
+    void onResponse(uint code, const QVariantMap &results) {
+        if (code == 0 && results.contains("color")) {
+            const QVariant v = results.value("color");
+            if (v.canConvert<QDBusArgument>()) {
+                const auto arg = v.value<QDBusArgument>();
+                if (arg.currentType() == QDBusArgument::StructureType) {
+                    double r = 0.0, g = 0.0, b = 0.0;
+                    arg.beginStructure();
+                    arg >> r >> g >> b;
+                    arg.endStructure();
+                    color = QColor::fromRgbF(
+                        float(qBound(0.0, r, 1.0)),
+                        float(qBound(0.0, g, 1.0)),
+                        float(qBound(0.0, b, 1.0)));
+                }
+            }
+        }
+        loop.quit();
+    }
+};
+
+std::optional<QColor> pickViaPortal() {
+    auto bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected() || bus.baseService().isEmpty()) return std::nullopt;
+    const QString token = "ptcol" + QUuid::createUuid().toString(QUuid::Id128).left(12);
+    const QString expectedPath = QString("/org/freedesktop/portal/desktop/request/%1/%2")
+                                     .arg(bus.baseService().mid(1).replace('.', '_'), token);
+    PortalColorWaiter waiter;
+    if (!bus.connect("org.freedesktop.portal.Desktop", expectedPath,
+                     "org.freedesktop.portal.Request", "Response",
+                     &waiter, SLOT(onResponse(uint,QVariantMap)))) {
+        return std::nullopt;
+    }
+    QDBusMessage call = QDBusMessage::createMethodCall(
+        "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Screenshot", "PickColor");
+    call << QString() << QVariantMap{{"handle_token", token}};
+    QDBusReply<QDBusObjectPath> reply = bus.call(call, QDBus::Block, 5000);
+    if (!reply.isValid()) {
+        bus.disconnect("org.freedesktop.portal.Desktop", expectedPath,
+                       "org.freedesktop.portal.Request", "Response",
+                       &waiter, SLOT(onResponse(uint,QVariantMap)));
+        return std::nullopt;
+    }
+    QTimer::singleShot(60000, &waiter.loop, &QEventLoop::quit);
+    waiter.loop.exec();
+    bus.disconnect("org.freedesktop.portal.Desktop", expectedPath,
+                   "org.freedesktop.portal.Request", "Response",
+                   &waiter, SLOT(onResponse(uint,QVariantMap)));
+    return waiter.color;
+}
+
 std::optional<QColor> pickViaKWin() {
     QDBusMessage call = QDBusMessage::createMethodCall(
         "org.kde.KWin", "/ColorPicker", "org.kde.kwin.ColorPicker", "pick");
     QDBusMessage reply = QDBusConnection::sessionBus().call(call, QDBus::Block, 60000);
-    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty()) {
+    if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
+        const QVariant arg = reply.arguments().first();
+        if (arg.canConvert<QDBusArgument>()) {
+            const auto dbusArg = arg.value<QDBusArgument>();
+            if (dbusArg.currentType() == QDBusArgument::StructureType) {
+                quint32 rgba = 0;
+                dbusArg.beginStructure();
+                dbusArg >> rgba;
+                dbusArg.endStructure();
+                return QColor::fromRgba(rgba);
+            }
+        }
+        if (arg.canConvert<quint32>()) {
+            return QColor::fromRgba(arg.toUInt());
+        }
         return std::nullopt;
     }
-    const QVariant arg = reply.arguments().first();
-    quint32 rgba = 0;
-    if (arg.canConvert<QDBusArgument>()) {
-        const auto dbusArg = arg.value<QDBusArgument>();
-        dbusArg.beginStructure();
-        dbusArg >> rgba;
-        dbusArg.endStructure();
-        return QColor::fromRgba(rgba);
-    }
-    if (arg.canConvert<quint32>()) {
-        return QColor::fromRgba(arg.toUInt());
+    // Fall back to XDG Desktop Portal Screenshot.PickColor if KWin ColorPicker is unavailable
+    if (reply.errorName() == "org.freedesktop.DBus.Error.ServiceUnknown" ||
+        reply.errorName() == "org.freedesktop.DBus.Error.UnknownObject" ||
+        reply.errorName() == "org.freedesktop.DBus.Error.UnknownInterface") {
+        return pickViaPortal();
     }
     return std::nullopt;
 }
@@ -94,18 +163,24 @@ void copyText(const QString &text) {
     if (auto *cb = QApplication::clipboard()) {
         cb->setText(text);
     }
-    QProcess p;
-    p.start("wl-copy", {"--type", "text/plain;charset=utf-8"});
-    if (p.waitForStarted(800)) {
-        p.write(text.toUtf8());
-        p.closeWriteChannel();
-        p.waitForFinished(1000);
+    if (!QStandardPaths::findExecutable("wl-copy").isEmpty()) {
+        QProcess p;
+        p.setStandardOutputFile(QProcess::nullDevice());
+        p.setStandardErrorFile(QProcess::nullDevice());
+        p.start("wl-copy", {});
+        if (p.waitForStarted(800)) {
+            p.write(text.toUtf8());
+            p.waitForBytesWritten(800);
+            p.closeWriteChannel();
+            p.waitForFinished(1000);
+        }
     }
 }
 
 class ColorWindow final : public QWidget {
 public:
     explicit ColorWindow(const QColor &initial = QColor("#3daee9")) {
+        setProperty("ptRoot", true);
         setWindowTitle(pt::tr("Піпетка кольорів і контраст WCAG", "Color Picker & WCAG Contrast"));
         setWindowIcon(QIcon::fromTheme("color-picker"));
         resize(540, 560);
@@ -123,13 +198,14 @@ public:
         auto *topRight = new QVBoxLayout();
         hexTitle_ = new QLabel();
         QFont f = hexTitle_->font();
-        f.setPointSize(f.pointSize() + 6);
+        f.setPointSize(f.pointSize() > 0 ? f.pointSize() + 6 : 16);
         f.setBold(true);
         hexTitle_->setFont(f);
 
         auto *btnRow = new QHBoxLayout();
         auto *pickBtn = new QPushButton(QIcon::fromTheme("color-picker"),
                                         pt::tr("Вибрати з екрана (Wayland)", "Pick from Screen (Wayland)"));
+        pickBtn->setProperty("ptPrimary", true);
         pickBtn->setDefault(true);
         auto *dlgBtn = new QPushButton(QIcon::fromTheme("color-management"),
                                        pt::tr("Палітра…", "Dialog…"));
@@ -183,6 +259,7 @@ public:
 
         status_ = new QLabel(pt::tr("Натисніть «Вибрати з екрана» або Meta+Shift+C.",
                                     "Click \"Pick from Screen\" or press Meta+Shift+C."));
+        status_->setProperty("ptMuted", true);
         root->addWidget(status_);
 
         loadHistory();
@@ -201,7 +278,11 @@ public:
 
     void pickNow() {
         hide();
-        QApplication::processEvents();
+        // Give the Wayland compositor a moment to unmap this window before invoking the screen eyedropper
+        QEventLoop delay;
+        QTimer::singleShot(140, &delay, &QEventLoop::quit);
+        delay.exec();
+
         const auto picked = pickViaKWin();
         show();
         raise();
@@ -213,6 +294,10 @@ public:
         } else {
             status_->setText(pt::tr("Вибір кольору скасовано.", "Color pick cancelled."));
         }
+    }
+
+    void showPickedStatus(const QColor &c) {
+        status_->setText(pt::tr("Скопійовано HEX: %1", "Copied HEX: %1").arg(c.name(QColor::HexRgb)));
     }
 
     void setColor(const QColor &c, bool recordHistory) {
@@ -312,6 +397,10 @@ int main(int argc, char **argv) {
     if (args.contains("--test-format")) {
         const int idx = args.indexOf("--test-format");
         const QColor c(args.value(idx + 1, "#3daee9"));
+        if (!c.isValid()) {
+            QTextStream(stderr) << "Invalid color\n";
+            return 2;
+        }
         QTextStream out(stdout);
         out << c.name() << " | " << formatHsl(c) << " | " << formatOklch(c)
             << " | contrast=" << QString::number(contrastRatio(c, QColor("#232629")), 'f', 2) << '\n';
@@ -331,7 +420,12 @@ int main(int argc, char **argv) {
     }
 
     ColorWindow w(initial);
-    if (pickedNow) w.setColor(initial, true);
+    if (pickedNow) {
+        w.setColor(initial, true);
+        w.showPickedStatus(initial);
+    }
     w.show();
     return app.exec();
 }
+
+#include "main.moc"

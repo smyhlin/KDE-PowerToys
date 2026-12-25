@@ -4,12 +4,14 @@
 #include <QRegularExpression>
 #include <QUuid>
 #include <KZip>
+#include <sys/stat.h>
+#include <algorithm>
 #include "../ui_kit.h"
 
 namespace {
 
 QString transliterateUaToLat(const QString &s) {
-    static const QHash<QChar, QString> map = {
+    static const QHash<QChar, QString> lowerMap = {
         {u'а', "a"}, {u'б', "b"}, {u'в', "v"}, {u'г', "h"}, {u'ґ', "g"},
         {u'д', "d"}, {u'е', "e"}, {u'є', "ie"}, {u'ж', "zh"}, {u'з', "z"},
         {u'и', "y"}, {u'і', "i"}, {u'ї', "i"}, {u'й', "i"}, {u'к', "k"},
@@ -17,30 +19,47 @@ QString transliterateUaToLat(const QString &s) {
         {u'р', "r"}, {u'с', "s"}, {u'т', "t"}, {u'у', "u"}, {u'ф', "f"},
         {u'х', "kh"}, {u'ц', "ts"}, {u'ч', "ch"}, {u'ш', "sh"}, {u'щ', "shch"},
         {u'ь', ""}, {u'ю', "iu"}, {u'я', "ia"}, {u'\'', ""},
-        {u'А', "A"}, {u'Б', "B"}, {u'В', "V"}, {u'Г', "H"}, {u'Ґ', "G"},
-        {u'Д', "D"}, {u'Е', "E"}, {u'Є', "Ye"}, {u'Ж', "Zh"}, {u'З', "Z"},
-        {u'И', "Y"}, {u'І', "I"}, {u'Ї', "Yi"}, {u'Й', "Y"}, {u'К', "K"},
-        {u'Л', "L"}, {u'М', "M"}, {u'Н', "N"}, {u'О', "O"}, {u'П', "P"},
-        {u'Р', "R"}, {u'С', "S"}, {u'Т', "T"}, {u'У', "U"}, {u'Ф', "F"},
-        {u'Х', "Kh"}, {u'Ц', "Ts"}, {u'Ч', "Ch"}, {u'Ш', "Sh"}, {u'Щ', "Shch"},
-        {u'Ь', ""}, {u'Ю', "Yu"}, {u'Я', "Ya"},
-        {u'ы', "y"}, {u'э', "e"}, {u'ё', "yo"}, {u'ъ', ""},
-        {u'Ы', "Y"}, {u'Э', "E"}, {u'Ё', "Yo"}, {u'Ъ', ""}
+        {u'ы', "y"}, {u'э', "e"}, {u'ё', "yo"}, {u'ъ', ""}
     };
     QString out;
     out.reserve(s.size() * 2);
     for (int i = 0; i < s.size(); ++i) {
         const QChar c = s[i];
+        const bool isUpper = c.isUpper();
+        const QChar low = c.toLower();
         const bool startOfWord = (i == 0 || !s[i - 1].isLetter());
+
+        QString rep;
+        bool matched = false;
         if (startOfWord) {
-            if (c == u'є') { out += "ye"; continue; }
-            if (c == u'ї') { out += "yi"; continue; }
-            if (c == u'й') { out += "y"; continue; }
-            if (c == u'ю') { out += "yu"; continue; }
-            if (c == u'я') { out += "ya"; continue; }
+            if (low == u'є') { rep = "ye"; matched = true; }
+            else if (low == u'ї') { rep = "yi"; matched = true; }
+            else if (low == u'й') { rep = "y"; matched = true; }
+            else if (low == u'ю') { rep = "yu"; matched = true; }
+            else if (low == u'я') { rep = "ya"; matched = true; }
         }
-        auto it = map.constFind(c);
-        out += (it != map.cend()) ? it.value() : QString(c);
+        if (!matched) {
+            auto it = lowerMap.constFind(low);
+            if (it != lowerMap.cend()) {
+                rep = it.value();
+                matched = true;
+            }
+        }
+        if (!matched) {
+            out += c;
+            continue;
+        }
+        if (isUpper && !rep.isEmpty()) {
+            const bool nextUpper = (i + 1 < s.size() && s[i + 1].isUpper());
+            const bool prevUpper = (i > 0 && s[i - 1].isUpper());
+            const bool nextLower = (i + 1 < s.size() && s[i + 1].isLower());
+            if (nextUpper || (prevUpper && !nextLower)) {
+                rep = rep.toUpper();
+            } else {
+                rep[0] = rep[0].toUpper();
+            }
+        }
+        out += rep;
     }
     return out;
 }
@@ -81,6 +100,18 @@ QString sanitizeFilenamePart(QString s) {
     return s.simplified();
 }
 
+bool isSameFilesystemEntry(const QString &a, const QString &b) {
+    struct stat sa{}, sb{};
+    if (::lstat(QFile::encodeName(a).constData(), &sa) != 0) return false;
+    if (::lstat(QFile::encodeName(b).constData(), &sb) != 0) return false;
+    return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
+bool entryExistsOrSymlink(const QString &path) {
+    struct stat st{};
+    return ::lstat(QFile::encodeName(path).constData(), &st) == 0;
+}
+
 struct FileMeta {
     QString path;
     QString dir;
@@ -106,9 +137,18 @@ void readEpubMeta(const QString &path, QString &title, QString &author) {
     QDomDocument contDoc;
     if (!contDoc.setContent(static_cast<const KArchiveFile *>(contEntry)->data(),
                             QDomDocument::ParseOption::UseNamespaceProcessing)) return;
-    const auto rootfiles = contDoc.elementsByTagName("rootfile");
-    if (rootfiles.isEmpty()) return;
-    const QString opfPath = rootfiles.at(0).toElement().attribute("full-path");
+    QString opfPath;
+    const auto allCont = contDoc.elementsByTagName("*");
+    for (int i = 0; i < allCont.size(); ++i) {
+        const auto el = allCont.at(i).toElement();
+        if (el.localName() == "rootfile") {
+            opfPath = QDir::cleanPath(el.attribute("full-path"));
+            while (opfPath.startsWith("./")) opfPath.remove(0, 2);
+            while (opfPath.startsWith('/')) opfPath.remove(0, 1);
+            break;
+        }
+    }
+    if (opfPath.isEmpty()) return;
     const auto *opfEntry = root->entry(opfPath);
     if (!opfEntry || !opfEntry->isFile()) return;
     QDomDocument opfDoc;
@@ -129,14 +169,15 @@ void readEpubMeta(const QString &path, QString &title, QString &author) {
     author = sanitizeFilenamePart(findText("creator"));
 }
 
-FileMeta inspectFile(const QString &path) {
-    QFileInfo fi(path);
+FileMeta inspectFile(const QString &rawPath) {
+    const QString clean = QDir::cleanPath(QFileInfo(rawPath).absoluteFilePath());
+    QFileInfo fi(clean);
     FileMeta m;
-    m.path = fi.absoluteFilePath();
-    m.dir = fi.absolutePath();
+    m.path = clean;
+    m.dir = QDir::cleanPath(fi.absolutePath());
     m.parentName = QFileInfo(m.dir).fileName();
     m.name = fi.fileName();
-    m.isDir = fi.isDir();
+    m.isDir = fi.isDir() && !fi.isSymLink();
     if (m.isDir) {
         m.stem = m.name;
     } else {
@@ -150,11 +191,11 @@ FileMeta inspectFile(const QString &path) {
     }
     m.date = fi.lastModified().date().toString("yyyy-MM-dd");
     const QString lowExt = m.ext.toLower();
-    if (QStringList({".png", ".jpg", ".jpeg", ".webp", ".avif", ".bmp", ".gif", ".tif", ".tiff"}).contains(lowExt)) {
+    if (!fi.isSymLink() && QStringList({".png", ".jpg", ".jpeg", ".webp", ".avif", ".bmp", ".gif", ".tif", ".tiff"}).contains(lowExt)) {
         QImageReader reader(m.path);
         const QSize sz = reader.size();
         if (sz.isValid()) m.dims = QString("%1x%2").arg(sz.width()).arg(sz.height());
-    } else if (lowExt == ".epub") {
+    } else if (!fi.isSymLink() && lowExt == ".epub") {
         readEpubMeta(m.path, m.title, m.author);
     }
     return m;
@@ -174,26 +215,48 @@ struct RenameRule {
     int stepNum = 1;
 };
 
-QString expandTokens(QString tpl, const FileMeta &m, int num) {
-    tpl.replace("{n}", QString::number(num));
-    tpl.replace("{0n}", QString("%1").arg(num, 2, 10, QChar('0')));
-    tpl.replace("{00n}", QString("%1").arg(num, 3, 10, QChar('0')));
-    tpl.replace("{000n}", QString("%1").arg(num, 4, 10, QChar('0')));
-    tpl.replace("{date}", m.date);
-    tpl.replace("{w}x{h}", m.dims);
-    tpl.replace("{title}", m.title);
-    tpl.replace("{author}", m.author);
-    tpl.replace("{parent}", m.parentName);
-    tpl.replace("{name}", m.stem);
-    return tpl;
+// Single-pass token expander: never re-expands tokens inside metadata values,
+// and escapes '\' in substituted values when feeding QString::replace(QRegularExpression, ...).
+QString expandTokens(const QString &tpl, const FileMeta &m, int num, bool escapeRegexBackrefs = false) {
+    static const QRegularExpression tokRe(
+        QStringLiteral(R"(\{(n|0n|00n|000n|date|title|author|parent|name)\}|\{w\}x\{h\})"));
+    QString out;
+    out.reserve(tpl.size() + 32);
+    int last = 0;
+    auto it = tokRe.globalMatch(tpl);
+    while (it.hasNext()) {
+        const auto match = it.next();
+        out += tpl.mid(last, match.capturedStart() - last);
+        const QString full = match.captured(0);
+        QString val;
+        if (full == "{n}") val = QString::number(num);
+        else if (full == "{0n}") val = QString("%1").arg(num, 2, 10, QChar('0'));
+        else if (full == "{00n}") val = QString("%1").arg(num, 3, 10, QChar('0'));
+        else if (full == "{000n}") val = QString("%1").arg(num, 4, 10, QChar('0'));
+        else if (full == "{date}") val = m.date;
+        else if (full == "{w}x{h}") val = m.dims;
+        else if (full == "{title}") val = m.title;
+        else if (full == "{author}") val = m.author;
+        else if (full == "{parent}") val = m.parentName;
+        else if (full == "{name}") val = m.stem;
+        if (escapeRegexBackrefs) val.replace('\\', QStringLiteral("\\\\"));
+        out += val;
+        last = match.capturedEnd();
+    }
+    out += tpl.mid(last);
+    return out;
 }
 
 QString computeNewName(const FileMeta &m, const RenameRule &rule, int seqIndex, QString *regexError = nullptr) {
+    const bool anyRuleActive = !rule.find.isEmpty() || !rule.prefix.isEmpty() || !rule.suffix.isEmpty() ||
+                               !rule.customExt.trimmed().isEmpty() || rule.transformMode != 0;
+    if (!anyRuleActive) return m.name;
+
     const int num = rule.startNum + seqIndex * rule.stepNum;
     QString target = rule.includeExt ? m.name : m.stem;
-    const QString expandedReplace = expandTokens(rule.replace, m, num);
 
     if (!rule.find.isEmpty()) {
+        const QString expandedReplace = expandTokens(rule.replace, m, num, rule.useRegex);
         if (rule.useRegex) {
             QRegularExpression::PatternOptions opts = rule.caseSensitive
                 ? QRegularExpression::NoPatternOption
@@ -225,52 +288,82 @@ QString computeNewName(const FileMeta &m, const RenameRule &rule, int seqIndex, 
     }
 
     QString ext = m.ext;
+    QString customCe;
     if (!m.isDir && !rule.customExt.trimmed().isEmpty()) {
-        QString ce = rule.customExt.trimmed();
-        if (!ce.startsWith('.')) ce.prepend('.');
-        ext = ce;
+        customCe = rule.customExt.trimmed();
+        if (!customCe.startsWith('.')) customCe.prepend('.');
+        ext = customCe;
     }
 
-    QString finalName = rule.includeExt ? target : (target + ext);
+    QString finalName;
+    if (rule.includeExt) {
+        finalName = target;
+        if (!customCe.isEmpty()) {
+            const int dot = finalName.lastIndexOf('.');
+            if (dot > 0) finalName = finalName.left(dot) + customCe;
+            else finalName += customCe;
+        }
+    } else {
+        finalName = target + ext;
+    }
     finalName.replace('/', '_');
-    return finalName.trimmed();
+    return finalName;
 }
 
 bool executeBatchRename(const QList<QPair<QString, QString>> &pairs,
                         QList<QPair<QString, QString>> &executed,
                         QString &errOut) {
-    struct Step { QString src, tmp, dst; };
-    QList<Step> steps;
+    struct Step { QString src, tmp, dst; int depth; };
+    QList<Step> allSteps;
     const QString tag = QUuid::createUuid().toString(QUuid::Id128).left(8);
-    int i = 0;
+    int idx = 0;
     for (const auto &[src, dst] : pairs) {
         if (src == dst) continue;
         QFileInfo fi(src);
-        steps.append({src, fi.absolutePath() + QString("/.pt-rename-%1-%2.tmp").arg(tag).arg(i++), dst});
+        const int depth = src.count('/');
+        allSteps.append({src, fi.absolutePath() + QString("/.pt-rename-%1-%2.tmp").arg(tag).arg(idx++), dst, depth});
     }
-    if (steps.isEmpty()) return true;
+    if (allSteps.isEmpty()) return true;
+
+    // Group by descending directory depth so children inside a renamed folder move before the folder itself
+    std::stable_sort(allSteps.begin(), allSteps.end(), [](const Step &a, const Step &b) {
+        return a.depth > b.depth;
+    });
 
     QDir dirOp;
-    QList<Step> movedToTmp;
-    for (const auto &st : steps) {
-        if (!dirOp.rename(st.src, st.tmp)) {
-            errOut = pt::tr("Не вдалося перейменувати %1", "Failed to rename %1").arg(st.src);
-            for (int j = movedToTmp.size() - 1; j >= 0; --j) dirOp.rename(movedToTmp[j].tmp, movedToTmp[j].src);
-            return false;
+    QList<QPair<QString, QString>> doneSoFar; // {src, dst} in execution order
+    int pos = 0;
+    while (pos < allSteps.size()) {
+        const int curDepth = allSteps[pos].depth;
+        QList<Step> batch;
+        while (pos < allSteps.size() && allSteps[pos].depth == curDepth) {
+            batch.append(allSteps[pos++]);
         }
-        movedToTmp.append(st);
-    }
 
-    QList<Step> movedToDst;
-    for (const auto &st : movedToTmp) {
-        if (!dirOp.rename(st.tmp, st.dst)) {
-            errOut = pt::tr("Не вдалося завершити перейменування у %1", "Failed to finalize rename to %1").arg(st.dst);
-            for (int j = movedToDst.size() - 1; j >= 0; --j) dirOp.rename(movedToDst[j].dst, movedToDst[j].tmp);
-            for (int j = movedToTmp.size() - 1; j >= 0; --j) dirOp.rename(movedToTmp[j].tmp, movedToTmp[j].src);
-            return false;
+        QList<Step> movedToTmp;
+        for (const auto &st : batch) {
+            if (!dirOp.rename(st.src, st.tmp)) {
+                errOut = pt::tr("Не вдалося перейменувати %1", "Failed to rename %1").arg(st.src);
+                for (int j = movedToTmp.size() - 1; j >= 0; --j) dirOp.rename(movedToTmp[j].tmp, movedToTmp[j].src);
+                for (int j = doneSoFar.size() - 1; j >= 0; --j) dirOp.rename(doneSoFar[j].second, doneSoFar[j].first);
+                return false;
+            }
+            movedToTmp.append(st);
         }
-        movedToDst.append(st);
-        executed.append({st.src, st.dst});
+
+        QList<Step> movedToDst;
+        for (const auto &st : movedToTmp) {
+            if (!dirOp.rename(st.tmp, st.dst)) {
+                errOut = pt::tr("Не вдалося завершити перейменування у %1", "Failed to finalize rename to %1").arg(st.dst);
+                for (int j = movedToDst.size() - 1; j >= 0; --j) dirOp.rename(movedToDst[j].dst, movedToDst[j].tmp);
+                for (int j = movedToTmp.size() - 1; j >= 0; --j) dirOp.rename(movedToTmp[j].tmp, movedToTmp[j].src);
+                for (int j = doneSoFar.size() - 1; j >= 0; --j) dirOp.rename(doneSoFar[j].second, doneSoFar[j].first);
+                return false;
+            }
+            movedToDst.append(st);
+            doneSoFar.append({st.src, st.dst});
+            executed.append({st.src, st.dst});
+        }
     }
     return true;
 }
@@ -299,7 +392,6 @@ public:
                    "Drop files or folders anywhere · live Before → After preview · RegEx, metadata tokens, UA → Latin transliteration & 1-click Undo"),
             {addFilesBtn, addDirBtn, clearBtn}));
 
-        // Quick Presets Row
         auto *presetRow = new QHBoxLayout;
         presetRow->setSpacing(6);
         auto *pLbl = new QLabel(pt::tr("Швидкі пресети:", "Quick Presets:"));
@@ -321,7 +413,7 @@ public:
             resetRules(); prefixEdit_->setText("{date}_"); suffixEdit_->setText("_{w}x{h}");
         });
         addPreset(pt::tr("EPUB: Автор - Назва", "EPUB: Author - Title"), [this] {
-            resetRules(); findEdit_->setText(".*"); regexCb_->setChecked(true); replaceEdit_->setText("{author} - {title}");
+            resetRules(); findEdit_->setText("^.*$"); regexCb_->setChecked(true); replaceEdit_->setText("{author} - {title}");
         });
         addPreset(pt::tr("Прибрати пробіли", "Spaces → _"), [this] {
             resetRules(); transformBox_->setCurrentIndex(7);
@@ -336,7 +428,6 @@ public:
         presetRow->addWidget(recursiveCb_);
         root->addLayout(presetRow);
 
-        // Main splitter: Left = Rules Pipeline, Right = Live Diff Workspace
         auto *splitter = new QSplitter(Qt::Horizontal);
         splitter->setChildrenCollapsible(false);
 
@@ -349,7 +440,6 @@ public:
         rl->setContentsMargins(0, 0, 6, 0);
         rl->setSpacing(10);
 
-        // Card 1: Search & Replace
         auto *c1 = pt::makeCard();
         auto *c1l = new QVBoxLayout(c1);
         c1l->setContentsMargins(12, 10, 12, 10);
@@ -376,7 +466,6 @@ public:
         c1l->addLayout(fOpts);
         rl->addWidget(c1);
 
-        // Card 2: Prefix, Suffix & Tokens
         auto *c2 = pt::makeCard();
         auto *c2l = new QVBoxLayout(c2);
         c2l->setContentsMargins(12, 10, 12, 10);
@@ -428,7 +517,6 @@ public:
         c2l->addLayout(tokGrid);
         rl->addWidget(c2);
 
-        // Card 3: Case & Transliteration
         auto *c3 = pt::makeCard();
         auto *c3l = new QVBoxLayout(c3);
         c3l->setContentsMargins(12, 10, 12, 10);
@@ -453,7 +541,6 @@ public:
         rulesScroll->setWidget(rulesWrap);
         splitter->addWidget(rulesScroll);
 
-        // Right: DropZone / Live Preview Table Stack
         auto *rightCard = pt::makeCard();
         auto *rightLay = new QVBoxLayout(rightCard);
         rightLay->setContentsMargins(12, 12, 12, 12);
@@ -510,7 +597,6 @@ public:
         splitter->setStretchFactor(1, 1);
         root->addWidget(splitter, 1);
 
-        // Footer
         auto *footer = new QHBoxLayout;
         status_ = new QLabel(pt::tr("Готово · додайте файли, щоб побачити попередній перегляд.",
                                     "Ready · drop or add files to preview changes live."));
@@ -525,7 +611,6 @@ public:
         footer->addWidget(applyBtn_);
         root->addLayout(footer);
 
-        // Track last focused line edit for token chips
         for (QLineEdit *ed : {replaceEdit_, prefixEdit_, suffixEdit_}) {
             ed->installEventFilter(this);
         }
@@ -611,24 +696,23 @@ private:
         for (const auto &f : files_) seen.insert(f.path);
 
         auto addOne = [&](const QString &p) {
-            QFileInfo fi(p);
-            if (!fi.exists()) return;
-            const QString abs = fi.absoluteFilePath();
-            if (seen.contains(abs)) return;
-            seen.insert(abs);
-            files_.append(inspectFile(abs));
+            const QString clean = QDir::cleanPath(QFileInfo(p).absoluteFilePath());
+            if (!entryExistsOrSymlink(clean)) return;
+            if (seen.contains(clean)) return;
+            seen.insert(clean);
+            files_.append(inspectFile(clean));
         };
 
         for (const QString &p : paths) {
             QFileInfo fi(p);
-            if (!fi.exists()) continue;
-            if (fi.isDir() && expandFoldersCb_->isChecked()) {
+            if (!fi.exists() && !fi.isSymLink()) continue;
+            if (fi.isDir() && !fi.isSymLink() && expandFoldersCb_->isChecked()) {
                 if (recursiveCb_->isChecked()) {
-                    QDirIterator it(fi.absoluteFilePath(), QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+                    QDirIterator it(fi.absoluteFilePath(), QDir::Files | QDir::NoDotAndDotDot | QDir::System, QDirIterator::Subdirectories);
                     while (it.hasNext()) addOne(it.next());
                 } else {
                     QDir d(fi.absoluteFilePath());
-                    for (const auto &child : d.entryInfoList(QDir::Files | QDir::NoDotAndDotDot, QDir::Name)) {
+                    for (const auto &child : d.entryInfoList(QDir::Files | QDir::NoDotAndDotDot | QDir::System, QDir::Name)) {
                         addOne(child.absoluteFilePath());
                     }
                 }
@@ -713,9 +797,10 @@ private:
                 stText = pt::tr("Пропущено", "Skipped");
                 stColor = palette().color(QPalette::PlaceholderText);
             } else {
-                const bool isInvalid = nn.isEmpty() || nn == "." || nn == "..";
+                const bool isInvalid = nn.trimmed().isEmpty() || nn == "." || nn == "..";
                 const bool dupTarget = targetCount.value(dst) > 1;
-                const bool existsOutside = (dst != f.path) && !includedSources.contains(dst) && QFileInfo::exists(dst);
+                const bool existsOutside = (dst != f.path) && !includedSources.contains(dst) &&
+                                           entryExistsOrSymlink(dst) && !isSameFilesystemEntry(f.path, dst);
                 if (isInvalid || dupTarget || existsOutside) {
                     ++collisions;
                     stText = isInvalid ? pt::tr("Порожнє ім'я", "Invalid name") : pt::tr("Конфлікт!", "Collision!");
@@ -769,9 +854,10 @@ private:
         }
         lastUndo_.clear();
         QHash<QString, QString> renamedMap;
-        for (const auto &[src, dst] : executed) {
-            lastUndo_.append({dst, src});
-            renamedMap.insert(src, dst);
+        // Store undo pairs in reverse order so parent folders restore before children
+        for (int i = executed.size() - 1; i >= 0; --i) {
+            lastUndo_.append({executed[i].second, executed[i].first});
+            renamedMap.insert(executed[i].first, executed[i].second);
         }
         undoBtn_->setEnabled(!lastUndo_.isEmpty());
         for (auto &f : files_) {
@@ -838,8 +924,10 @@ int main(int argc, char **argv) {
     }
 
     QStringList paths;
+    bool endOfOpts = false;
     for (int i = 1; i < args.size(); ++i) {
-        if (!args[i].startsWith("--")) paths << args[i];
+        if (!endOfOpts && args[i] == "--") { endOfOpts = true; continue; }
+        if (endOfOpts || !args[i].startsWith("--")) paths << args[i];
     }
 
     RenameWindow w(paths);

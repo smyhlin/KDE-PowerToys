@@ -1,10 +1,19 @@
 #include <QtWidgets>
+#include <QBuffer>
 #include <QDomDocument>
+#include <QImageReader>
 #include <QRegularExpression>
+#include <QUuid>
 #include <KZip>
+#include <cerrno>
+#include <cstring>
 #include "../ui_kit.h"
 
 namespace {
+
+constexpr auto kDcNs = "http://purl.org/dc/elements/1.1/";
+constexpr auto kOpfNs = "http://www.idpf.org/2007/opf";
+constexpr auto kOcfNs = "urn:oasis:names:tc:opendocument:xmlns:container";
 
 struct ChapterInfo {
     QString path, title, plainText;
@@ -13,7 +22,7 @@ struct ChapterInfo {
 
 struct EpubInfo {
     bool valid = false;
-    QString filePath, opfPath, coverPath, coverMime;
+    QString filePath, opfPath, coverPath, coverMime, coverItemId;
     QString title, creator, language, publisher, identifier, description;
     QImage coverImg;
     QStringList manifestHrefs, spineIds;
@@ -23,14 +32,39 @@ struct EpubInfo {
     int totalWords = 0;
 };
 
+QString normalizeZipPath(QString p) {
+    p = QDir::cleanPath(p.replace('\\', '/'));
+    while (p.startsWith("./")) p.remove(0, 2);
+    while (p.startsWith('/')) p.remove(0, 1);
+    return p;
+}
+
 QString resolveRel(const QString &base, const QString &href) {
-    const QString cleanHref = QUrl::fromPercentEncoding(href.section('#', 0, 0).section('?', 0, 0).toUtf8());
+    const QString cleanHref = QUrl::fromPercentEncoding(href.section('#', 0, 0).section('?', 0, 0).toUtf8()).trimmed();
+    if (cleanHref.isEmpty()) return {};
+    if (cleanHref.startsWith('/')) return normalizeZipPath(cleanHref);
     const QString dir = QFileInfo(base).path();
-    return QDir::cleanPath((dir == "." || dir.isEmpty()) ? cleanHref : (dir + "/" + cleanHref));
+    return normalizeZipPath((dir == "." || dir.isEmpty()) ? cleanHref : (dir + "/" + cleanHref));
+}
+
+QList<QDomElement> elementsByLocalName(QDomDocument &doc, const QString &nsUri, const QString &localName) {
+    QList<QDomElement> out;
+    if (!nsUri.isEmpty()) {
+        const auto nsNodes = doc.elementsByTagNameNS(nsUri, localName);
+        for (int i = 0; i < nsNodes.count(); ++i) out << nsNodes.at(i).toElement();
+    }
+    if (!out.isEmpty()) return out;
+    const auto all = doc.elementsByTagName("*");
+    for (int i = 0; i < all.count(); ++i) {
+        const auto el = all.at(i).toElement();
+        if (el.localName() == localName) out << el;
+    }
+    return out;
 }
 
 QByteArray readZipEntry(const KArchiveDirectory *root, const QString &path) {
-    const auto *e = root ? root->entry(path) : nullptr;
+    if (!root || path.isEmpty()) return {};
+    const auto *e = root->entry(normalizeZipPath(path));
     return (e && e->isFile()) ? static_cast<const KArchiveFile *>(e)->data() : QByteArray{};
 }
 
@@ -46,23 +80,27 @@ bool loadEpub(const QString &filePath, EpubInfo &info, QString &err) {
     KZip zip(filePath);
     if (!zip.open(QIODevice::ReadOnly)) { err = zip.errorString(); return false; }
     const auto *root = zip.directory();
+    if (!root) {
+        err = pt::tr("Порожній або пошкоджений архів EPUB", "Empty or corrupted EPUB archive");
+        return false;
+    }
     const auto contData = readZipEntry(root, "META-INF/container.xml");
     QDomDocument cont;
     if (contData.isEmpty() || !cont.setContent(contData, QDomDocument::ParseOption::UseNamespaceProcessing)) {
         err = pt::tr("Пошкоджений META-INF/container.xml", "Invalid META-INF/container.xml");
         return false;
     }
-    const auto rf = cont.elementsByTagName("rootfile");
-    if (rf.isEmpty()) { err = "Missing rootfile"; return false; }
-    info.opfPath = rf.at(0).toElement().attribute("full-path");
+    const auto rf = elementsByLocalName(cont, kOcfNs, "rootfile");
+    if (rf.isEmpty()) { err = pt::tr("Відсутній елемент rootfile", "Missing rootfile"); return false; }
+    info.opfPath = normalizeZipPath(rf.first().attribute("full-path"));
     const auto opfData = readZipEntry(root, info.opfPath);
     if (opfData.isEmpty() || !info.opfDoc.setContent(opfData, QDomDocument::ParseOption::UseNamespaceProcessing)) {
         err = pt::tr("Не вдалося прочитати OPF", "Failed to parse OPF");
         return false;
     }
     auto firstText = [&](const QString &tag) {
-        const auto nodes = info.opfDoc.elementsByTagNameNS("http://purl.org/dc/elements/1.1/", tag);
-        return nodes.isEmpty() ? QString() : nodes.at(0).toElement().text().trimmed();
+        const auto nodes = elementsByLocalName(info.opfDoc, kDcNs, tag);
+        return nodes.isEmpty() ? QString() : nodes.first().text().trimmed();
     };
     info.title = firstText("title");
     info.creator = firstText("creator");
@@ -72,33 +110,34 @@ bool loadEpub(const QString &filePath, EpubInfo &info, QString &err) {
     info.description = firstText("description");
 
     QString legacyCoverId = "cover";
-    const auto metas = info.opfDoc.elementsByTagName("meta");
-    for (int i = 0; i < metas.count(); ++i) {
-        const auto el = metas.at(i).toElement();
+    for (const auto &el : elementsByLocalName(info.opfDoc, kOpfNs, "meta")) {
         if (el.attribute("name") == "cover") legacyCoverId = el.attribute("content");
     }
-    const auto items = info.opfDoc.elementsByTagName("item");
-    for (int i = 0; i < items.count(); ++i) {
-        const auto el = items.at(i).toElement();
+    static const QRegularExpression wsRe(QStringLiteral("\\s+"));
+    for (const auto &el : elementsByLocalName(info.opfDoc, kOpfNs, "item")) {
         const QString id = el.attribute("id"), href = el.attribute("href"), mime = el.attribute("media-type");
         const QString full = resolveRel(info.opfPath, href);
+        if (full.isEmpty()) continue;
         info.idToPath[id] = full;
         info.idToMime[id] = mime;
         info.manifestHrefs << full;
-        if (mime.startsWith("image/") && el.attribute("properties").split(' ').contains("cover-image")) {
-            info.coverPath = full; info.coverMime = mime;
+        if (mime.startsWith("image/") && el.attribute("properties").split(wsRe, Qt::SkipEmptyParts).contains("cover-image")) {
+            info.coverPath = full;
+            info.coverMime = mime;
+            info.coverItemId = id;
         }
     }
     if (info.coverPath.isEmpty() && info.idToPath.contains(legacyCoverId) && info.idToMime[legacyCoverId].startsWith("image/")) {
-        info.coverPath = info.idToPath[legacyCoverId]; info.coverMime = info.idToMime[legacyCoverId];
+        info.coverPath = info.idToPath[legacyCoverId];
+        info.coverMime = info.idToMime[legacyCoverId];
+        info.coverItemId = legacyCoverId;
     }
     if (!info.coverPath.isEmpty()) {
         info.coverImg.loadFromData(readZipEntry(root, info.coverPath));
     }
-    const auto refs = info.opfDoc.elementsByTagName("itemref");
     static const QRegularExpression wordRe(QStringLiteral("\\S+"));
-    for (int i = 0; i < refs.count(); ++i) {
-        const QString idref = refs.at(i).toElement().attribute("idref");
+    for (const auto &el : elementsByLocalName(info.opfDoc, kOpfNs, "itemref")) {
+        const QString idref = el.attribute("idref");
         info.spineIds << idref;
         const QString p = info.idToPath.value(idref);
         if (!p.isEmpty() && info.idToMime.value(idref).contains("html")) {
@@ -119,31 +158,125 @@ bool loadEpub(const QString &filePath, EpubInfo &info, QString &err) {
 bool rewriteEpub(const QString &srcPath, const QString &dstPath, const QHash<QString, QByteArray> &overrides, QString &err) {
     KZip src(srcPath);
     if (!src.open(QIODevice::ReadOnly)) { err = src.errorString(); return false; }
-    KZip dst(dstPath);
-    if (!dst.open(QIODevice::WriteOnly)) { err = dst.errorString(); return false; }
-    dst.setCompression(KZip::NoCompression);
-    dst.writeFile("mimetype", QByteArray("application/epub+zip"));
-    dst.setCompression(KZip::DeflateCompression);
-    std::function<void(const KArchiveDirectory *, const QString &)> copyDir = [&](const KArchiveDirectory *dir, const QString &prefix) {
-        for (const auto &name : dir->entries()) {
-            const auto *entry = dir->entry(name);
-            const QString rel = prefix.isEmpty() ? name : (prefix + "/" + name);
-            if (entry->isDirectory()) copyDir(static_cast<const KArchiveDirectory *>(entry), rel);
-            else if (rel != "mimetype") {
-                const QByteArray payload = overrides.contains(rel) ? overrides[rel] : static_cast<const KArchiveFile *>(entry)->data();
-                dst.writeFile(rel, payload);
+    const auto *srcRoot = src.directory();
+    if (!srcRoot) { err = pt::tr("Пошкоджений вихідний EPUB", "Corrupted source EPUB"); return false; }
+
+    QFileInfo dstFi(dstPath);
+    const QString tmpDst = dstFi.dir().filePath(".pt-epub-tmp-" + QUuid::createUuid().toString(QUuid::Id128).left(8) + ".epub");
+
+    {
+        KZip dst(tmpDst);
+        if (!dst.open(QIODevice::WriteOnly)) { err = dst.errorString(); return false; }
+
+        // EPUB OCF spec: mimetype MUST be the first entry, stored uncompressed, with NO ZIP extra fields
+        dst.setCompression(KZip::NoCompression);
+        dst.setExtraField(KZip::NoExtraField);
+        if (!dst.writeFile("mimetype", QByteArray("application/epub+zip"))) {
+            err = dst.errorString();
+            dst.close();
+            QFile::remove(tmpDst);
+            return false;
+        }
+        dst.setExtraField(KZip::DefaultExtraField);
+        dst.setCompression(KZip::DeflateCompression);
+
+        QSet<QString> written;
+        written.insert("mimetype");
+        bool ok = true;
+        std::function<void(const KArchiveDirectory *, const QString &)> copyDir = [&](const KArchiveDirectory *dir, const QString &prefix) {
+            if (!dir || !ok) return;
+            for (const auto &name : dir->entries()) {
+                if (!ok) return;
+                const auto *entry = dir->entry(name);
+                if (!entry) continue;
+                const QString rel = normalizeZipPath(prefix.isEmpty() ? name : (prefix + "/" + name));
+                if (entry->isDirectory()) {
+                    copyDir(static_cast<const KArchiveDirectory *>(entry), rel);
+                } else if (rel != "mimetype") {
+                    const QByteArray payload = overrides.contains(rel)
+                                                   ? overrides.value(rel)
+                                                   : static_cast<const KArchiveFile *>(entry)->data();
+                    if (!dst.writeFile(rel, payload)) {
+                        err = dst.errorString();
+                        ok = false;
+                        return;
+                    }
+                    written.insert(rel);
+                }
+            }
+        };
+        copyDir(srcRoot, {});
+
+        // Write any newly added files from overrides (e.g., cover added to a coverless book)
+        for (auto it = overrides.cbegin(); ok && it != overrides.cend(); ++it) {
+            const QString rel = normalizeZipPath(it.key());
+            if (!rel.isEmpty() && !written.contains(rel)) {
+                if (!dst.writeFile(rel, it.value())) {
+                    err = dst.errorString();
+                    ok = false;
+                    break;
+                }
+                written.insert(rel);
             }
         }
-    };
-    copyDir(src.directory(), {});
-    if (!dst.close()) { err = dst.errorString(); return false; }
+
+        if (!ok || !dst.close()) {
+            if (err.isEmpty()) err = dst.errorString();
+            QFile::remove(tmpDst);
+            return false;
+        }
+    }
+    src.close();
+
+    QFile::setPermissions(tmpDst, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther);
+    if (::rename(QFile::encodeName(tmpDst).constData(), QFile::encodeName(dstPath).constData()) != 0) {
+        err = pt::tr("Не вдалося зберегти EPUB: %1", "Failed to finalize EPUB: %1").arg(QString::fromLocal8Bit(std::strerror(errno)));
+        QFile::remove(tmpDst);
+        return false;
+    }
     return true;
+}
+
+bool encodeCoverImage(const QImage &src, const QString &targetMime, QByteArray &outBytes, QString &outMime) {
+    QByteArray fmt = "PNG";
+    outMime = "image/png";
+    QImage img = src;
+    int quality = -1;
+
+    if (targetMime == "image/jpeg" || targetMime == "image/jpg") {
+        fmt = "JPEG";
+        outMime = "image/jpeg";
+        quality = 92;
+        if (img.hasAlphaChannel()) {
+            QImage flat(img.size(), QImage::Format_RGB32);
+            flat.fill(Qt::white);
+            QPainter p(&flat);
+            p.drawImage(0, 0, img);
+            img = flat;
+        }
+    } else if (targetMime == "image/webp") {
+        fmt = "WEBP";
+        outMime = "image/webp";
+        quality = 90;
+    } else if (targetMime == "image/png") {
+        fmt = "PNG";
+        outMime = "image/png";
+    } else if (!src.hasAlphaChannel()) {
+        fmt = "JPEG";
+        outMime = "image/jpeg";
+        quality = 92;
+    }
+
+    QBuffer buf(&outBytes);
+    if (!buf.open(QIODevice::WriteOnly)) return false;
+    return img.save(&buf, fmt.constData(), quality);
 }
 
 class EpubStudio : public QWidget {
     Q_OBJECT
     EpubInfo book_;
     QByteArray pendingCover_;
+    QString pendingCoverMime_;
     QString lastSaved_;
 
     QStackedWidget *mainStack_ = nullptr;
@@ -164,16 +297,22 @@ class EpubStudio : public QWidget {
             return;
         }
         pendingCover_.clear();
+        pendingCoverMime_.clear();
+        lastSaved_.clear();
+        revealBtn_->setEnabled(false);
+        chapPreview_->clear();
         mainStack_->setCurrentIndex(1);
 
         bannerTitle_->setText(book_.title.isEmpty() ? QFileInfo(path).completeBaseName() : book_.title);
         bannerMeta_->setText(QString("%1  ·  %2  ·  %3 %4  ·  %5 %6  ·  %7")
                                  .arg(book_.creator.isEmpty() ? "—" : book_.creator,
-                                      book_.language.isEmpty() ? "—" : book_.language.toUpper())
-                                 .arg(book_.chapters.size()).arg(pt::tr("розділів", "chapters"))
-                                 .arg(book_.totalWords).arg(pt::tr("слів", "words"))
-                                 .arg(pt::formatBytes(QFileInfo(path).size())));
-        refreshCoverDisplay(book_.coverImg);
+                                      book_.language.isEmpty() ? "—" : book_.language.toUpper(),
+                                      QString::number(book_.chapters.size()),
+                                      pt::tr("розділів", "chapters"),
+                                      QString::number(book_.totalWords),
+                                      pt::tr("слів", "words"),
+                                      pt::formatBytes(QFileInfo(path).size())));
+        refreshCoverDisplay(book_.coverImg, book_.coverMime);
 
         titleEd_->setText(book_.title);
         authorEd_->setText(book_.creator);
@@ -184,7 +323,7 @@ class EpubStudio : public QWidget {
         chapList_->clear();
         for (int i = 0; i < book_.chapters.size(); ++i) {
             const auto &c = book_.chapters[i];
-            chapList_->addItem(QString("%1. %2  (%3 w)").arg(i + 1).arg(c.title).arg(c.words));
+            chapList_->addItem(QString("%1. %2  (%3 w)").arg(QString::number(i + 1), c.title, QString::number(c.words)));
         }
         if (!book_.chapters.isEmpty()) chapList_->setCurrentRow(0);
 
@@ -192,16 +331,60 @@ class EpubStudio : public QWidget {
         statusLbl_->setText(pt::tr("Відкрито: ", "Opened: ") + QFileInfo(path).fileName());
     }
 
-    void refreshCoverDisplay(const QImage &img) {
+    void refreshCoverDisplay(const QImage &img, const QString &mime) {
         if (img.isNull()) {
             bannerCover_->setPixmap(QIcon::fromTheme("application-epub+zip").pixmap(42, 42));
+            bigCover_->setPixmap(QPixmap());
             bigCover_->setText(pt::tr("Обкладинка відсутня", "No cover found"));
             coverInfo_->setText("—");
         } else {
             bannerCover_->setPixmap(QPixmap::fromImage(img).scaled(52, 74, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+            bigCover_->setText(QString());
             bigCover_->setPixmap(QPixmap::fromImage(img).scaled(220, 320, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-            coverInfo_->setText(QString("%1×%2 · %3").arg(img.width()).arg(img.height()).arg(book_.coverMime));
+            coverInfo_->setText(QString("%1×%2 · %3").arg(img.width()).arg(img.height()).arg(mime.isEmpty() ? "image" : mime));
         }
+    }
+
+    void extractCover() {
+        if (!book_.valid || book_.coverImg.isNull()) {
+            QMessageBox::information(this, "EPUB Studio", pt::tr("У цій книзі немає обкладинки.", "This book has no cover image."));
+            return;
+        }
+        const QFileInfo fi(book_.filePath);
+        const QString suggested = fi.dir().filePath(fi.completeBaseName() + "-cover.png");
+        const QString dst = QFileDialog::getSaveFileName(this, pt::tr("Зберегти обкладинку", "Extract Cover"),
+                                                         suggested, "PNG (*.png);;JPEG (*.jpg)");
+        if (dst.isEmpty()) return;
+        if (!book_.coverImg.save(dst)) {
+            QMessageBox::warning(this, "EPUB Studio", pt::tr("Не вдалося зберегти обкладинку у: %1", "Failed to save cover to: %1").arg(dst));
+            return;
+        }
+        statusLbl_->setText(pt::tr("Обкладинку збережено: ", "Saved cover: ") + dst);
+    }
+
+    void replaceCover() {
+        if (!book_.valid) return;
+        const QString p = QFileDialog::getOpenFileName(this, pt::tr("Нова обкладинка", "Choose New Cover"), {}, "Images (*.png *.jpg *.jpeg *.webp)");
+        if (p.isEmpty()) return;
+        QImageReader reader(p);
+        reader.setAutoTransform(true);
+        const QImage ni = reader.read();
+        if (ni.isNull()) {
+            QMessageBox::warning(this, "EPUB Studio",
+                                 pt::tr("Не вдалося прочитати зображення: %1", "Could not decode image: %1").arg(reader.errorString()));
+            return;
+        }
+        QByteArray encoded;
+        QString encodedMime;
+        if (!encodeCoverImage(ni, book_.coverMime, encoded, encodedMime)) {
+            QMessageBox::warning(this, "EPUB Studio", pt::tr("Не вдалося закодувати нову обкладинку.", "Failed to encode replacement cover."));
+            return;
+        }
+        pendingCover_ = encoded;
+        pendingCoverMime_ = encodedMime;
+        refreshCoverDisplay(ni, pendingCoverMime_);
+        statusLbl_->setText(pt::tr("Нову обкладинку підготовлено — натисніть «Зберегти копію».",
+                                   "New cover staged — click Save Copy to write EPUB."));
     }
 
     void runAudit() {
@@ -220,6 +403,7 @@ class EpubStudio : public QWidget {
         KZip zip(book_.filePath);
         if (!zip.open(QIODevice::ReadOnly)) return;
         const auto *root = zip.directory();
+        if (!root) return;
 
         const QByteArray mt = readZipEntry(root, "mimetype");
         addRow(mt == "application/epub+zip" ? "PASS" : "WARN", mt == "application/epub+zip" ? QColor("#2ecc71") : QColor("#f39c12"),
@@ -234,10 +418,9 @@ class EpubStudio : public QWidget {
 
         addRow(!book_.coverImg.isNull() ? "PASS" : "WARN", !book_.coverImg.isNull() ? QColor("#2ecc71") : QColor("#f39c12"),
                pt::tr("Обкладинка", "Cover image"),
-               !book_.coverImg.isNull() ? QString("%1 (%2×%3)").arg(book_.coverPath).arg(book_.coverImg.width()).arg(book_.coverImg.height())
+               !book_.coverImg.isNull() ? QString("%1 (%2×%3)").arg(book_.coverPath, QString::number(book_.coverImg.width()), QString::number(book_.coverImg.height()))
                                         : pt::tr("Не знайдено", "Missing cover"));
 
-        // Ukrainian text quality audit across all chapters
         int rusChars = 0, dblSpaces = 0, latinMix = 0;
         static const QRegularExpression rusRe(QStringLiteral("[ыэъёЫЭЪЁ]"));
         static const QRegularExpression mixRe(QStringLiteral("[А-Яа-яІіЇїЄєҐґ][A-Za-z]|[A-Za-z][А-Яа-яІіЇїЄєҐґ]"));
@@ -260,12 +443,19 @@ class EpubStudio : public QWidget {
     void saveChangesCopy() {
         if (!book_.valid) return;
         QDomDocument doc = book_.opfDoc.cloneNode(true).toDocument();
+        const auto metaNodes = elementsByLocalName(doc, kOpfNs, "metadata");
+        QDomElement metaEl = metaNodes.isEmpty() ? QDomElement() : metaNodes.first();
+
         auto setDc = [&](const QString &tag, const QString &val) {
-            auto nodes = doc.elementsByTagNameNS("http://purl.org/dc/elements/1.1/", tag);
+            const auto nodes = elementsByLocalName(doc, kDcNs, tag);
             if (!nodes.isEmpty()) {
-                auto el = nodes.at(0).toElement();
+                auto el = nodes.first();
                 while (el.hasChildNodes()) el.removeChild(el.firstChild());
                 el.appendChild(doc.createTextNode(val));
+            } else if (!val.isEmpty() && !metaEl.isNull()) {
+                auto el = doc.createElementNS(kDcNs, "dc:" + tag);
+                el.appendChild(doc.createTextNode(val));
+                metaEl.appendChild(el);
             }
         };
         setDc("title", titleEd_->text().trimmed());
@@ -275,10 +465,40 @@ class EpubStudio : public QWidget {
         setDc("identifier", idEd_->text().trimmed());
 
         QHash<QString, QByteArray> overrides;
-        overrides[book_.opfPath] = doc.toByteArray(2);
-        if (!pendingCover_.isEmpty() && !book_.coverPath.isEmpty()) {
-            overrides[book_.coverPath] = pendingCover_;
+        if (!pendingCover_.isEmpty()) {
+            if (!book_.coverPath.isEmpty()) {
+                overrides[book_.coverPath] = pendingCover_;
+                if (!pendingCoverMime_.isEmpty() && pendingCoverMime_ != book_.coverMime && !book_.coverItemId.isEmpty()) {
+                    for (auto el : elementsByLocalName(doc, kOpfNs, "item")) {
+                        if (el.attribute("id") == book_.coverItemId) {
+                            el.setAttribute("media-type", pendingCoverMime_);
+                            break;
+                        }
+                    }
+                }
+            } else {
+                const QString hrefName = (pendingCoverMime_ == "image/png") ? "pt-cover.png" : "pt-cover.jpg";
+                const QString coverFull = resolveRel(book_.opfPath, hrefName);
+                const auto manNodes = elementsByLocalName(doc, kOpfNs, "manifest");
+                if (!manNodes.isEmpty()) {
+                    QDomElement manEl = manNodes.first();
+                    auto itemEl = doc.createElementNS(manEl.namespaceURI().isEmpty() ? kOpfNs : manEl.namespaceURI(), "item");
+                    itemEl.setAttribute("id", "pt-cover-image");
+                    itemEl.setAttribute("href", hrefName);
+                    itemEl.setAttribute("media-type", pendingCoverMime_.isEmpty() ? "image/png" : pendingCoverMime_);
+                    itemEl.setAttribute("properties", "cover-image");
+                    manEl.appendChild(itemEl);
+                }
+                if (!metaEl.isNull()) {
+                    auto covMeta = doc.createElementNS(metaEl.namespaceURI().isEmpty() ? kOpfNs : metaEl.namespaceURI(), "meta");
+                    covMeta.setAttribute("name", "cover");
+                    covMeta.setAttribute("content", "pt-cover-image");
+                    metaEl.appendChild(covMeta);
+                }
+                overrides[coverFull] = pendingCover_;
+            }
         }
+        overrides[book_.opfPath] = doc.toByteArray(2);
 
         QFileInfo fi(book_.filePath);
         const QString suggested = fi.dir().filePath(fi.completeBaseName() + "-edited.epub");
@@ -296,7 +516,7 @@ class EpubStudio : public QWidget {
     }
 
 public:
-    EpubStudio(const QString &initialFile, int initialTab) {
+    EpubStudio(const QString &initialFile, int initialTab, const QString &initialAction) {
         setProperty("ptRoot", true);
         setAcceptDrops(true);
         setWindowTitle(pt::tr("Студія книг EPUB · KDE PowerToys", "EPUB Book Studio · KDE PowerToys"));
@@ -332,7 +552,6 @@ public:
         wl->setContentsMargins(0, 0, 0, 0);
         wl->setSpacing(10);
 
-        // Book Summary Banner
         auto *bCard = pt::makeCard();
         auto *bl = new QHBoxLayout(bCard);
         bl->setContentsMargins(12, 10, 12, 10);
@@ -341,7 +560,7 @@ public:
         bannerCover_->setFixedSize(56, 76);
         bannerCover_->setAlignment(Qt::AlignCenter);
         auto *bCol = new QVBoxLayout;
-        bannerTitle_ = new QLabel; QFont bf = bannerTitle_->font(); bf.setBold(true); bf.setPointSize(bf.pointSize() + 2); bannerTitle_->setFont(bf);
+        bannerTitle_ = new QLabel; QFont bf = bannerTitle_->font(); bf.setBold(true); bf.setPointSize(bf.pointSize() > 0 ? bf.pointSize() + 2 : 12); bannerTitle_->setFont(bf);
         bannerMeta_ = new QLabel; bannerMeta_->setProperty("ptMuted", true); bannerMeta_->setWordWrap(true);
         bCol->addWidget(bannerTitle_); bCol->addWidget(bannerMeta_); bCol->addStretch();
         bl->addWidget(bannerCover_); bl->addLayout(bCol, 1);
@@ -418,7 +637,16 @@ public:
         trBtn->setProperty("ptPrimary", true);
         connect(trBtn, &QPushButton::clicked, this, [this] {
             if (!book_.valid) return;
-            QProcess::startDetached("konsole", {"--hold", "-e", "epub-translator", book_.filePath});
+            if (QStandardPaths::findExecutable("epub-translator").isEmpty()) {
+                QMessageBox::warning(this, "EPUB Studio",
+                                     pt::tr("Утиліту epub-translator не знайдено у PATH.", "epub-translator executable was not found in PATH."));
+                return;
+            }
+            if (QStandardPaths::findExecutable("konsole").isEmpty() ||
+                !QProcess::startDetached("konsole", {"--hold", "-e", "epub-translator", book_.filePath})) {
+                QMessageBox::warning(this, "EPUB Studio",
+                                     pt::tr("Не вдалося запустити Konsole.", "Failed to launch Konsole."));
+            }
         });
         l3->addWidget(trInfo); l3->addWidget(trBtn, 0, Qt::AlignLeft); l3->addStretch();
         tabs_->addTab(t3, QIcon::fromTheme("applications-education-language"), pt::tr("Переклад", "Translate"));
@@ -444,25 +672,17 @@ public:
         connect(chapList_, &QListWidget::currentRowChanged, this, [this](int r) {
             if (r >= 0 && r < book_.chapters.size()) chapPreview_->setPlainText(book_.chapters[r].plainText);
         });
-        connect(extCovBtn, &QPushButton::clicked, this, [this] {
-            if (book_.coverImg.isNull()) return;
-            const QString dst = QFileDialog::getSaveFileName(this, pt::tr("Зберегти обкладинку", "Extract Cover"),
-                                                             QFileInfo(book_.filePath).completeBaseName() + "-cover.png", "PNG (*.png);;JPEG (*.jpg)");
-            if (!dst.isEmpty() && book_.coverImg.save(dst)) statusLbl_->setText(pt::tr("Обкладинку збережено: ", "Saved cover: ") + dst);
-        });
-        connect(repCovBtn, &QPushButton::clicked, this, [this] {
-            const QString p = QFileDialog::getOpenFileName(this, pt::tr("Нова обкладинка", "Choose New Cover"), {}, "Images (*.png *.jpg *.jpeg *.webp)");
-            if (p.isEmpty()) return;
-            QFile f(p);
-            if (f.open(QIODevice::ReadOnly)) {
-                pendingCover_ = f.readAll();
-                QImage ni; ni.loadFromData(pendingCover_);
-                refreshCoverDisplay(ni);
-                statusLbl_->setText(pt::tr("Нову обкладинку підготовлено — натисніть «Зберегти копію».", "New cover staged — click Save Copy to write EPUB."));
-            }
-        });
+        connect(extCovBtn, &QPushButton::clicked, this, &EpubStudio::extractCover);
+        connect(repCovBtn, &QPushButton::clicked, this, &EpubStudio::replaceCover);
 
-        if (!initialFile.isEmpty()) openBook(initialFile);
+        if (!initialFile.isEmpty()) {
+            openBook(initialFile);
+            if (book_.valid) {
+                if (initialAction == "extract") QTimer::singleShot(150, this, &EpubStudio::extractCover);
+                else if (initialAction == "replace") QTimer::singleShot(150, this, &EpubStudio::replaceCover);
+                else if (initialAction == "edit") titleEd_->setFocus();
+            }
+        }
     }
 
 protected:
@@ -487,16 +707,31 @@ int main(int argc, char **argv) {
     pt::applyModernStyle(app);
 
     int tab = 0;
+    QString action;
     QString file;
+    bool endOfOpts = false;
     for (int i = 1; i < argc; ++i) {
         const QString a = QString::fromLocal8Bit(argv[i]);
-        if (a == "--cover" || a == "--metadata") tab = 0;
-        else if (a == "--validate" || a == "--audit") tab = 2;
-        else if (a == "--translate") tab = 3;
-        else if (!a.startsWith("--") && file.isEmpty()) file = a;
+        if (!endOfOpts && a == "--") { endOfOpts = true; continue; }
+        if (!endOfOpts && (a == "--cover" || a == "--metadata" || a == "--edit")) {
+            tab = 0;
+            if (a == "--edit") action = "edit";
+        } else if (!endOfOpts && a == "--extract") {
+            tab = 0;
+            action = "extract";
+        } else if (!endOfOpts && a == "--replace") {
+            tab = 0;
+            action = "replace";
+        } else if (!endOfOpts && (a == "--validate" || a == "--audit")) {
+            tab = 2;
+        } else if (!endOfOpts && a == "--translate") {
+            tab = 3;
+        } else if ((endOfOpts || !a.startsWith("--")) && file.isEmpty()) {
+            file = a;
+        }
     }
 
-    EpubStudio w(file, tab);
+    EpubStudio w(file, tab, action);
     w.show();
     return app.exec();
 }

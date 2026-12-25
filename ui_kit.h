@@ -65,6 +65,10 @@ inline QString modernStyleSheet(const QPalette &pal) {
             font-size: 13px;
             font-weight: 700;
         }
+        QLabel[ptDropTitle="true"] {
+            font-size: 15px;
+            font-weight: 700;
+        }
         QLabel[ptBadge="true"] {
             background: %9;
             border: 1px solid %3;
@@ -119,7 +123,14 @@ inline QString modernStyleSheet(const QPalette &pal) {
             background: %10;
         }
         QPushButton:disabled {
-            opacity: 0.45;
+            color: %8;
+            background: %4;
+            border-color: %3;
+        }
+        QPushButton[ptPrimary="true"]:disabled {
+            color: %8;
+            background: %4;
+            border-color: %3;
         }
         QPushButton[ptPrimary="true"] {
             background: %6;
@@ -350,10 +361,7 @@ public:
 
         auto *t = new QLabel(title);
         t->setAlignment(Qt::AlignCenter);
-        QFont f = t->font();
-        f.setPointSize(f.pointSize() + 2);
-        f.setBold(true);
-        t->setFont(f);
+        t->setProperty("ptDropTitle", true);
         lay->addWidget(t);
 
         auto *s = new QLabel(subtitle);
@@ -408,8 +416,9 @@ inline QFrame *makeCheckerboardPreview(QLabel *&imgLabelOut, int minH = 240) {
 }
 
 inline QPixmap compositeOnCheckerboard(const QImage &src, const QSize &maxSize) {
-    if (src.isNull()) return {};
+    if (src.isNull() || maxSize.isEmpty()) return {};
     const QImage scaled = src.scaled(maxSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    if (scaled.isNull() || scaled.size().isEmpty()) return {};
     QPixmap out(scaled.size());
     QPainter p(&out);
     const int tile = 10;

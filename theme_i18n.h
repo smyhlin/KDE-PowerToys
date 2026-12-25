@@ -8,6 +8,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocale>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QPalette>
 #include <QSettings>
 #include <QStandardPaths>
@@ -122,9 +124,17 @@ inline QString detectSystemLang() {
 }
 
 namespace detail {
+inline QMutex &localeMutex() {
+    static QMutex m;
+    return m;
+}
 inline QString &langOverrideStorage() {
     static QString ov;
     return ov;
+}
+inline QString &cachedSettingLang() {
+    static QString s;
+    return s;
 }
 inline QString &cachedLangCode() {
     static QString code;
@@ -180,12 +190,16 @@ inline const QHash<QString, QString> &catalogFor(const QString &lang) {
 } // namespace detail
 
 inline void setLangOverride(const QString &code) {
+    QMutexLocker lk(&detail::localeMutex());
     detail::langOverrideStorage() = normalizeLangCode(code);
     detail::cachedLangCode().clear();
+    detail::cachedSettingLang().clear();
 }
 
 inline void reloadLocale() {
+    QMutexLocker lk(&detail::localeMutex());
     detail::cachedLangCode().clear();
+    detail::cachedSettingLang().clear();
 }
 
 inline QString langSetting() {
@@ -196,9 +210,12 @@ inline QString langSetting() {
 }
 
 inline QString resolvedLang() {
+    QMutexLocker lk(&detail::localeMutex());
     if (!detail::langOverrideStorage().isEmpty()) return detail::langOverrideStorage();
-    const QString setting = langSetting();
-    if (setting != QLatin1String("auto")) return setting;
+    if (detail::cachedSettingLang().isEmpty()) {
+        detail::cachedSettingLang() = langSetting();
+    }
+    if (detail::cachedSettingLang() != QLatin1String("auto")) return detail::cachedSettingLang();
     return detectSystemLang();
 }
 
@@ -207,7 +224,14 @@ inline bool isUkrainian() {
 }
 
 inline QString tr(const QString &uk, const QString &en) {
-    const QString lang = resolvedLang();
+    QMutexLocker lk(&detail::localeMutex());
+    QString lang;
+    if (!detail::langOverrideStorage().isEmpty()) {
+        lang = detail::langOverrideStorage();
+    } else {
+        if (detail::cachedSettingLang().isEmpty()) detail::cachedSettingLang() = langSetting();
+        lang = detail::cachedSettingLang() == QLatin1String("auto") ? detectSystemLang() : detail::cachedSettingLang();
+    }
     if (lang == QLatin1String("uk")) return uk;
     if (lang == QLatin1String("en")) return en;
     const auto &cat = detail::catalogFor(lang);
@@ -308,7 +332,7 @@ inline QPalette breezeLightPalette(const QPalette &sys) {
 }
 
 inline QPalette paletteForTheme(const QString &mode) {
-    const auto &sys = baseSystemPalette();
+    const QPalette sys = qApp ? qApp->palette() : baseSystemPalette();
     if (mode == QLatin1String("dark")) return breezeDarkPalette(sys);
     if (mode == QLatin1String("light")) return breezeLightPalette(sys);
     return sys;
@@ -317,6 +341,11 @@ inline QPalette paletteForTheme(const QString &mode) {
 inline QPalette applyTheme(QApplication &app, const QString &mode = {}) {
     baseSystemPalette();
     const QString effective = mode.isEmpty() ? themeSetting() : mode;
+    if (effective == QLatin1String("auto")) {
+        // Restore live platform theme palette inheritance so Plasma Light/Dark switches apply immediately
+        app.setPalette(QPalette());
+        return app.palette();
+    }
     const QPalette pal = paletteForTheme(effective);
     app.setPalette(pal);
     return pal;

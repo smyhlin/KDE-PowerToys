@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.3.1)'
+        description: 'Release tag (e.g. v0.3.2)'
         required: true
-        default: 'v0.3.1'
+        default: 'v0.3.2'
 
 permissions:
   contents: write
@@ -177,14 +177,12 @@ jobs:
           ```
 
           ### Highlights
-          - **Full UX/UI Studio Overhaul (All 11 Tools)** — every sub-tool upgraded from basic forms to a full Breeze Modern Plasma 6 studio sharing `ui_kit.h`:
-            - **Spatial Window Layout Studio (`pt-layouts`, `Meta+Shift+L`)**: multi-virtual-desktop visual drag/resize/draw canvas, Quick Grid Templates, searchable `.desktop` App Picker + Custom Commands, live Capture Current/All Desktops, and JSON Import/Export
-            - **PowerRename Studio (`pt-rename`)**: fixed file & directory renaming + full drag-and-drop, folder expansion, clickable token & preset chips, live diff table, and 1-click Undo
-            - **Smart Clipboard Studio (`pt-paste`, `Meta+Shift+V`)**: tracks Files, Images (thumbnails), URLs, and Text with search, category chips, pinning, preview pane, and 1-click transforms
-            - **Universal Drag Shelf (`pt-shelf`, `Meta+Shift+D`)**: live Media Preview pane (checkerboard images/SVG, animated GIF/WebP, FFmpeg video/audio thumbnails & metadata, EPUB covers, PDFs, archives, text), `Space` / click Quick Look (`pt-look`), `Ctrl+V` paste, folder support, and a clean invisible `DragProbe` that never triggers on empty cursors
-            - **Video Studio (`pt-video`) & Image Studio (`pt-images`)**: FFprobe thumbnails + live FFmpeg progress, checkerboard alpha preview + live Background Cut preview, NVENC/CPU transcode, OCR
-            - **Universal File Hub (`pt-files`), EPUB Book Studio (`pt-books`), Nested Archive Explorer (`pt-archive`), File & GPU Locksmith (`pt-locksmith` with VRAM MiB), and Smart Text & Layout (`pt-typos`)**
-          - **Fixed Wayland Middle-Click Paste Disabler (`wayland_no_midpaste`)**: works immediately with **no logout required** across Wayland, XWayland, GTK 3/4, and Klipper via an event-driven zero-CPU neutralizer inside `kde-powertoys`
+          - **Deep Full-Codebase Hardening & Bugfix Release (All 22 C++20 Files & Packaging)**:
+            - **Zero-warning strict C++20 build** (`-Wall -Wextra -Wformat=2 -Wnon-virtual-dtor`) across all 19 ELF binaries and 2 Qt6/KF6 shared hooks
+            - **Universal Drag Shelf (`pt-shelf`)**: added dragged text, URL, and web image shake-trigger & smart drag-out; fixed off-thread `QPixmap` UB and switched D-Bus to `ExportScriptableSlots` (zero journal spam)
+            - **Memory & Crash Fixes**: fixed `pt-live` GStreamer per-frame UAF, `kde-powertoys` tray `QMenu` UAF and `powertoys-panel.service` Wayland boot race (`After=plasma-workspace.target`), `pt-layouts` restore UAF & swapped maximize flags, `pt-ark-dnd` Ark Part signal handling, and `pt-video`/`pt-images` worker thread lifecycles
+            - **Security & Data Integrity**: chunked 64 KB streaming LAN server in `pt-files` (zero OOM on multi-GB files), pre-extraction symlink/hardlink/FIFO blocking & NUL-delimited `--null -T -` repacking in `pt-archive`, OCF-compliant `mimetype` (`NoExtraField`) in `pt-books`, fixed `/proc/<pid>/maps` + Plasma session protection + headless `--cli` in `pt-locksmith`
+            - **Plasma 6 & Wayland Accuracy**: fixed `tame_baloo` (`[General]` in `baloofilerc`), `wayland_no_midpaste` (`SaveSelection=false` in Plasma 6 Klipper), `pt-typos` Wayland `wl-copy`/`wl-paste` & lossless percent-encoded URL cleaning, `pt-rename` single-pass token expansion & `^.*$` EPUB preset, `pt-color` XDG Portal fallback, and `pt-search` SQLite WAL + async indexing
           - **100% Pure C++20 / Qt6 / KDE Frameworks 6** — zero Python, instant startup, **30 languages**, **14 reversible Plasma 6 patches** (including Ark Universal Drag & Drop [KDE #408233](https://bugs.kde.org/show_bug.cgi?id=408233)), and Breeze **Light / Dark / Auto** themes
           """))
           PY

@@ -12,8 +12,12 @@ namespace {
 
 QString stateFilePath() {
     QString base = qEnvironmentVariable("XDG_RUNTIME_DIR");
-    if (base.isEmpty()) base = QDir::tempPath();
-    return base + QString("/pt-ghost-%1.json").arg(::getuid());
+    if (base.isEmpty()) {
+        base = QDir::tempPath() + QString("/pt-ghost-%1").arg(::getuid());
+        QDir().mkpath(base);
+        QFile::setPermissions(base, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    }
+    return base + QString("/pt-ghost-state.json");
 }
 
 QSet<QString> loadGhostedIds() {
@@ -30,9 +34,10 @@ QSet<QString> loadGhostedIds() {
 void saveGhostedIds(const QSet<QString> &ids) {
     QJsonArray arr;
     for (const auto &id : ids) arr.append(id);
-    QFile f(stateFilePath());
+    QSaveFile f(stateFilePath());
     if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         f.write(QJsonDocument(arr).toJson(QJsonDocument::Compact));
+        f.commit();
     }
 }
 
@@ -58,7 +63,7 @@ QString runKWinScript(const QString &jsBody, int timeoutMs = 2500) {
     auto bus = QDBusConnection::sessionBus();
     const QString token = QUuid::createUuid().toString(QUuid::Id128);
     const QString service = "local.pt.ghost.s" + token;
-    const QString path = "/Bridge";
+    const QString path = "/Bridge/" + token;
 
     KWinBridge bridge;
     if (!bus.registerService(service)) return {};
@@ -100,7 +105,7 @@ QString runKWinScript(const QString &jsBody, int timeoutMs = 2500) {
     if (idReply.isValid() && idReply.value() >= 0) {
         kwin.call("start");
         timer.start(timeoutMs);
-        loop.exec();
+        loop.exec(QEventLoop::ExcludeUserInputEvents);
         kwin.call("unloadScript", "pt-ghost-" + token);
     }
 
@@ -191,9 +196,10 @@ int restoreAllWindows() {
         let count = 0;
         for (const w of workspace.windowList()) {
             if (!w || !w.normalWindow || w.specialWindow) continue;
-            if (Number(w.opacity) < 0.99 || Boolean(w.keepAbove)) {
+            if (Number(w.opacity) < 0.99 || Boolean(w.keepAbove) || Boolean(w.onAllDesktops)) {
                 w.opacity = 1.0;
                 w.keepAbove = false;
+                w.onAllDesktops = false;
                 count++;
             }
         }
@@ -374,22 +380,46 @@ private:
             table_->setCellWidget(r, 4, opWrap);
 
             const QString id = w.id;
-            connect(pinCb, &QCheckBox::toggled, this, [this, id](bool checked) {
-                applyWindowProps(id, checked, std::nullopt, std::nullopt);
+            connect(pinCb, &QCheckBox::toggled, this, [this, id, pinCb](bool checked) {
+                const auto res = applyWindowProps(id, checked, std::nullopt, std::nullopt);
+                if (!res.value("ok").toBool()) {
+                    pinCb->blockSignals(true);
+                    pinCb->setChecked(!checked);
+                    pinCb->blockSignals(false);
+                    status_->setText(pt::tr("Вікно вже закрито або KWin недоступний.", "Window closed or KWin unavailable."));
+                    return;
+                }
                 status_->setText(checked ? pt::tr("Закріплено поверх вікон.", "Pinned on top.")
                                          : pt::tr("Знято закріплення.", "Unpinned."));
             });
-            connect(deskCb, &QCheckBox::toggled, this, [this, id](bool checked) {
-                applyWindowProps(id, std::nullopt, std::nullopt, checked);
+            connect(deskCb, &QCheckBox::toggled, this, [this, id, deskCb](bool checked) {
+                const auto res = applyWindowProps(id, std::nullopt, std::nullopt, checked);
+                if (!res.value("ok").toBool()) {
+                    deskCb->blockSignals(true);
+                    deskCb->setChecked(!checked);
+                    deskCb->blockSignals(false);
+                    status_->setText(pt::tr("Вікно вже закрито або KWin недоступний.", "Window closed or KWin unavailable."));
+                    return;
+                }
                 status_->setText(checked ? pt::tr("Показано на всіх стільницях.", "Shown on all desktops.")
                                          : pt::tr("Лише на поточній стільниці.", "Current desktop only."));
             });
-            connect(slider, &QSlider::valueChanged, this, [this, id, pctLbl](int val) {
-                pctLbl->setText(QString("%1%").arg(val));
-                applyWindowProps(id, std::nullopt, val / 100.0, std::nullopt);
+            auto *debounce = new QTimer(slider);
+            debounce->setSingleShot(true);
+            connect(debounce, &QTimer::timeout, this, [this, id, slider] {
+                const int val = slider->value();
+                const auto res = applyWindowProps(id, std::nullopt, val / 100.0, std::nullopt);
+                if (!res.value("ok").toBool()) {
+                    status_->setText(pt::tr("Не вдалося оновити прозорість.", "Failed to update opacity."));
+                    return;
+                }
                 auto ids = loadGhostedIds();
                 if (val < 100) ids.insert(id); else ids.remove(id);
                 saveGhostedIds(ids);
+            });
+            connect(slider, &QSlider::valueChanged, this, [pctLbl, debounce](int val) {
+                pctLbl->setText(QString("%1%").arg(val));
+                debounce->start(60);
             });
         }
         status_->setText(pt::tr("Знайдено вікон: %1", "Found %1 open window(s).").arg(wins.size()));
@@ -411,7 +441,12 @@ int main(int argc, char **argv) {
     double opacity = 0.55;
     const int opIdx = args.indexOf("--opacity");
     if (opIdx >= 0 && opIdx + 1 < args.size()) {
-        opacity = qBound(25, args.at(opIdx + 1).toInt(), 100) / 100.0;
+        bool ok = false;
+        const double raw = args.at(opIdx + 1).toDouble(&ok);
+        if (ok) {
+            const int pct = (raw > 0.0 && raw <= 1.0) ? qRound(raw * 100.0) : qRound(raw);
+            opacity = qBound(25, pct, 100) / 100.0;
+        }
     }
 
     if (args.contains("--pin")) {

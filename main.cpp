@@ -207,7 +207,7 @@ class Panel : public QWidget {
     };
 
     std::unique_ptr<KStatusNotifierItem> tray;
-    QMenu menu;
+    QPointer<QMenu> menu;
     QHash<QString, QAction *> persistentActions;
 
     QLabel *statusIcon = nullptr;
@@ -254,26 +254,51 @@ class Panel : public QWidget {
             tray->showMessage(windowTitle(), message, warning ? "dialog-warning" : "powertoys");
     }
 
+    QSize safeAvailableSize() const {
+        QScreen *scr = screen() ? screen() : QGuiApplication::primaryScreen();
+        return scr ? scr->availableSize() : QSize(1280, 800);
+    }
+
     void applyCurrentTheme(const QString &mode = {}) {
-        const QPalette pal = pt::applyTheme(*qApp, mode);
-        setPalette(pal);
+        const QString eff = mode.isEmpty() ? pt::themeSetting() : mode;
+        const QPalette pal = pt::applyTheme(*qApp, eff);
+        setPalette(eff == QLatin1String("auto") ? QPalette() : pal);
         setStyleSheet(appStyleSheet(pal));
         update();
     }
 
+    QString ocrLangs() const {
+        QProcess p;
+        p.start("tesseract", {"--list-langs"});
+        if (!p.waitForFinished(2000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
+            return QStringLiteral("eng");
+        }
+        const QStringList avail = QString::fromUtf8(p.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
+        QStringList chosen;
+        for (const QString &want : {QStringLiteral("ukr"), QStringLiteral("eng"), QStringLiteral("rus")}) {
+            if (avail.contains(want)) chosen << want;
+        }
+        return chosen.isEmpty() ? QStringLiteral("eng") : chosen.join('+');
+    }
+
     void image(const QString &path) {
+        const QFileInfo fi(path);
+        if (!fi.exists() || !fi.isFile()) {
+            return report(pt::tr("Файл зображення не знайдено", "Image file not found"), true);
+        }
+        const QString absPath = fi.absoluteFilePath();
         if (recognize) {
             report(pt::tr("Розпізнаю текст…", "Recognizing text…"));
-            process.start("tesseract", {path, "stdout", "-l", "ukr+eng+rus"});
+            process.start("tesseract", {absPath, "stdout", "-l", ocrLangs()});
             return;
         }
-        QPixmap pix(path);
+        QPixmap pix(absPath);
         if (pix.isNull()) return report(pt::tr("Не вдалося відкрити зображення", "Failed to open image"), true);
         auto *pin = new QLabel;
         pin->setAttribute(Qt::WA_DeleteOnClose);
         pin->setWindowFlag(Qt::WindowStaysOnTopHint);
         pin->setWindowTitle(pt::tr("Знімок · KDE PowerToys", "Snapshot · KDE PowerToys"));
-        pin->setPixmap(pix.scaled(pix.size().boundedTo(screen()->availableSize() * 0.8),
+        pin->setPixmap(pix.scaled(pix.size().boundedTo(safeAvailableSize() * 0.8),
                                   Qt::KeepAspectRatio, Qt::SmoothTransformation));
         pin->setFixedSize(pin->pixmap().size());
         pin->addAction(pt::tr("Закрити", "Close"), QKeySequence(Qt::Key_Escape), pin, &QWidget::close);
@@ -301,15 +326,16 @@ class Panel : public QWidget {
         process.start("spectacle", {"-b", "-n", "-r", "-k", "-o", capturePath});
     }
 
-    void finish(int code) {
+    void finish(int code, QProcess::ExitStatus exitStatus) {
+        const bool ok = (exitStatus == QProcess::NormalExit && code == 0);
         if (capturing) {
             capturing = false;
             if (reopen) show();
-            if (code || !QFile::exists(capturePath))
+            if (!ok || !QFile::exists(capturePath))
                 return report(pt::tr("Знімок скасовано або не створено", "Capture cancelled"));
             return image(capturePath);
         }
-        if (code)
+        if (!ok)
             return report(pt::tr("Помилка OCR: ", "OCR error: ") +
                               QString::fromUtf8(process.readAllStandardError()).left(180), true);
         const auto text = QString::fromUtf8(process.readAllStandardOutput()).trimmed();
@@ -510,6 +536,9 @@ class Panel : public QWidget {
         const auto bind = [this, action, shortcut, resetKey, tool, id, nameStr] {
             if (!shortcut) return;
             auto *accel = KGlobalAccel::self();
+            if (!tool.shortcut.isEmpty()) {
+                accel->setDefaultShortcut(action, {QKeySequence(tool.shortcut)}, KGlobalAccel::NoAutoloading);
+            }
             const auto seq = shortcut->keySequence();
             if (seq.isEmpty() || !action->isEnabled()) {
                 accel->removeAllShortcuts(action);
@@ -576,9 +605,10 @@ class Panel : public QWidget {
 
         entries.append({
             tool, categoryName, pageIndex, action, sw, card, shortcut,
-            (tool.name.uk + " " + tool.name.en + " " + tool.detail.uk + " " + tool.detail.en + " " +
+            (nameStr + " " + detailStr + " " + hintStr + " " + badgeStr + " " +
+             tool.name.uk + " " + tool.name.en + " " + tool.detail.uk + " " + tool.detail.en + " " +
              tool.hint.uk + " " + tool.hint.en + " " + tool.badge.uk + " " + tool.badge.en + " " +
-             tool.shortcut + " " + categoryName).toLower()
+             tool.shortcut + " " + activeShortcut(tool) + " " + categoryName).toLower()
         });
 
         applyState(sw->isChecked(), false, false);
@@ -614,7 +644,7 @@ class Panel : public QWidget {
             outer->addWidget(banner);
         }
 
-        auto *group = menu.addMenu(title);
+        auto *group = menu ? menu->addMenu(title) : nullptr;
         for (const auto &tool : tools) {
             outer->addWidget(buildCard(group, title, pageIndex, tool));
         }
@@ -643,7 +673,7 @@ class Panel : public QWidget {
         QList<QJsonObject> out;
         QProcess p;
         p.start(patchesBin(), {"--lang", pt::resolvedLang(), "--status"});
-        if (!p.waitForFinished(5000) || p.exitCode() != 0) return out;
+        if (!p.waitForFinished(5000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) return out;
         const auto doc = QJsonDocument::fromJson(p.readAllStandardOutput());
         if (!doc.isArray()) return out;
         for (const auto &v : doc.array()) {
@@ -655,8 +685,11 @@ class Panel : public QWidget {
     bool runPatchesCli(const QStringList &args, QString *errOut = nullptr) {
         QProcess p;
         p.start(patchesBin(), args);
-        if (!p.waitForFinished(15000) || p.exitCode() != 0) {
-            if (errOut) *errOut = QString::fromUtf8(p.readAllStandardError()).trimmed();
+        if (!p.waitForFinished(15000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
+            if (errOut) {
+                const QString se = QString::fromUtf8(p.readAllStandardError()).trimmed();
+                *errOut = se.isEmpty() ? p.errorString() : se;
+            }
             return false;
         }
         syncPrimaryGuard();
@@ -1079,7 +1112,8 @@ class Panel : public QWidget {
         for (const auto &obj : cachedPatches) {
             const auto haystack = (obj.value("name").toString() + " " + obj.value("summary").toString() + " " +
                                    obj.value("detail").toString() + " " + obj.value("badge").toString() +
-                                   " патчі твіки patches tweaks ark klipper spectacle").toLower();
+                                   " " + obj.value("id").toString() +
+                                   " патчі твіки patches tweaks").toLower();
             if (!haystack.contains(q)) continue;
             ++found;
             auto *rowCard = new QFrame;
@@ -1124,7 +1158,12 @@ class Panel : public QWidget {
     void rebuildUi(int restorePage = 0) {
         ready = false;
         entries.clear();
-        menu.clear();
+        if (menu) {
+            menu->clear();
+            for (auto *sub : menu->findChildren<QMenu *>(QString(), Qt::FindDirectChildrenOnly)) {
+                delete sub;
+            }
+        }
         if (auto *oldLayout = layout()) {
             while (QLayoutItem *item = oldLayout->takeAt(0)) {
                 if (auto *w = item->widget()) w->deleteLater();
@@ -1259,8 +1298,8 @@ class Panel : public QWidget {
         stack = new QStackedWidget;
         body->addWidget(stack, 1);
 
-        menu.addAction(brandAppIcon(), pt::tr("Відкрити панель", "Open Panel"), this, [this] { present(); });
-        menu.addSeparator();
+        menu->addAction(brandAppIcon(), pt::tr("Відкрити панель", "Open Panel"), this, [this] { present(); });
+        menu->addSeparator();
 
         // Page 0: Overview
         overviewContainer = new QWidget;
@@ -1363,12 +1402,13 @@ class Panel : public QWidget {
         sLayout->addWidget(hideBtn);
         root->addWidget(statusBar);
 
-        menu.addSeparator();
-        menu.addAction(QIcon::fromTheme("application-exit"), pt::tr("Вийти", "Quit"), qApp, &QApplication::quit);
+        if (menu) {
+            menu->addSeparator();
+            menu->addAction(QIcon::fromTheme("application-exit"), pt::tr("Вийти", "Quit"), qApp, &QApplication::quit);
+        }
         if (tray) {
             tray->setToolTip(brandAppIcon(), windowTitle(),
                              pt::tr("Натисніть, щоб відкрити панель", "Click to open panel"));
-            tray->setContextMenu(&menu);
         }
 
         initialBootDone = true;
@@ -1394,15 +1434,20 @@ public:
         p.waitForFinished(2000);
         const bool disabled = QString::fromUtf8(p.readAllStandardOutput()).trimmed().compare("false", Qt::CaseInsensitive) == 0;
         if (disabled) {
-            if (primaryGuard.state() == QProcess::NotRunning) {
+            if (primaryGuard.state() == QProcess::NotRunning && !QStandardPaths::findExecutable("wl-paste").isEmpty()) {
                 QProcess::execute("wl-copy", {"--primary", "--clear"});
+                primaryGuard.setStandardOutputFile(QProcess::nullDevice());
+                primaryGuard.setStandardErrorFile(QProcess::nullDevice());
                 primaryGuard.start("wl-paste", {"--primary", "--watch", "sh", "-c",
-                                                "if [ \"$(wc -c)\" -gt 0 ]; then wl-copy --primary --clear; fi"});
+                                                "if [ \"$(head -c 1 | wc -c)\" -gt 0 ]; then wl-copy --primary --clear; fi"});
             }
         } else {
             if (primaryGuard.state() != QProcess::NotRunning) {
                 primaryGuard.terminate();
-                if (!primaryGuard.waitForFinished(1000)) primaryGuard.kill();
+                if (!primaryGuard.waitForFinished(800)) {
+                    primaryGuard.kill();
+                    primaryGuard.waitForFinished(500);
+                }
             }
         }
     }
@@ -1419,6 +1464,8 @@ public:
         tray->setIconByPixmap(brandAppIcon());
         tray->setTitle(windowTitle());
         tray->setStandardActionsEnabled(false);
+        menu = new QMenu;
+        tray->setContextMenu(menu);
         connect(tray.get(), &KStatusNotifierItem::activateRequested, this, [this](bool, const QPoint &) {
             present(tray->providedToken());
         });
@@ -1427,14 +1474,17 @@ public:
         syncPrimaryGuard();
 
         setMinimumSize(720, 520);
-        resize(QSize(1020, 740).boundedTo(screen()->availableSize() * 0.92));
+        resize(QSize(1020, 740).boundedTo(safeAvailableSize() * 0.92));
 
         connect(qApp, &QApplication::aboutToQuit, this, [this] {
             background("paste", false);
             background("shelf", false);
             if (primaryGuard.state() != QProcess::NotRunning) {
                 primaryGuard.terminate();
-                if (!primaryGuard.waitForFinished(800)) primaryGuard.kill();
+                if (!primaryGuard.waitForFinished(800)) {
+                    primaryGuard.kill();
+                    primaryGuard.waitForFinished(500);
+                }
             }
         });
 
@@ -1451,7 +1501,8 @@ public:
     void present(const QString &xdgToken = {}) {
         if (isVisible() && !isActiveWindow()) hide();
         setWindowState((windowState() & ~Qt::WindowMinimized) | Qt::WindowActive);
-        showNormal();
+        if (isMinimized()) showNormal();
+        else show();
         winId();
         if (auto *wh = windowHandle()) {
             if (!xdgToken.isEmpty()) {
@@ -1469,7 +1520,7 @@ public:
         });
     }
 
-    void run(const QStringList &args) {
+    void run(const QStringList &args, const QString &cwd = {}) {
         if (args.contains("--background")) return;
         if (args.contains("--sync-patches")) {
             syncPrimaryGuard();
@@ -1491,7 +1542,11 @@ public:
         }
         if (args.size() == 3 && (args[1] == "--ocr" || args[1] == "--pin")) {
             const bool ocr = args[1] == "--ocr";
-            if (settings.value(ocr ? "OCR/enabled" : "Pin/enabled", true).toBool()) start(ocr, args[2]);
+            if (settings.value(ocr ? "OCR/enabled" : "Pin/enabled", true).toBool()) {
+                const QString resolved = cwd.isEmpty() ? QFileInfo(args[2]).absoluteFilePath()
+                                                       : QDir(cwd).absoluteFilePath(args[2]);
+                start(ocr, resolved);
+            }
         } else {
             present();
         }
@@ -1510,8 +1565,10 @@ int main(int argc, char **argv) {
     app.setQuitOnLastWindowClosed(false);
     pt::baseSystemPalette();
     KDBusService service(KDBusService::Unique);
+    if (app.arguments().contains("--quit")) return 0;
     Panel panel;
-    QObject::connect(&service, &KDBusService::activateRequested, &panel, &Panel::run);
-    panel.run(app.arguments());
+    QObject::connect(&service, &KDBusService::activateRequested, &panel,
+                     [&panel](const QStringList &args, const QString &cwd) { panel.run(args, cwd); });
+    panel.run(app.arguments(), QDir::currentPath());
     return app.exec();
 }

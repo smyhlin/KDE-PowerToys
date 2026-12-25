@@ -19,8 +19,9 @@ MSG
 
 pre_remove() {
   cat <<'MSG'
-==> Tip: disable the user service and revert any user tweaks before removing:
+==> Tip: disable the user service, revert user tweaks, and refresh KDE cache:
       pt-patches --reset-all
       systemctl --user disable --now powertoys-panel.service
+      kbuildsycoca6
 MSG
 }

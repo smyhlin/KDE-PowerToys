@@ -3,17 +3,60 @@
 #include <QCryptographicHash>
 #include <QMimeDatabase>
 #include <QDateTime>
+#include <sys/stat.h>
 #include "../ui_kit.h"
 
 namespace {
 
-QString hashFile(const QString &path, QCryptographicHash::Algorithm alg) {
+QString hashFileInterruptible(const QString &path, QCryptographicHash::Algorithm alg, const QThread *thread) {
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return {};
     QCryptographicHash h(alg);
-    if (!h.addData(&f)) return {};
+    char buf[65536];
+    while (!f.atEnd()) {
+        if (thread && thread->isInterruptionRequested()) return {};
+        const qint64 n = f.read(buf, sizeof(buf));
+        if (n < 0) return {};
+        if (n > 0) h.addData(QByteArrayView(buf, n));
+    }
     return QString::fromLatin1(h.result().toHex());
 }
+
+struct AllHashes {
+    QString path, md5, sha1, sha256, sha512;
+};
+
+class HashWorker : public QThread {
+    Q_OBJECT
+public:
+    QString path;
+    AllHashes result;
+protected:
+    void run() override {
+        result = {};
+        result.path = path;
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) return;
+        QCryptographicHash m(QCryptographicHash::Md5);
+        QCryptographicHash s1(QCryptographicHash::Sha1);
+        QCryptographicHash s256(QCryptographicHash::Sha256);
+        QCryptographicHash s512(QCryptographicHash::Sha512);
+        char buf[65536];
+        while (!f.atEnd()) {
+            if (isInterruptionRequested()) return;
+            const qint64 n = f.read(buf, sizeof(buf));
+            if (n < 0) return;
+            if (n > 0) {
+                const QByteArrayView v(buf, n);
+                m.addData(v); s1.addData(v); s256.addData(v); s512.addData(v);
+            }
+        }
+        result.md5 = QString::fromLatin1(m.result().toHex());
+        result.sha1 = QString::fromLatin1(s1.result().toHex());
+        result.sha256 = QString::fromLatin1(s256.result().toHex());
+        result.sha512 = QString::fromLatin1(s512.result().toHex());
+    }
+};
 
 struct DupGroup {
     qint64 fileSize = 0;
@@ -25,33 +68,53 @@ class DupScanner : public QThread {
     Q_OBJECT
 public:
     QStringList roots;
+    QList<DupGroup> groups;
+    bool cancelled = false;
 signals:
     void progressText(const QString &txt);
-    void finishedGroups(const QList<DupGroup> &groups);
 protected:
     void run() override {
+        groups.clear();
+        cancelled = false;
         QHash<qint64, QStringList> bySize;
+        QSet<QString> seenPaths;
+        QSet<QPair<quint64, quint64>> seenInodes;
         int scanned = 0;
+
+        auto considerFile = [&](const QFileInfo &fi) {
+            if (!fi.isFile() || fi.isSymLink() || fi.size() <= 0) return;
+            const QString canon = fi.canonicalFilePath();
+            if (canon.isEmpty() || seenPaths.contains(canon)) return;
+            struct stat st {};
+            if (::lstat(QFile::encodeName(canon).constData(), &st) == 0) {
+                const QPair<quint64, quint64> devIno{quint64(st.st_dev), quint64(st.st_ino)};
+                if (seenInodes.contains(devIno)) return; // skip hard links to same inode
+                seenInodes.insert(devIno);
+            }
+            seenPaths.insert(canon);
+            bySize[fi.size()] << canon;
+            if (++scanned % 250 == 0) emit progressText(pt::tr("Проскановано файлів: %1…", "Scanned %1 files…").arg(scanned));
+        };
+
         for (const QString &r : roots) {
-            if (isInterruptionRequested()) return;
+            if (isInterruptionRequested()) { cancelled = true; return; }
             QFileInfo rfi(r);
-            if (rfi.isFile()) { bySize[rfi.size()] << rfi.absoluteFilePath(); ++scanned; continue; }
+            if (rfi.isSymLink()) continue;
+            if (rfi.isFile()) { considerFile(rfi); continue; }
             QDirIterator it(r, QDir::Files | QDir::NoDotAndDotDot | QDir::NoSymLinks, QDirIterator::Subdirectories);
             while (it.hasNext()) {
-                if (isInterruptionRequested()) return;
+                if (isInterruptionRequested()) { cancelled = true; return; }
                 it.next();
-                const QFileInfo fi = it.fileInfo();
-                if (fi.size() > 0) bySize[fi.size()] << fi.absoluteFilePath();
-                if (++scanned % 250 == 0) emit progressText(pt::tr("Проскановано файлів: %1…", "Scanned %1 files…").arg(scanned));
+                considerFile(it.fileInfo());
             }
         }
-        QList<DupGroup> groups;
         for (auto it = bySize.cbegin(); it != bySize.cend(); ++it) {
-            if (isInterruptionRequested()) return;
+            if (isInterruptionRequested()) { cancelled = true; return; }
             if (it.value().size() < 2) continue;
             QHash<QString, QStringList> byHash;
             for (const QString &p : it.value()) {
-                const QString h = hashFile(p, QCryptographicHash::Sha256);
+                if (isInterruptionRequested()) { cancelled = true; return; }
+                const QString h = hashFileInterruptible(p, QCryptographicHash::Sha256, this);
                 if (!h.isEmpty()) byHash[h] << p;
             }
             for (auto hit = byHash.cbegin(); hit != byHash.cend(); ++hit) {
@@ -61,7 +124,6 @@ protected:
         std::sort(groups.begin(), groups.end(), [](const DupGroup &a, const DupGroup &b) {
             return a.fileSize * (a.paths.size() - 1) > b.fileSize * (b.paths.size() - 1);
         });
-        emit finishedGroups(groups);
     }
 };
 
@@ -70,17 +132,19 @@ class FileHubWindow : public QWidget {
     QStringList targets_;
     QTcpServer server_;
     QString shareToken_;
+    QString sharedFilePath_;
+    bool oneTimeConsumed_ = false;
     int downloads_ = 0;
     DupScanner *scanner_ = nullptr;
+    HashWorker *hashWorker_ = nullptr;
+    QString hashedPath_;
 
     QLabel *targetSummary_ = nullptr, *statusLbl_ = nullptr;
     QTabWidget *tabs_ = nullptr;
 
-    // Tab 0: Checksums
     QLabel *infoMeta_ = nullptr, *verifyBadge_ = nullptr;
     QLineEdit *md5Ed_ = nullptr, *sha1Ed_ = nullptr, *sha256Ed_ = nullptr, *sha512Ed_ = nullptr, *verifyEd_ = nullptr;
 
-    // Tab 1: LAN Share + QR
     QComboBox *ifaceBox_ = nullptr;
     QSpinBox *portSpin_ = nullptr;
     QCheckBox *oneTimeCb_ = nullptr;
@@ -89,12 +153,10 @@ class FileHubWindow : public QWidget {
     QLabel *qrLbl_ = nullptr, *dlCountLbl_ = nullptr;
     QPlainTextEdit *shareLog_ = nullptr;
 
-    // Tab 2: Duplicates
     QTreeWidget *dupTree_ = nullptr;
     QLabel *dupSummary_ = nullptr;
-    QPushButton *dupScanBtn_ = nullptr;
+    QPushButton *dupScanBtn_ = nullptr, *trashBtn_ = nullptr;
 
-    // Tab 3: Quick Send
     QListWidget *sendList_ = nullptr;
 
     QString primaryFile() const {
@@ -118,10 +180,10 @@ class FileHubWindow : public QWidget {
             qint64 total = 0;
             for (const QString &p : targets_) total += QFileInfo(p).size();
             targetSummary_->setText(pt::tr("<b>Вибрано елементів: %1</b>  ·  Загалом: %2",
-                                           "<b>%1 items selected</b>  ·  Total: %2").arg(targets_.size()).arg(pt::formatBytes(total)));
+                                           "<b>%1 items selected</b>  ·  Total: %2")
+                                        .arg(QString::number(targets_.size()), pt::formatBytes(total)));
         }
 
-        // Refresh Send list
         sendList_->clear();
         QFileIconProvider ip;
         for (const QString &p : targets_) {
@@ -131,15 +193,18 @@ class FileHubWindow : public QWidget {
             sendList_->addItem(it);
         }
 
-        computeChecksums();
+        hashedPath_.clear();
+        if (tabs_->currentIndex() == 0) computeChecksumsAsync();
     }
 
-    void computeChecksums() {
+    void computeChecksumsAsync() {
         const QString p = primaryFile();
+        if (p == hashedPath_ && !p.isEmpty()) return;
         QFileInfo fi(p);
         if (!fi.isFile()) {
             infoMeta_->setText(pt::tr("Оберіть файл для обчислення контрольних сум.", "Pick a file to compute MD5 / SHA-1 / SHA-256 / SHA-512 checksums."));
             for (auto *ed : {md5Ed_, sha1Ed_, sha256Ed_, sha512Ed_}) ed->clear();
+            checkVerify();
             return;
         }
         QMimeDatabase mdb;
@@ -147,11 +212,30 @@ class FileHubWindow : public QWidget {
         infoMeta_->setText(QString("<b>%1</b>  ·  %2  ·  %3  ·  %4")
                                .arg(fi.fileName().toHtmlEscaped(), pt::formatBytes(fi.size()), mime,
                                     fi.lastModified().toString("yyyy-MM-dd HH:mm")));
-        md5Ed_->setText(hashFile(p, QCryptographicHash::Md5));
-        sha1Ed_->setText(hashFile(p, QCryptographicHash::Sha1));
-        sha256Ed_->setText(hashFile(p, QCryptographicHash::Sha256));
-        sha512Ed_->setText(hashFile(p, QCryptographicHash::Sha512));
-        checkVerify();
+        for (auto *ed : {md5Ed_, sha1Ed_, sha256Ed_, sha512Ed_}) ed->setText(pt::tr("Обчислення…", "Computing…"));
+
+        if (hashWorker_) {
+            hashWorker_->disconnect(this);
+            hashWorker_->requestInterruption();
+            connect(hashWorker_, &QThread::finished, hashWorker_, &QObject::deleteLater);
+            hashWorker_ = nullptr;
+        }
+        hashedPath_ = p;
+        auto *hw = new HashWorker;
+        hw->path = p;
+        hashWorker_ = hw;
+        connect(hw, &QThread::finished, this, [this, hw] {
+            if (hashWorker_ == hw && hw->result.path == primaryFile()) {
+                md5Ed_->setText(hw->result.md5);
+                sha1Ed_->setText(hw->result.sha1);
+                sha256Ed_->setText(hw->result.sha256);
+                sha512Ed_->setText(hw->result.sha512);
+                checkVerify();
+                hashWorker_ = nullptr;
+            }
+            hw->deleteLater();
+        });
+        hw->start();
     }
 
     void checkVerify() {
@@ -167,12 +251,18 @@ class FileHubWindow : public QWidget {
         verifyBadge_->style()->polish(verifyBadge_);
     }
 
+    void stopShareServer() {
+        if (server_.isListening()) server_.close();
+        sharedFilePath_.clear();
+        shareToggleBtn_->setText(pt::tr("Запустити сервер", "Start LAN Server"));
+        shareUrlEd_->clear();
+        qrLbl_->setPixmap(QPixmap());
+        qrLbl_->setText(pt::tr("Сервер зупинено", "Server stopped"));
+    }
+
     void toggleShareServer() {
         if (server_.isListening()) {
-            server_.close();
-            shareToggleBtn_->setText(pt::tr("Запустити сервер", "Start LAN Server"));
-            shareUrlEd_->clear();
-            qrLbl_->setText(pt::tr("Сервер зупинено", "Server stopped"));
+            stopShareServer();
             return;
         }
         const QString p = primaryFile();
@@ -180,25 +270,32 @@ class FileHubWindow : public QWidget {
             statusLbl_->setText(pt::tr("Оберіть файл для поширення.", "Pick a file to share first."));
             return;
         }
+        sharedFilePath_ = p;
+        oneTimeConsumed_ = false;
         shareToken_ = QUuid::createUuid().toString(QUuid::Id128).left(14);
         downloads_ = 0;
         dlCountLbl_->setText(pt::tr("Завантажень: 0", "Downloads: 0"));
         const QString host = ifaceBox_->currentData().toString();
         if (!server_.listen(QHostAddress(host), quint16(portSpin_->value()))) {
+            sharedFilePath_.clear();
             statusLbl_->setText(server_.errorString());
             return;
         }
         const QString url = QString("http://%1:%2/%3/%4")
-            .arg(host).arg(server_.serverPort()).arg(shareToken_, QString::fromUtf8(QUrl::toPercentEncoding(QFileInfo(p).fileName())));
+            .arg(host, QString::number(server_.serverPort()), shareToken_,
+                 QString::fromUtf8(QUrl::toPercentEncoding(QFileInfo(p).fileName())));
         shareUrlEd_->setText(url);
         shareToggleBtn_->setText(pt::tr("Зупинити сервер", "Stop Server"));
 
         QProcess qr;
         qr.start("qrencode", {"-t", "PNG", "-s", "7", "-m", "2", "-o", "-", url});
-        if (qr.waitForFinished(3000) && qr.exitCode() == 0) {
+        if (qr.waitForFinished(3000) && qr.exitStatus() == QProcess::NormalExit && qr.exitCode() == 0) {
             QPixmap px;
             if (px.loadFromData(qr.readAllStandardOutput(), "PNG"))
                 qrLbl_->setPixmap(px.scaled(220, 220, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        } else {
+            qrLbl_->setPixmap(QPixmap());
+            qrLbl_->setText(pt::tr("qrencode не знайдено\nСкопіюйте URL праворуч", "qrencode not installed\nCopy the URL on the right"));
         }
         shareLog_->appendPlainText(QString("[%1] Serving %2 at %3").arg(QTime::currentTime().toString("HH:mm:ss"), QFileInfo(p).fileName(), url));
     }
@@ -215,16 +312,31 @@ class FileHubWindow : public QWidget {
         dupTree_->clear();
         dupSummary_->setText(pt::tr("Сканування…", "Scanning…"));
         dupScanBtn_->setText(pt::tr("Зупинити", "Stop"));
+        trashBtn_->setEnabled(false);
+
         scanner_ = new DupScanner;
         scanner_->roots = roots;
         connect(scanner_, &DupScanner::progressText, this, [this](const QString &t) { dupSummary_->setText(t); });
-        connect(scanner_, &DupScanner::finishedGroups, this, [this](const QList<DupGroup> &groups) {
+        // Always finalize on QThread::finished (handles Stop / cancellation cleanly with zero deadlocks or UAF)
+        connect(scanner_, &QThread::finished, this, [this] {
+            if (!scanner_) return;
+            const auto groups = scanner_->groups;
+            const bool cancelled = scanner_->cancelled;
+            scanner_->deleteLater();
+            scanner_ = nullptr;
+            dupScanBtn_->setText(pt::tr("Сканувати дублікати", "Scan Duplicates"));
+            trashBtn_->setEnabled(true);
+
+            if (cancelled) {
+                dupSummary_->setText(pt::tr("Сканування зупинено.", "Scan stopped."));
+                return;
+            }
             dupTree_->clear();
             qint64 reclaimable = 0;
             for (const auto &g : groups) {
                 reclaimable += g.fileSize * (g.paths.size() - 1);
                 auto *top = new QTreeWidgetItem(dupTree_, {
-                    QString("%1 (%2 copies)").arg(QFileInfo(g.paths.first()).fileName()).arg(g.paths.size()),
+                    QString("%1 (%2 copies)").arg(QFileInfo(g.paths.first()).fileName(), QString::number(g.paths.size())),
                     pt::formatBytes(g.fileSize),
                     pt::formatBytes(g.fileSize * (g.paths.size() - 1)) + " wasted",
                     g.sha256.left(12) + "…"
@@ -243,12 +355,14 @@ class FileHubWindow : public QWidget {
             dupSummary_->setText(groups.isEmpty()
                 ? pt::tr("Дублікатів не знайдено!", "No duplicates found!")
                 : pt::tr("Груп дублікатів: %1 · Можна звільнити: %2", "Duplicate groups: %1 · Reclaimable: %2")
-                      .arg(groups.size()).arg(pt::formatBytes(reclaimable)));
-            dupScanBtn_->setText(pt::tr("Сканувати дублікати", "Scan Duplicates"));
-            scanner_->deleteLater();
-            scanner_ = nullptr;
+                      .arg(QString::number(groups.size()), pt::formatBytes(reclaimable)));
         });
         scanner_->start();
+    }
+
+    static bool moveToTrashWithFallback(const QString &path) {
+        if (QFile::moveToTrash(path)) return true;
+        return QProcess::execute("kioclient", {"move", path, "trash:/"}) == 0 && !QFileInfo::exists(path);
     }
 
 public:
@@ -282,7 +396,7 @@ public:
 
         tabs_ = new QTabWidget;
 
-        // === Tab 0: Checksums & Verifier ===
+        // Tab 0: Checksums & Verifier
         auto *t0 = new QWidget;
         auto *l0 = new QVBoxLayout(t0);
         l0->setContentsMargins(16, 14, 16, 14);
@@ -324,7 +438,7 @@ public:
         l0->addStretch();
         tabs_->addTab(t0, QIcon::fromTheme("document-encrypt"), pt::tr("Хеші та інфо", "Checksums && Info"));
 
-        // === Tab 1: LAN Share & QR ===
+        // Tab 1: LAN Share & QR
         auto *t1 = new QWidget;
         auto *l1 = new QHBoxLayout(t1);
         l1->setContentsMargins(16, 14, 16, 14);
@@ -336,6 +450,7 @@ public:
         qrl->setAlignment(Qt::AlignCenter);
         qrLbl_ = new QLabel(pt::tr("Натисніть «Запустити сервер»", "Click “Start LAN Server”"));
         qrLbl_->setAlignment(Qt::AlignCenter);
+        qrLbl_->setWordWrap(true);
         qrLbl_->setMinimumSize(220, 220);
         dlCountLbl_ = pt::makeBadge(pt::tr("Завантажень: 0", "Downloads: 0"), "ptBadgeAccent");
         qrl->addWidget(qrLbl_);
@@ -377,7 +492,7 @@ public:
         l1->addLayout(sRight, 1);
         tabs_->addTab(t1, QIcon::fromTheme("network-wireless"), pt::tr("Поширити через QR", "LAN Share && QR"));
 
-        // === Tab 2: Duplicate Finder ===
+        // Tab 2: Duplicate Finder
         auto *t2 = new QWidget;
         auto *l2 = new QVBoxLayout(t2);
         l2->setContentsMargins(14, 12, 14, 12);
@@ -385,11 +500,11 @@ public:
         auto *dTop = new QHBoxLayout;
         dupScanBtn_ = new QPushButton(QIcon::fromTheme("edit-find"), pt::tr("Сканувати дублікати", "Scan Duplicates"));
         dupScanBtn_->setProperty("ptPrimary", true);
-        auto *trashBtn = new QPushButton(QIcon::fromTheme("user-trash"), pt::tr("Перемістити позначені в кошик", "Move Checked to Trash"));
-        trashBtn->setProperty("ptDanger", true);
+        trashBtn_ = new QPushButton(QIcon::fromTheme("user-trash"), pt::tr("Перемістити позначені в кошик", "Move Checked to Trash"));
+        trashBtn_->setProperty("ptDanger", true);
         dupSummary_ = new QLabel(pt::tr("Оберіть теку і натисніть «Сканувати дублікати».", "Pick a folder and click Scan Duplicates."));
         dupSummary_->setProperty("ptMuted", true);
-        dTop->addWidget(dupScanBtn_); dTop->addWidget(trashBtn); dTop->addWidget(dupSummary_, 1);
+        dTop->addWidget(dupScanBtn_); dTop->addWidget(trashBtn_); dTop->addWidget(dupSummary_, 1);
         l2->addLayout(dTop);
 
         dupTree_ = new QTreeWidget;
@@ -398,26 +513,47 @@ public:
         dupTree_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
         l2->addWidget(dupTree_, 1);
         connect(dupScanBtn_, &QPushButton::clicked, this, &FileHubWindow::startDupScan);
-        connect(trashBtn, &QPushButton::clicked, this, [this] {
+        connect(trashBtn_, &QPushButton::clicked, this, [this] {
+            if (scanner_) return;
             QStringList toTrash;
+            bool allCheckedInGroup = false;
             for (int i = 0; i < dupTree_->topLevelItemCount(); ++i) {
                 auto *top = dupTree_->topLevelItem(i);
+                int checkedHere = 0;
                 for (int j = 0; j < top->childCount(); ++j) {
                     auto *ch = top->child(j);
-                    if (ch->checkState(0) == Qt::Checked) toTrash << ch->data(0, Qt::UserRole).toString();
+                    if (ch->checkState(0) == Qt::Checked) {
+                        toTrash << ch->data(0, Qt::UserRole).toString();
+                        ++checkedHere;
+                    }
                 }
+                if (top->childCount() > 0 && checkedHere == top->childCount()) allCheckedInGroup = true;
             }
             if (toTrash.isEmpty()) return;
-            if (QMessageBox::question(this, pt::tr("У кошик", "Move to Trash"),
-                                      pt::tr("Перемістити %1 дублікатів у кошик?", "Move %1 checked duplicate(s) to Trash?").arg(toTrash.size())) != QMessageBox::Yes) return;
-            int moved = 0;
-            for (const QString &p : toTrash) if (QFile::moveToTrash(p)) ++moved;
-            statusLbl_->setText(pt::tr("Переміщено в кошик: %1", "Moved %1 file(s) to Trash.").arg(moved));
+            if (allCheckedInGroup) {
+                if (QMessageBox::warning(
+                        this, pt::tr("Позначено всі копії!", "All Copies Checked!"),
+                        pt::tr("У деяких групах позначено ВСІ копії файлу. Ви впевнені, що хочете перемістити %1 файлів у кошик?",
+                               "Some groups have ALL copies checked. Are you sure you want to move %1 file(s) to Trash?").arg(toTrash.size()),
+                        QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+            } else if (QMessageBox::question(
+                           this, pt::tr("У кошик", "Move to Trash"),
+                           pt::tr("Перемістити %1 дублікатів у кошик?", "Move %1 checked duplicate(s) to Trash?").arg(toTrash.size())) != QMessageBox::Yes) {
+                return;
+            }
+            int moved = 0, failed = 0;
+            for (const QString &p : toTrash) {
+                if (moveToTrashWithFallback(p)) ++moved;
+                else ++failed;
+            }
+            statusLbl_->setText(failed == 0
+                ? pt::tr("Переміщено в кошик: %1", "Moved %1 file(s) to Trash.").arg(moved)
+                : pt::tr("Переміщено: %1 · Помилок: %2", "Moved: %1 · Failed: %2").arg(moved).arg(failed));
             startDupScan();
         });
         tabs_->addTab(t2, QIcon::fromTheme("edit-find"), pt::tr("Дублікати", "Duplicates"));
 
-        // === Tab 3: Quick Send & Handoff ===
+        // Tab 3: Quick Send & Handoff
         auto *t3 = new QWidget;
         auto *l3 = new QVBoxLayout(t3);
         l3->setContentsMargins(14, 12, 14, 12);
@@ -435,10 +571,33 @@ public:
         connect(tgBtn, &QPushButton::clicked, this, [this] {
             if (targets_.isEmpty()) return;
             QByteArray data;
-            for (const QString &p : targets_) data += QUrl::fromLocalFile(p).toEncoded() + "\r\n";
-            QProcess cp; cp.start("wl-copy", {"--type", "text/uri-list"}); cp.write(data); cp.closeWriteChannel(); cp.waitForFinished(2000);
-            QProcess::startDetached("telegram-desktop", {});
-            statusLbl_->setText(pt::tr("Файли скопійовано — натисніть Ctrl+V у Telegram.", "Files copied — press Ctrl+V in Telegram."));
+            QList<QUrl> urls;
+            for (const QString &p : targets_) {
+                const QUrl u = QUrl::fromLocalFile(p);
+                urls << u;
+                data += u.toEncoded() + "\r\n";
+            }
+            bool copied = false;
+            QProcess cp;
+            cp.setStandardOutputFile(QProcess::nullDevice());
+            cp.setStandardErrorFile(QProcess::nullDevice());
+            cp.start("wl-copy", {"--type", "text/uri-list"});
+            if (cp.waitForStarted(1000)) {
+                cp.write(data);
+                cp.waitForBytesWritten(1000);
+                cp.closeWriteChannel();
+                copied = cp.waitForFinished(2000) && cp.exitStatus() == QProcess::NormalExit && cp.exitCode() == 0;
+            }
+            if (!copied) {
+                auto *md = new QMimeData;
+                md->setUrls(urls);
+                QApplication::clipboard()->setMimeData(md);
+            }
+            const bool tgOk = QProcess::startDetached("telegram-desktop", {});
+            statusLbl_->setText(tgOk
+                ? pt::tr("Файли скопійовано — натисніть Ctrl+V у Telegram.", "Files copied — press Ctrl+V in Telegram.")
+                : pt::tr("Файли скопійовано (telegram-desktop не знайдено — відкрийте Telegram вручну і натисніть Ctrl+V).",
+                         "Files copied (telegram-desktop not found — open Telegram manually and press Ctrl+V)."));
         });
         connect(prBtn, &QPushButton::clicked, this, [this] {
             if (!targets_.isEmpty()) QProcess::startDetached(QCoreApplication::applicationDirPath() + "/pt-rename", targets_);
@@ -452,37 +611,101 @@ public:
         tabs_->addTab(t3, QIcon::fromTheme("telegram"), pt::tr("Швидке надсилання", "Quick Send"));
 
         tabs_->setCurrentIndex(qBound(0, initialTab, tabs_->count() - 1));
+        connect(tabs_, &QTabWidget::currentChanged, this, [this](int idx) {
+            if (idx == 0) computeChecksumsAsync();
+        });
         root->addWidget(tabs_, 1);
 
         statusLbl_ = new QLabel(pt::tr("Готово · перетягуйте файли або теки в це вікно.", "Ready · drop files or folders anywhere."));
         statusLbl_->setProperty("ptMuted", true);
         root->addWidget(statusLbl_);
 
-        // HTTP Server handler
+        // Streaming HTTP server with full header buffering, RFC 6266 filenames, HEAD support, and idle timeout
         connect(&server_, &QTcpServer::newConnection, this, [this] {
             while (auto *sock = server_.nextPendingConnection()) {
-                connect(sock, &QTcpSocket::readyRead, sock, [this, sock] {
-                    const auto req = sock->readAll();
-                    const auto parts = req.split('\n').value(0).split(' ');
-                    const QString p = primaryFile();
-                    const bool ok = parts.size() >= 2 && parts[0] == "GET" && parts[1].startsWith("/" + shareToken_.toUtf8() + "/");
-                    QFile f(p);
-                    if (!ok || !f.open(QIODevice::ReadOnly)) {
+                auto reqBuf = std::make_shared<QByteArray>();
+                auto handled = std::make_shared<bool>(false);
+                auto *idle = new QTimer(sock);
+                idle->setSingleShot(true);
+                connect(idle, &QTimer::timeout, sock, &QTcpSocket::disconnectFromHost);
+                idle->start(20000);
+
+                connect(sock, &QTcpSocket::readyRead, sock, [this, sock, reqBuf, handled, idle] {
+                    if (*handled) return;
+                    idle->start(20000);
+                    reqBuf->append(sock->read(8192 - reqBuf->size()));
+                    if (reqBuf->size() >= 8192 && !reqBuf->contains("\r\n\r\n")) {
+                        *handled = true;
+                        sock->write("HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                        sock->disconnectFromHost();
+                        return;
+                    }
+                    if (!reqBuf->contains("\r\n\r\n")) return;
+                    *handled = true;
+                    const QByteArray firstLine = reqBuf->left(reqBuf->indexOf("\r\n"));
+                    const auto parts = firstLine.split(' ');
+                    const bool isGet = parts.size() >= 2 && parts[0] == "GET";
+                    const bool isHead = parts.size() >= 2 && parts[0] == "HEAD";
+                    const QString p = sharedFilePath_;
+                    const bool tokenOk = (isGet || isHead) && !p.isEmpty() &&
+                                         parts[1].startsWith("/" + shareToken_.toUtf8() + "/");
+                    if (!tokenOk || (oneTimeCb_->isChecked() && oneTimeConsumed_)) {
                         sock->write("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 9\r\n\r\nNot Found");
                         sock->disconnectFromHost();
                         return;
                     }
-                    const QByteArray hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"" +
-                        QFileInfo(p).fileName().replace('"', '_').toUtf8() + "\"\r\nContent-Length: " +
-                        QByteArray::number(f.size()) + "\r\nConnection: close\r\n\r\n";
+                    auto *file = new QFile(p, sock);
+                    if (!file->open(QIODevice::ReadOnly)) {
+                        sock->write("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 9\r\n\r\nNot Found");
+                        sock->disconnectFromHost();
+                        return;
+                    }
+                    const QString origName = QFileInfo(p).fileName();
+                    QString asciiSafe = origName;
+                    asciiSafe.remove('\r').remove('\n').replace('"', '_').replace('\\', '_');
+                    for (QChar &c : asciiSafe) if (c.unicode() < 32 || c.unicode() > 126) c = '_';
+                    const QByteArray utf8Enc = QUrl::toPercentEncoding(origName);
+                    const QByteArray hdr =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/octet-stream\r\n"
+                        "Content-Disposition: attachment; filename=\"" + asciiSafe.toLatin1() +
+                        "\"; filename*=UTF-8''" + utf8Enc + "\r\n"
+                        "Content-Length: " + QByteArray::number(file->size()) + "\r\n"
+                        "Connection: close\r\n\r\n";
                     sock->write(hdr);
-                    char buf[65536];
-                    while (!f.atEnd()) { const qint64 n = f.read(buf, sizeof(buf)); if (n > 0) sock->write(buf, n); }
-                    sock->disconnectFromHost();
+
+                    if (isHead) {
+                        sock->disconnectFromHost();
+                        return;
+                    }
+
+                    if (oneTimeCb_->isChecked()) {
+                        oneTimeConsumed_ = true;
+                        if (server_.isListening()) server_.close();
+                        shareToggleBtn_->setText(pt::tr("Запустити сервер", "Start LAN Server"));
+                        shareUrlEd_->clear();
+                        qrLbl_->setPixmap(QPixmap());
+                        qrLbl_->setText(pt::tr("Одноразове посилання використано", "One-time link consumed"));
+                    }
+
                     ++downloads_;
                     dlCountLbl_->setText(pt::tr("Завантажень: %1", "Downloads: %1").arg(downloads_));
                     shareLog_->appendPlainText(QString("[%1] 200 OK → %2").arg(QTime::currentTime().toString("HH:mm:ss"), sock->peerAddress().toString()));
-                    if (oneTimeCb_->isChecked()) QTimer::singleShot(400, this, &FileHubWindow::toggleShareServer);
+
+                    auto pump = [sock, file, idle] {
+                        idle->start(30000);
+                        char buf[65536];
+                        while (sock->bytesToWrite() < 512 * 1024 && !file->atEnd()) {
+                            const qint64 n = file->read(buf, sizeof(buf));
+                            if (n <= 0) break;
+                            sock->write(buf, n);
+                        }
+                        if (file->atEnd()) {
+                            sock->disconnectFromHost();
+                        }
+                    };
+                    connect(sock, &QTcpSocket::bytesWritten, sock, [pump](qint64) { pump(); });
+                    pump();
                 });
                 connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
             }
@@ -502,7 +725,30 @@ public:
         if (initialTab == 2 && !targets_.isEmpty()) QTimer::singleShot(100, this, &FileHubWindow::startDupScan);
     }
 
+    ~FileHubWindow() override {
+        stopShareServer();
+        if (scanner_) {
+            scanner_->disconnect(this);
+            scanner_->requestInterruption();
+            scanner_->wait(5000);
+            delete scanner_;
+            scanner_ = nullptr;
+        }
+        if (hashWorker_) {
+            hashWorker_->disconnect(this);
+            hashWorker_->requestInterruption();
+            hashWorker_->wait(5000);
+            delete hashWorker_;
+            hashWorker_ = nullptr;
+        }
+    }
+
 protected:
+    void closeEvent(QCloseEvent *e) override {
+        if (scanner_) { scanner_->requestInterruption(); scanner_->wait(5000); }
+        if (hashWorker_) { hashWorker_->requestInterruption(); hashWorker_->wait(5000); }
+        QWidget::closeEvent(e);
+    }
     void dragEnterEvent(QDragEnterEvent *e) override { if (e->mimeData()->hasUrls()) e->acceptProposedAction(); }
     void dropEvent(QDropEvent *e) override {
         QStringList ps;
@@ -521,14 +767,16 @@ int main(int argc, char **argv) {
     pt::applyModernStyle(app);
 
     int tab = 0;
+    bool endOpts = false;
     QStringList paths;
     for (int i = 1; i < argc; ++i) {
         const QString a = QString::fromLocal8Bit(argv[i]);
-        if (a == "--sha256") tab = 0;
-        else if (a == "--share") tab = 1;
-        else if (a == "--duplicates") tab = 2;
-        else if (a == "--telegram") tab = 3;
-        else if (!a.startsWith("--")) paths << a;
+        if (!endOpts && a == "--") { endOpts = true; continue; }
+        if (!endOpts && a == "--sha256") tab = 0;
+        else if (!endOpts && a == "--share") tab = 1;
+        else if (!endOpts && a == "--duplicates") tab = 2;
+        else if (!endOpts && a == "--telegram") tab = 3;
+        else if (endOpts || !a.startsWith("--")) paths << a;
     }
 
     FileHubWindow w(paths, tab);

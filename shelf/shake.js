@@ -1,30 +1,36 @@
 // KWin scripting exposes cursor motion, not the Wayland drag source.
-// We require a deliberate horizontal shake (4 reversals, >=55px each, bounded
-// vertical drift) and the shelf's invisible DragProbe immediately rejects empty
-// cursors via Wayland wl_pointer.enter before ever touching the real window.
-let start = 0, cooldown = 0, originX = 0, originY = 0, direction = 0, turns = 0;
+// Track a sliding inter-turn window (3 reversals, >=48px each, bounded vertical
+// drift per gesture) so natural shakes while dragging files or text always fire,
+// while the invisible DragProbe immediately rejects empty cursors on wl_pointer.enter.
+let lastMove = 0, cooldown = 0, originX = 0, originY = 0, direction = 0, turns = 0;
 workspace.cursorPosChanged.connect(function () {
     const now = Date.now();
     if (now < cooldown) return;
     const p = workspace.cursorPos;
-    if (now - start > 650 || Math.abs(p.y - originY) > 110) {
-        start = now;
+    if (now - lastMove > 360 || (turns > 0 && Math.abs(p.y - originY) > 130)) {
         originX = p.x;
         originY = p.y;
         direction = turns = 0;
+        lastMove = now;
         return;
     }
     const dx = p.x - originX;
     if (direction * dx > 0) {
         originX = p.x;
+        lastMove = now;
         return;
     }
-    if (Math.abs(dx) < 55) return;
-    if (direction) ++turns;
+    if (Math.abs(dx) < 48) return;
+    if (direction) {
+        ++turns;
+    } else {
+        originY = p.y;
+    }
     direction = Math.sign(dx);
     originX = p.x;
-    if (turns >= 4) {
-        cooldown = now + 2000;
+    lastMove = now;
+    if (turns >= 3) {
+        cooldown = now + 1600;
         direction = turns = 0;
         callDBus('local.kdePowerToys.Shelf', '/Shelf', 'local.kdePowerToys.Shelf',
                  'shake', String(Math.round(p.x)), String(Math.round(p.y)));

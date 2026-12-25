@@ -19,7 +19,7 @@ struct MediaInfo {
     QString vcodec, fps;
     qint64 size = 0;
     QList<MediaStream> audio, subs;
-    QPixmap thumb;
+    QImage thumb; // thread-safe QImage (never QPixmap off GUI thread)
 };
 
 QString fmtDuration(double sec) {
@@ -29,17 +29,43 @@ QString fmtDuration(double sec) {
                  : QString("%1:%2").arg(m, 2, 10, QChar('0')).arg(r, 2, 10, QChar('0'));
 }
 
-MediaInfo probeMedia(const QString &path) {
+QSet<QString> availableVideoEncoders() {
+    static QSet<QString> cached;
+    static bool loaded = false;
+    if (loaded) return cached;
+    loaded = true;
+    QProcess p;
+    p.start("ffmpeg", {"-hide_banner", "-encoders"});
+    if (p.waitForFinished(4000) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0) {
+        const auto lines = QString::fromUtf8(p.readAllStandardOutput()).split('\n');
+        for (const QString &l : lines) {
+            const QString t = l.trimmed();
+            if (t.startsWith('V')) {
+                const QStringList parts = t.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
+                if (parts.size() >= 2) cached.insert(parts[1]);
+            }
+        }
+    }
+    return cached;
+}
+
+bool mp4IncompatibleAudio(const QString &codec) {
+    const QString c = codec.toLower();
+    return c == "vorbis" || c == "flac" || c == "dts" || c == "truehd" || c.startsWith("pcm_");
+}
+
+MediaInfo probeMedia(const QString &path, bool wantThumb = true) {
     MediaInfo info;
     QFileInfo fi(path);
-    if (!fi.exists()) return info;
+    if (!fi.exists() || !fi.isFile()) return info;
     info.size = fi.size();
 
     QProcess p;
     p.start("ffprobe", {"-v", "error", "-show_entries",
                         "format=duration:stream=index,codec_type,codec_name,width,height,r_frame_rate:stream_tags=language,title:stream_disposition=attached_pic",
-                        "-of", "json", path});
-    if (!p.waitForFinished(6000) || p.exitCode() != 0) return info;
+                        "-of", "json", fi.absoluteFilePath()});
+    if (!p.waitForFinished(6000)) { p.kill(); p.waitForFinished(500); return info; }
+    if (p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) return info;
     const auto root = QJsonDocument::fromJson(p.readAllStandardOutput()).object();
     info.duration = root["format"].toObject()["duration"].toString().toDouble();
     for (const auto &v : root["streams"].toArray()) {
@@ -66,16 +92,19 @@ MediaInfo probeMedia(const QString &path) {
     }
     info.valid = (info.width > 0 || !info.audio.isEmpty());
 
-    // Grab thumbnail frame cleanly
-    QTemporaryFile tmp(QDir::tempPath() + "/pt-vthumb-XXXXXX.jpg");
-    if (tmp.open()) {
-        tmp.close();
-        QProcess tp;
-        const double seek = info.duration > 3.0 ? qMin(3.0, info.duration * 0.15) : 0.0;
-        tp.start("ffmpeg", {"-nostdin", "-y", "-v", "error", "-ss", QString::number(seek, 'f', 2),
-                            "-i", path, "-vframes", "1", "-vf", "scale=240:-1", tmp.fileName()});
-        if (tp.waitForFinished(5000) && tp.exitCode() == 0) {
-            info.thumb.load(tmp.fileName());
+    if (wantThumb && info.width > 0) {
+        QTemporaryFile tmp(QDir::tempPath() + "/pt-vthumb-XXXXXX.jpg");
+        if (tmp.open()) {
+            const QString tmpName = tmp.fileName();
+            tmp.close();
+            QProcess tp;
+            const double seek = info.duration > 3.0 ? qMin(3.0, info.duration * 0.15) : 0.0;
+            tp.start("ffmpeg", {"-nostdin", "-y", "-v", "error", "-ss", QString::number(seek, 'f', 2),
+                                "-i", fi.absoluteFilePath(), "-map", "0:V:0", "-frames:v", "1", "-vf", "scale=240:-2", tmpName});
+            if (!tp.waitForFinished(5000)) { tp.kill(); tp.waitForFinished(500); }
+            else if (tp.exitStatus() == QProcess::NormalExit && tp.exitCode() == 0) {
+                info.thumb.load(tmpName);
+            }
         }
     }
     return info;
@@ -83,62 +112,68 @@ MediaInfo probeMedia(const QString &path) {
 
 struct VideoJob {
     QStringList files;
-    QString mode; // transcode, cut, gif, compress, audio, subs, contact
+    QString mode; // transcode, cut, gif, compress, streams, contact
     QString codec = "hevc_nvenc";
     int cq = 24;
-    int maxHeight = 0; // 0 = original
+    int maxHeight = 0;
     QString audioMode = "copy";
     QString container = "mp4";
     double startSec = 0.0, lenSec = 6.0;
     int gifFps = 15, gifWidth = 640;
     int targetMB = 50;
     int gridN = 4;
-    QList<int> selectedStreams;
+    QList<int> selectedAudio;
+    QList<int> selectedSubs;
+    bool extractAllInBatch = false;
 };
 
 class VideoWorker : public QThread {
     Q_OBJECT
 public:
     VideoJob job;
+    QString lastOut;
 signals:
     void logLine(const QString &line);
     void progressPct(int pct, const QString &label);
-    void finishedJob(const QString &lastOutputPath);
 
 private:
-    QString lastOut_;
-
-    bool runFfmpeg(const QStringList &args, double totalSec, QString &err) {
+    bool runFfmpeg(const QStringList &args, double totalSec, QString &err, int basePct = 0, int spanPct = 100) {
         QProcess p;
         QStringList full = {"-nostdin", "-y", "-v", "error", "-progress", "pipe:1"};
         full << args;
         p.start("ffmpeg", full);
-        if (!p.waitForStarted(5000)) { err = "ffmpeg failed to start"; return false; }
+        if (!p.waitForStarted(5000)) { err = "ffmpeg failed to start (" + p.errorString() + ")"; return false; }
 
-        QByteArray buf;
+        QByteArray outBuf;
+        QByteArray errBuf;
         while (p.state() != QProcess::NotRunning) {
             if (isInterruptionRequested()) {
-                p.kill(); p.waitForFinished(1000);
+                p.kill();
+                p.waitForFinished(1000);
                 err = "CANCELLED";
                 return false;
             }
-            if (p.waitForReadyRead(150)) {
-                buf += p.readAllStandardOutput();
-                while (buf.contains('\n')) {
-                    const int nl = buf.indexOf('\n');
-                    const QString line = QString::fromUtf8(buf.left(nl)).trimmed();
-                    buf.remove(0, nl + 1);
-                    if (line.startsWith("out_time_us=") && totalSec > 0.1) {
-                        const double cur = line.mid(12).toDouble() / 1e6;
-                        const int pct = qBound(0, int(cur * 100.0 / totalSec), 99);
-                        emit progressPct(pct, QString("%1 / %2 (%3%)").arg(fmtDuration(cur), fmtDuration(totalSec)).arg(pct));
-                    }
+            p.waitForReadyRead(120);
+            // Continuously drain BOTH stdout and stderr to prevent 64 KB pipe deadlocks
+            outBuf += p.readAllStandardOutput();
+            errBuf += p.readAllStandardError();
+            if (errBuf.size() > 8192) errBuf = errBuf.right(4096);
+            while (outBuf.contains('\n')) {
+                const int nl = outBuf.indexOf('\n');
+                const QString line = QString::fromUtf8(outBuf.left(nl)).trimmed();
+                outBuf.remove(0, nl + 1);
+                if (line.startsWith("out_time_us=") && totalSec > 0.1) {
+                    const double cur = line.mid(12).toDouble() / 1e6;
+                    const int local = qBound(0, int(cur * 100.0 / totalSec), 99);
+                    const int pct = qBound(0, basePct + (local * spanPct) / 100, 99);
+                    emit progressPct(pct, QString("%1 / %2 (%3%)").arg(fmtDuration(cur), fmtDuration(totalSec)).arg(pct));
                 }
             }
         }
-        if (p.exitCode() != 0) {
-            err = QString::fromUtf8(p.readAllStandardError()).right(1200).trimmed();
-            if (err.isEmpty()) err = QString("ffmpeg exit %1").arg(p.exitCode());
+        errBuf += p.readAllStandardError();
+        if (p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
+            err = QString::fromUtf8(errBuf).right(1200).trimmed();
+            if (err.isEmpty()) err = QString("ffmpeg exited abnormally (code %1)").arg(p.exitCode());
             return false;
         }
         return true;
@@ -155,85 +190,155 @@ private:
 
 protected:
     void run() override {
+        lastOut.clear();
         for (int i = 0; i < job.files.size(); ++i) {
             if (isInterruptionRequested()) break;
-            const QString srcPath = job.files[i];
+            const QString srcPath = QFileInfo(job.files[i]).absoluteFilePath();
             QFileInfo fi(srcPath);
             emit logLine(pt::tr("▶ Обробка: ", "▶ Processing: ") + fi.fileName());
-            const MediaInfo mi = probeMedia(srcPath);
+            const MediaInfo mi = probeMedia(srcPath, false);
             QString err;
 
             if (job.mode == "transcode") {
-                const QString dst = uniqueTarget(fi, job.codec, job.container);
-                QStringList a{"-i", srcPath, "-c:v", job.codec};
-                if (job.codec.endsWith("_nvenc")) a << "-preset" << "p5" << "-cq" << QString::number(job.cq);
-                else a << "-preset" << "medium" << "-crf" << QString::number(job.cq);
-                if (job.maxHeight > 0) a << "-vf" << QString("scale=-2:min(ih\\,%1)").arg(job.maxHeight);
-                if (job.audioMode == "mute") a << "-an";
-                else if (job.audioMode == "aac") a << "-c:a" << "aac" << "-b:a" << "192k";
-                else a << "-c:a" << "copy";
-                if (job.container == "mp4") a << "-movflags" << "+faststart";
-                a << dst;
-                if (runFfmpeg(a, mi.duration, err)) { lastOut_ = dst; emit logLine("✓ " + dst); }
-                else { QFile::remove(dst); emit logLine("✗ " + err); }
+                QString codec = job.codec;
+                const auto encs = availableVideoEncoders();
+                if (!encs.isEmpty() && !encs.contains(codec)) {
+                    codec = codec.contains("264") ? "libx264" : "libx265";
+                    emit logLine(pt::tr("⚠ Кодек %1 недоступний — перехід на CPU %2", "⚠ %1 unavailable — falling back to CPU %2").arg(job.codec, codec));
+                }
+                auto buildTranscodeArgs = [&](const QString &useCodec, const QString &dst) {
+                    QStringList a{"-i", srcPath, "-map", "0:V:0", "-map", "0:a?", "-c:v", useCodec, "-pix_fmt", "yuv420p"};
+                    if (useCodec.endsWith("_nvenc")) {
+                        a << "-preset" << "p5" << "-rc" << "vbr" << "-cq" << QString::number(job.cq) << "-b:v" << "0";
+                    } else {
+                        a << "-preset" << "medium" << "-crf" << QString::number(job.cq);
+                    }
+                    if (job.maxHeight > 0) {
+                        a << "-vf" << QString("scale=-2:'trunc(min(ih,%1)/2)*2'").arg(job.maxHeight);
+                    } else {
+                        a << "-vf" << "scale='trunc(iw/2)*2:trunc(ih/2)*2'";
+                    }
+                    QString effAudio = job.audioMode;
+                    if (effAudio == "copy" && job.container == "mp4" && !mi.audio.isEmpty() &&
+                        mp4IncompatibleAudio(mi.audio.first().codec)) {
+                        effAudio = "aac";
+                    }
+                    if (effAudio == "mute") a << "-an";
+                    else if (effAudio == "aac") a << "-c:a" << "aac" << "-b:a" << "192k";
+                    else a << "-c:a" << "copy";
+                    if (job.container == "mp4") a << "-movflags" << "+faststart";
+                    a << dst;
+                    return a;
+                };
+                QString dst = uniqueTarget(fi, codec, job.container);
+                if (runFfmpeg(buildTranscodeArgs(codec, dst), mi.duration, err)) {
+                    lastOut = dst; emit logLine("✓ " + dst);
+                } else if (codec.endsWith("_nvenc") && err != "CANCELLED") {
+                    QFile::remove(dst);
+                    const QString cpuCodec = codec.contains("264") ? "libx264" : "libx265";
+                    emit logLine(pt::tr("⚠ NVENC не запустився (%1) — повтор на CPU %2…", "⚠ NVENC failed (%1) — retrying with CPU %2…").arg(err.left(100), cpuCodec));
+                    dst = uniqueTarget(fi, cpuCodec, job.container);
+                    err.clear();
+                    if (runFfmpeg(buildTranscodeArgs(cpuCodec, dst), mi.duration, err)) {
+                        lastOut = dst; emit logLine("✓ " + dst);
+                    } else { QFile::remove(dst); emit logLine("✗ " + err); }
+                } else { QFile::remove(dst); emit logLine("✗ " + err); }
             } else if (job.mode == "cut") {
                 const QString dst = uniqueTarget(fi, "trim", fi.suffix().isEmpty() ? "mp4" : fi.suffix());
                 QStringList a{"-ss", QString::number(job.startSec, 'f', 2), "-i", srcPath,
-                              "-t", QString::number(job.lenSec, 'f', 2), "-c", "copy", "-avoid_negative_ts", "make_zero", dst};
-                if (runFfmpeg(a, job.lenSec, err)) { lastOut_ = dst; emit logLine("✓ " + dst); }
+                              "-t", QString::number(job.lenSec, 'f', 2), "-map", "0:V:0", "-map", "0:a?",
+                              "-c", "copy", "-avoid_negative_ts", "make_zero", dst};
+                if (runFfmpeg(a, job.lenSec, err)) { lastOut = dst; emit logLine("✓ " + dst); }
                 else { QFile::remove(dst); emit logLine("✗ " + err); }
             } else if (job.mode == "gif") {
                 const QString dst = uniqueTarget(fi, "clip", "gif");
-                const QString vf = QString("fps=%1,scale=%2:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse")
-                                       .arg(job.gifFps).arg(job.gifWidth);
-                QStringList a{"-ss", QString::number(job.startSec, 'f', 2), "-t", QString::number(job.lenSec, 'f', 2),
-                              "-i", srcPath, "-vf", vf, dst};
-                if (runFfmpeg(a, job.lenSec, err)) { lastOut_ = dst; emit logLine("✓ " + dst); }
-                else { QFile::remove(dst); emit logLine("✗ " + err); }
+                QTemporaryFile pal(QDir::tempPath() + "/pt-gifpal-XXXXXX.png");
+                if (!pal.open()) { emit logLine("✗ Failed to create temp palette"); continue; }
+                const QString palPath = pal.fileName();
+                pal.close();
+                const QString scaleVf = QString("fps=%1,scale=%2:-1:flags=lanczos").arg(job.gifFps).arg(job.gifWidth);
+                QStringList p1{"-ss", QString::number(job.startSec, 'f', 2), "-t", QString::number(job.lenSec, 'f', 2),
+                               "-i", srcPath, "-vf", scaleVf + ",palettegen=stats_mode=diff", palPath};
+                QStringList p2{"-ss", QString::number(job.startSec, 'f', 2), "-t", QString::number(job.lenSec, 'f', 2),
+                               "-i", srcPath, "-i", palPath, "-lavfi", scaleVf + " [x]; [x][1:v] paletteuse=dither=bayer:bayer_scale=3", dst};
+                if (runFfmpeg(p1, job.lenSec, err, 0, 45) && runFfmpeg(p2, job.lenSec, err, 45, 55)) {
+                    lastOut = dst; emit logLine("✓ " + dst + " (" + pt::formatBytes(QFileInfo(dst).size()) + ")");
+                } else { QFile::remove(dst); emit logLine("✗ " + err); }
             } else if (job.mode == "compress") {
-                const double dur = qMax(1.0, mi.duration);
+                if (mi.duration <= 0.1) {
+                    emit logLine(pt::tr("✗ Не вдалося визначити тривалість відео — стиснення до розміру неможливе.",
+                                        "✗ Unknown video duration — cannot compute target bitrate."));
+                    continue;
+                }
                 const qint64 targetBits = qint64(job.targetMB) * 1000LL * 1000LL * 8LL;
-                const int audioKbps = mi.audio.isEmpty() ? 0 : 96;
-                const int videoKbps = qMax(120, int((targetBits * 0.92) / dur / 1000.0) - audioKbps);
+                const double totalKbps = (targetBits * 0.92) / mi.duration / 1000.0;
+                const int audioKbps = mi.audio.isEmpty() ? 0 : (totalKbps < 300 ? 48 : totalKbps < 600 ? 64 : 96);
+                const int videoKbps = qMax(80, int(totalKbps) - audioKbps);
+                if (totalKbps - audioKbps < 80) {
+                    emit logLine(pt::tr("⚠ Відео дуже довге для %1 MB — використано мінімальний бітрейт 80 kbps.",
+                                        "⚠ Video is very long for %1 MB — clamping to minimum 80 kbps.").arg(job.targetMB));
+                }
                 const QString dst = uniqueTarget(fi, QString("%1mb").arg(job.targetMB), "mp4");
-                QStringList a{"-i", srcPath, "-c:v", "libx264", "-b:v", QString("%1k").arg(videoKbps),
-                              "-maxrate", QString("%1k").arg(int(videoKbps * 1.25)),
-                              "-bufsize", QString("%1k").arg(videoKbps * 2),
-                              "-preset", "medium", "-movflags", "+faststart"};
-                if (audioKbps > 0) a << "-c:a" << "aac" << "-b:a" << QString("%1k").arg(audioKbps);
-                else a << "-an";
-                a << dst;
-                if (runFfmpeg(a, dur, err)) { lastOut_ = dst; emit logLine("✓ " + dst + " (" + pt::formatBytes(QFileInfo(dst).size()) + ")"); }
-                else { QFile::remove(dst); emit logLine("✗ " + err); }
-            } else if (job.mode == "audio" || job.mode == "subs") {
-                const auto &list = (job.mode == "audio") ? mi.audio : mi.subs;
+                QTemporaryDir passDir(QDir::tempPath() + "/pt-2pass-XXXXXX");
+                const QString passLog = passDir.filePath("ffmpeg2pass");
+                QStringList p1{"-i", srcPath, "-map", "0:V:0", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                               "-vf", "scale='trunc(iw/2)*2:trunc(ih/2)*2'",
+                               "-b:v", QString("%1k").arg(videoKbps), "-pass", "1", "-passlogfile", passLog,
+                               "-preset", "medium", "-an", "-f", "null", "/dev/null"};
+                QStringList p2{"-i", srcPath, "-map", "0:V:0", "-map", "0:a?", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                               "-vf", "scale='trunc(iw/2)*2:trunc(ih/2)*2'",
+                               "-b:v", QString("%1k").arg(videoKbps), "-pass", "2", "-passlogfile", passLog,
+                               "-preset", "medium", "-movflags", "+faststart"};
+                if (audioKbps > 0) p2 << "-c:a" << "aac" << "-b:a" << QString("%1k").arg(audioKbps);
+                else p2 << "-an";
+                p2 << dst;
+                if (runFfmpeg(p1, mi.duration, err, 0, 45) && runFfmpeg(p2, mi.duration, err, 45, 55)) {
+                    lastOut = dst; emit logLine("✓ " + dst + " (" + pt::formatBytes(QFileInfo(dst).size()) + ")");
+                } else { QFile::remove(dst); emit logLine("✗ " + err); }
+            } else if (job.mode == "streams") {
                 static const QHash<QString, QString> subExt{
                     {"subrip", "srt"}, {"ass", "ass"}, {"webvtt", "vtt"}, {"mov_text", "srt"}, {"hdmv_pgs_subtitle", "sup"}
                 };
-                for (const auto &s : list) {
-                    if (!job.selectedStreams.isEmpty() && !job.selectedStreams.contains(s.index)) continue;
-                    const QString ext = (job.mode == "audio")
-                        ? (s.codec == "aac" ? "m4a" : s.codec == "opus" ? "opus" : s.codec == "flac" ? "flac" : s.codec == "mp3" ? "mp3" : "mka")
-                        : subExt.value(s.codec, "mks");
-                    const QString tag = QString("%1-%2%3").arg(job.mode).arg(s.index).arg(s.lang.isEmpty() ? QString() : ("-" + s.lang));
+                int extracted = 0;
+                for (const auto &s : mi.audio) {
+                    if (!job.extractAllInBatch && !job.selectedAudio.contains(s.index)) continue;
+                    const QString ext = (s.codec == "aac" ? "m4a" : s.codec == "opus" ? "opus" : s.codec == "flac" ? "flac" : s.codec == "mp3" ? "mp3" : "mka");
+                    const QString tag = QString("audio-%1%2").arg(s.index).arg(s.lang.isEmpty() ? QString() : ("-" + s.lang));
                     const QString dst = uniqueTarget(fi, tag, ext);
-                    QStringList a{"-i", srcPath, "-map", QString("0:%1").arg(s.index), "-c", "copy", dst};
-                    if (runFfmpeg(a, mi.duration, err)) { lastOut_ = dst; emit logLine("✓ " + dst); }
+                    QStringList a{"-i", srcPath, "-map", QString("0:%1").arg(s.index), "-vn", "-sn", "-c:a", "copy", dst};
+                    if (runFfmpeg(a, mi.duration, err)) { lastOut = dst; ++extracted; emit logLine("✓ " + dst); }
                     else { QFile::remove(dst); emit logLine("✗ " + err); }
                 }
+                for (const auto &s : mi.subs) {
+                    if (!job.extractAllInBatch && !job.selectedSubs.contains(s.index)) continue;
+                    const QString ext = subExt.value(s.codec, "mks");
+                    const QString tag = QString("sub-%1%2").arg(s.index).arg(s.lang.isEmpty() ? QString() : ("-" + s.lang));
+                    const QString dst = uniqueTarget(fi, tag, ext);
+                    // mov_text cannot be stream-copied into .srt; transcode to srt cleanly
+                    const QString subCodec = (s.codec == "mov_text") ? QStringLiteral("srt") : QStringLiteral("copy");
+                    QStringList a{"-i", srcPath, "-map", QString("0:%1").arg(s.index), "-vn", "-an", "-c:s", subCodec, dst};
+                    if (runFfmpeg(a, mi.duration, err)) { lastOut = dst; ++extracted; emit logLine("✓ " + dst); }
+                    else { QFile::remove(dst); emit logLine("✗ " + err); }
+                }
+                if (extracted == 0) {
+                    emit logLine(pt::tr("⚠ Доріжок для витягування не знайдено.", "⚠ No matching streams found to extract."));
+                }
             } else if (job.mode == "contact") {
+                if (mi.duration <= 0.1) {
+                    emit logLine(pt::tr("✗ Невідома тривалість відео — неможливо побудувати сітку.", "✗ Unknown duration — cannot build contact sheet."));
+                    continue;
+                }
                 const int n = qBound(2, job.gridN, 6);
                 const int frames = n * n;
-                const double fps = frames / qMax(1.0, mi.duration);
                 const QString dst = uniqueTarget(fi, QString("sheet-%1x%1").arg(n), "jpg");
-                const QString vf = QString("fps=%1,scale=360:-1,tile=%2x%2").arg(fps, 0, 'f', 4).arg(n);
-                QStringList a{"-i", srcPath, "-vf", vf, "-frames:v", "1", "-q:v", "2", dst};
-                if (runFfmpeg(a, mi.duration, err)) { lastOut_ = dst; emit logLine("✓ " + dst); }
+                const QString vf = QString("fps=%1/%2,scale=360:-2,tile=%3x%3")
+                                       .arg(frames).arg(QString::number(mi.duration, 'f', 3)).arg(n);
+                QStringList a{"-i", srcPath, "-map", "0:V:0", "-vf", vf, "-frames:v", "1", "-q:v", "2", dst};
+                if (runFfmpeg(a, mi.duration, err)) { lastOut = dst; emit logLine("✓ " + dst); }
                 else { QFile::remove(dst); emit logLine("✗ " + err); }
             }
         }
         emit progressPct(100, pt::tr("Завершено", "Completed"));
-        emit finishedJob(lastOut_);
     }
 };
 
@@ -257,13 +362,17 @@ class VideoStudio : public QWidget {
     QListWidget *streamList_ = nullptr;
     QProgressBar *progBar_ = nullptr;
     QPlainTextEdit *logBox_ = nullptr;
+    QPushButton *addBtn_ = nullptr, *clearBtn_ = nullptr;
     QPushButton *runBtn_ = nullptr, *cancelBtn_ = nullptr, *revealBtn_ = nullptr, *lookBtn_ = nullptr;
 
     void loadFiles(const QStringList &paths) {
-        for (const QString &p : paths) {
-            if (QFileInfo(p).isFile() && !files_.contains(p)) {
+        if (worker_) return;
+        for (const QString &raw : paths) {
+            const QFileInfo fi(raw);
+            const QString p = fi.absoluteFilePath();
+            if (fi.isFile() && !files_.contains(p)) {
                 files_ << p;
-                fileList_->addItem(QFileInfo(p).fileName());
+                fileList_->addItem(fi.fileName());
                 fileList_->item(fileList_->count() - 1)->setData(Qt::UserRole, p);
             }
         }
@@ -275,14 +384,17 @@ class VideoStudio : public QWidget {
         auto *it = fileList_->currentItem();
         if (!it) return;
         const QString path = it->data(Qt::UserRole).toString();
-        curInfo_ = probeMedia(path);
+        curInfo_ = probeMedia(path, true);
         metaTitle_->setText(QFileInfo(path).fileName());
-        if (!curInfo_.thumb.isNull()) thumbLbl_->setPixmap(curInfo_.thumb.scaled(160, 90, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-        else thumbLbl_->setPixmap(QIcon::fromTheme("video-x-generic").pixmap(48, 48));
+        if (!curInfo_.thumb.isNull())
+            thumbLbl_->setPixmap(QPixmap::fromImage(curInfo_.thumb).scaled(160, 90, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        else
+            thumbLbl_->setPixmap(QIcon::fromTheme("video-x-generic").pixmap(48, 48));
         metaDetails_->setText(QString("%1×%2 · %3 · %4 · %5 · %6  |  Audio: %7 · Subs: %8")
-                                  .arg(curInfo_.width).arg(curInfo_.height).arg(curInfo_.vcodec, curInfo_.fps,
-                                       fmtDuration(curInfo_.duration), pt::formatBytes(curInfo_.size))
-                                  .arg(curInfo_.audio.size()).arg(curInfo_.subs.size()));
+                                  .arg(QString::number(curInfo_.width), QString::number(curInfo_.height),
+                                       curInfo_.vcodec, curInfo_.fps, fmtDuration(curInfo_.duration),
+                                       pt::formatBytes(curInfo_.size),
+                                       QString::number(curInfo_.audio.size()), QString::number(curInfo_.subs.size())));
         if (curInfo_.duration > 0) {
             startSpin_->setMaximum(qMax(0.0, curInfo_.duration - 0.5));
             lenSpin_->setMaximum(qMax(1.0, curInfo_.duration));
@@ -290,7 +402,7 @@ class VideoStudio : public QWidget {
         streamList_->clear();
         for (const auto &s : curInfo_.audio) {
             auto *si = new QListWidgetItem(QIcon::fromTheme("audio-x-generic"),
-                QString("[Audio #%1] %2  %3  %4").arg(s.index).arg(s.codec.toUpper(), s.lang, s.title));
+                QString("[Audio #%1] %2  %3  %4").arg(QString::number(s.index), s.codec.toUpper(), s.lang, s.title));
             si->setCheckState(Qt::Checked);
             si->setData(Qt::UserRole, s.index);
             si->setData(Qt::UserRole + 1, "audio");
@@ -298,7 +410,7 @@ class VideoStudio : public QWidget {
         }
         for (const auto &s : curInfo_.subs) {
             auto *si = new QListWidgetItem(QIcon::fromTheme("text-x-generic"),
-                QString("[Subtitle #%1] %2  %3  %4").arg(s.index).arg(s.codec.toUpper(), s.lang, s.title));
+                QString("[Subtitle #%1] %2  %3  %4").arg(QString::number(s.index), s.codec.toUpper(), s.lang, s.title));
             si->setCheckState(Qt::Checked);
             si->setData(Qt::UserRole, s.index);
             si->setData(Qt::UserRole + 1, "subs");
@@ -328,15 +440,18 @@ class VideoStudio : public QWidget {
             j.mode = "compress";
             j.targetMB = targetMbSpin_->value();
         } else if (tab == 3) {
-            QList<int> aud, sub;
+            j.mode = "streams";
             for (int i = 0; i < streamList_->count(); ++i) {
                 auto *it = streamList_->item(i);
                 if (it->checkState() != Qt::Checked) continue;
-                if (it->data(Qt::UserRole + 1).toString() == "audio") aud << it->data(Qt::UserRole).toInt();
-                else sub << it->data(Qt::UserRole).toInt();
+                if (it->data(Qt::UserRole + 1).toString() == "audio") j.selectedAudio << it->data(Qt::UserRole).toInt();
+                else j.selectedSubs << it->data(Qt::UserRole).toInt();
             }
-            j.mode = !aud.isEmpty() ? "audio" : "subs";
-            j.selectedStreams = !aud.isEmpty() ? aud : sub;
+            if (j.selectedAudio.isEmpty() && j.selectedSubs.isEmpty()) {
+                logBox_->appendPlainText(pt::tr("⚠ Позначте хоча б одну аудіо- або субтитр-доріжку.", "⚠ Check at least one audio or subtitle stream."));
+                return;
+            }
+            j.extractAllInBatch = (files_.size() > 1);
         } else {
             j.mode = "contact";
             j.gridN = gridSpin_->value();
@@ -345,6 +460,8 @@ class VideoStudio : public QWidget {
         progBar_->setValue(0);
         progBar_->setFormat(pt::tr("Запуск FFmpeg…", "Starting FFmpeg…"));
         runBtn_->setEnabled(false);
+        addBtn_->setEnabled(false);
+        clearBtn_->setEnabled(false);
         cancelBtn_->setEnabled(true);
         revealBtn_->setEnabled(false);
         lookBtn_->setEnabled(false);
@@ -355,12 +472,16 @@ class VideoStudio : public QWidget {
         connect(worker_, &VideoWorker::progressPct, this, [this](int pct, const QString &txt) {
             progBar_->setValue(pct); progBar_->setFormat(txt);
         });
-        connect(worker_, &VideoWorker::finishedJob, this, [this](const QString &out) {
-            lastOut_ = out;
+        // Connect cleanup strictly to QThread::finished so deleteLater never races with run() unwinding
+        connect(worker_, &QThread::finished, this, [this] {
+            if (!worker_) return;
+            lastOut_ = worker_->lastOut;
             runBtn_->setEnabled(true);
+            addBtn_->setEnabled(true);
+            clearBtn_->setEnabled(true);
             cancelBtn_->setEnabled(false);
-            revealBtn_->setEnabled(!out.isEmpty());
-            lookBtn_->setEnabled(!out.isEmpty());
+            revealBtn_->setEnabled(!lastOut_.isEmpty());
+            lookBtn_->setEnabled(!lastOut_.isEmpty());
             worker_->deleteLater();
             worker_ = nullptr;
         });
@@ -368,7 +489,7 @@ class VideoStudio : public QWidget {
     }
 
 public:
-    VideoStudio(const QStringList &initialFiles, int initialTab) {
+    VideoStudio(const QStringList &initialFiles, int initialTab, bool preferCut) {
         setProperty("ptRoot", true);
         setAcceptDrops(true);
         setWindowTitle(pt::tr("Відеостудія (NVENC / FFmpeg) · KDE PowerToys", "Video Studio (NVENC / FFmpeg) · KDE PowerToys"));
@@ -379,14 +500,14 @@ public:
         root->setContentsMargins(16, 14, 16, 12);
         root->setSpacing(12);
 
-        auto *addBtn = new QPushButton(QIcon::fromTheme("document-open"), pt::tr("Додати відео…", "Add Video…"));
-        auto *clearBtn = new QPushButton(QIcon::fromTheme("edit-clear"), pt::tr("Очистити", "Clear"));
+        addBtn_ = new QPushButton(QIcon::fromTheme("document-open"), pt::tr("Додати відео…", "Add Video…"));
+        clearBtn_ = new QPushButton(QIcon::fromTheme("edit-clear"), pt::tr("Очистити", "Clear"));
         root->addWidget(pt::makeHeader(
             "video-x-generic",
             pt::tr("Відеостудія (NVENC / FFmpeg)", "Video Studio (NVENC / FFmpeg)"),
             pt::tr("Апаратне перекодування NVENC, обрізання, GIF із палітрою, стиснення до розміру, витягування доріжок і аркуші кадрів",
                    "Hardware NVENC transcoding, lossless trim, palette GIFs, target-size compression, audio/subtitle extraction & contact sheets"),
-            {addBtn, clearBtn}));
+            {addBtn_, clearBtn_}));
 
         mainStack_ = new QStackedWidget;
         auto *drop = new pt::DropArea(
@@ -403,7 +524,6 @@ public:
         wl->setContentsMargins(0, 0, 0, 0);
         wl->setSpacing(10);
 
-        // Media info card + queue
         auto *infoCard = pt::makeCard();
         auto *il = new QHBoxLayout(infoCard);
         il->setContentsMargins(12, 10, 12, 10);
@@ -413,7 +533,7 @@ public:
         thumbLbl_->setAlignment(Qt::AlignCenter);
         thumbLbl_->setProperty("ptSubtleCard", true);
         auto *metaCol = new QVBoxLayout;
-        metaTitle_ = new QLabel; QFont mf = metaTitle_->font(); mf.setBold(true); mf.setPointSize(mf.pointSize() + 1); metaTitle_->setFont(mf);
+        metaTitle_ = new QLabel; metaTitle_->setProperty("ptSection", true);
         metaDetails_ = new QLabel; metaDetails_->setProperty("ptMuted", true); metaDetails_->setWordWrap(true);
         metaCol->addWidget(metaTitle_);
         metaCol->addWidget(metaDetails_);
@@ -426,7 +546,6 @@ public:
         il->addWidget(fileList_);
         wl->addWidget(infoCard);
 
-        // Tool Tabs
         tabs_ = new QTabWidget;
 
         // Tab 0: Transcode
@@ -473,7 +592,7 @@ public:
         auto *modeRow = new QHBoxLayout;
         cutRadio_ = new QRadioButton(pt::tr("Швидке обрізання (без втрат)", "Lossless Trim (MP4/MKV)"));
         gifRadio_ = new QRadioButton(pt::tr("Високоякісний GIF (2-pass palette)", "High-Quality Palette GIF"));
-        gifRadio_->setChecked(true);
+        if (preferCut) cutRadio_->setChecked(true); else gifRadio_->setChecked(true);
         modeRow->addWidget(cutRadio_); modeRow->addWidget(gifRadio_); modeRow->addStretch();
         startSpin_ = new QDoubleSpinBox; startSpin_->setRange(0, 86400); startSpin_->setSuffix(" s");
         lenSpin_ = new QDoubleSpinBox; lenSpin_->setRange(0.5, 3600); lenSpin_->setValue(6.0); lenSpin_->setSuffix(" s");
@@ -526,7 +645,6 @@ public:
         tabs_->setCurrentIndex(qBound(0, initialTab, tabs_->count() - 1));
         wl->addWidget(tabs_, 1);
 
-        // Progress + Log
         progBar_ = new QProgressBar;
         progBar_->setRange(0, 100);
         progBar_->setValue(0);
@@ -541,7 +659,6 @@ public:
         mainStack_->addWidget(work);
         root->addWidget(mainStack_, 1);
 
-        // Footer
         auto *footer = new QHBoxLayout;
         revealBtn_ = new QPushButton(QIcon::fromTheme("folder-open"), pt::tr("Показати в Dolphin", "Reveal Output"));
         revealBtn_->setEnabled(false);
@@ -558,10 +675,11 @@ public:
         footer->addWidget(runBtn_);
         root->addLayout(footer);
 
-        connect(addBtn, &QPushButton::clicked, this, [this] {
+        connect(addBtn_, &QPushButton::clicked, this, [this] {
             loadFiles(QFileDialog::getOpenFileNames(this, pt::tr("Вибрати відео", "Select Videos")));
         });
-        connect(clearBtn, &QPushButton::clicked, this, [this] {
+        connect(clearBtn_, &QPushButton::clicked, this, [this] {
+            if (worker_) return;
             files_.clear(); fileList_->clear(); mainStack_->setCurrentIndex(0);
         });
         connect(fileList_, &QListWidget::currentRowChanged, this, [this] { inspectSelected(); });
@@ -575,7 +693,24 @@ public:
         loadFiles(initialFiles);
     }
 
+    ~VideoStudio() override {
+        if (worker_) {
+            worker_->disconnect(this);
+            worker_->requestInterruption();
+            worker_->wait(5000);
+            delete worker_;
+            worker_ = nullptr;
+        }
+    }
+
 protected:
+    void closeEvent(QCloseEvent *e) override {
+        if (worker_) {
+            worker_->requestInterruption();
+            worker_->wait(5000);
+        }
+        QWidget::closeEvent(e);
+    }
     void dragEnterEvent(QDragEnterEvent *e) override { if (e->mimeData()->hasUrls()) e->acceptProposedAction(); }
     void dropEvent(QDropEvent *e) override {
         QStringList ps;
@@ -594,17 +729,31 @@ int main(int argc, char **argv) {
     pt::applyModernStyle(app);
 
     int tab = 0;
+    bool preferCut = false;
+    bool endOpts = false;
     QStringList files;
     for (int i = 1; i < argc; ++i) {
         const QString a = QString::fromLocal8Bit(argv[i]);
-        if (a == "--gif" || a == "--cut") tab = 1;
-        else if (a == "--compress") tab = 2;
-        else if (a == "--audio" || a == "--subs") tab = 3;
-        else if (a == "--contact") tab = 4;
-        else if (!a.startsWith("--")) files << a;
+        if (!endOpts && a == "--") { endOpts = true; continue; }
+        if (!endOpts && a == "--action" && i + 1 < argc) {
+            const QString act = QString::fromLocal8Bit(argv[++i]).toLower();
+            if (act == "nvenc" || act == "transcode") tab = 0;
+            else if (act == "gif") { tab = 1; preferCut = false; }
+            else if (act == "cut" || act == "trim") { tab = 1; preferCut = true; }
+            else if (act == "small" || act == "compress") tab = 2;
+            else if (act == "audio" || act == "subs") tab = 3;
+            else if (act == "sheet" || act == "contact") tab = 4;
+            continue;
+        }
+        if (!endOpts && a == "--gif") { tab = 1; preferCut = false; }
+        else if (!endOpts && a == "--cut") { tab = 1; preferCut = true; }
+        else if (!endOpts && a == "--compress") tab = 2;
+        else if (!endOpts && (a == "--audio" || a == "--subs")) tab = 3;
+        else if (!endOpts && a == "--contact") tab = 4;
+        else if (endOpts || !a.startsWith("--")) files << a;
     }
 
-    VideoStudio w(files, tab);
+    VideoStudio w(files, tab, preferCut);
     w.show();
     return app.exec();
 }

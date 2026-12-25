@@ -1,5 +1,6 @@
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(KF6Archive REQUIRED)
 add_executable(pt-archive main.cpp)
-target_link_libraries(pt-archive PRIVATE Qt6::Widgets)
+target_link_libraries(pt-archive PRIVATE Qt6::Widgets KF6::Archive)
 install(TARGETS pt-archive DESTINATION bin)
 install(PROGRAMS pt-archive.desktop DESTINATION share/kio/servicemenus)

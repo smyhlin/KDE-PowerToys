@@ -33,9 +33,9 @@ done
 if (( ${#missing[@]} > 0 )); then
     echo "Missing tools: ${missing[*]}" >&2
     if command -v pacman >/dev/null 2>&1; then
-        echo "Arch hint: sudo pacman -S --needed cmake ninja gcc rsync qt6-base qt6-multimedia qt6-quick3d layer-shell-qt kglobalaccel kdbusaddons kstatusnotifieritem kwindowsystem karchive kio syntax-highlighting gstreamer gst-plugins-base gst-plugins-good wl-clipboard spectacle tesseract tesseract-data-ukr tesseract-data-eng ffmpeg libarchive qrencode poppler desktop-file-utils" >&2
+        echo "Arch hint: sudo pacman -S --needed cmake ninja gcc pkgconf rsync qt6-base qt6-tools qt6-multimedia qt6-quick3d layer-shell-qt kglobalaccel kdbusaddons kstatusnotifieritem kwindowsystem karchive kio kde-cli-tools syntax-highlighting gstreamer gst-plugins-base gst-plugins-good gst-plugin-pipewire wl-clipboard libnotify spectacle tesseract tesseract-data-ukr tesseract-data-eng ffmpeg libarchive qrencode poppler desktop-file-utils" >&2
     elif command -v dnf >/dev/null 2>&1; then
-        echo "Fedora hint: sudo dnf install cmake ninja-build gcc-c++ rsync qt6-qtbase-devel layer-shell-qt-devel kf6-kglobalaccel-devel kf6-kdbusaddons-devel kf6-kstatusnotifieritem-devel kf6-kwindowsystem-devel kf6-karchive-devel kf6-kio-devel kf6-syntax-highlighting-devel gstreamer1-plugins-base-devel wl-clipboard spectacle tesseract ffmpeg bsdtar qrencode poppler-utils desktop-file-utils" >&2
+        echo "Fedora hint: sudo dnf install cmake ninja-build gcc-c++ pkgconf-pkg-config rsync qt6-qtbase-devel qt6-qttools layer-shell-qt-devel kf6-kglobalaccel-devel kf6-kdbusaddons-devel kf6-kstatusnotifieritem-devel kf6-kwindowsystem-devel kf6-karchive-devel kf6-kio-devel kde-cli-tools kf6-syntax-highlighting-devel gstreamer1-plugins-base-devel pipewire-gstreamer wl-clipboard libnotify spectacle tesseract ffmpeg bsdtar qrencode poppler-utils desktop-file-utils" >&2
     fi
     exit 1
 fi

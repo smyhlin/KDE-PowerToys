@@ -34,10 +34,34 @@ fi
 
 echo "==> Installing prebuilt KDE PowerToys into $PREFIX ..."
 mkdir -p "$PREFIX"
+
+# Stop helper daemons cleanly before swapping binaries
+[[ -x "$PREFIX/bin/pt-shelf" ]] && "$PREFIX/bin/pt-shelf" --stop-watch >/dev/null 2>&1 || true
+[[ -x "$PREFIX/bin/pt-paste" ]] && "$PREFIX/bin/pt-paste" --quit >/dev/null 2>&1 || true
+pkill -u "$(id -u)" -f 'pt-search --runner' >/dev/null 2>&1 || true
+
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+cp -a "$PAYLOAD/." "$stage/"
+
+# Preserve disabled Dolphin servicemenus from user config
+if command -v kreadconfig6 >/dev/null 2>&1; then
+    for entry in "$stage"/share/kio/servicemenus/pt-*.desktop; do
+        [[ -e "$entry" ]] || continue
+        id=${entry##*/pt-}
+        if [[ $(kreadconfig6 --file KDEPowerToys/kde-powertoys.conf --group "${id%.desktop}" --key enabled --default true) == false ]]; then
+            mv "$entry" "$entry.disabled"
+            rm -f "$PREFIX/share/kio/servicemenus/pt-$id"
+        else
+            rm -f "$PREFIX/share/kio/servicemenus/pt-$id.disabled"
+        fi
+    done
+fi
+
 if command -v rsync >/dev/null 2>&1; then
-    rsync -a --delay-updates "$PAYLOAD/" "$PREFIX/"
+    rsync -a --delay-updates "$stage/" "$PREFIX/"
 else
-    cp -a "$PAYLOAD/." "$PREFIX/"
+    cp -a "$stage/." "$PREFIX/"
 fi
 
 # Ensure absolute Exec path for D-Bus KRunner activation

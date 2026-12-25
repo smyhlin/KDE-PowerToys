@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.3.2] - 2026-12-25
+
+### Added
+- **Universal Drag Shelf (`pt-shelf`) Dragged Text, URL & Browser Image Support:** Shaking the cursor while dragging selected text, URLs, or web images now triggers the shelf just like local files, stages text snippets/URLs/images into clean drop cards with full preview, and supports smart drag-out back into browsers, editors, or file managers.
+
+### Fixed — Deep Full-Codebase Audit & Hardening (All 22 Source Files & Packaging)
+- **Crash, Memory & Thread Safety (P0):**
+  - **Live Screen Crop (`pt-live`):** Fixed per-frame GStreamer use-after-free by keeping the `GstSample` reference alive inside the `QImage` deleter until `gst_video_frame_unmap()` finishes; wired pinned crop close to stop PipeWire/Portal cleanly and quit; added null-screen and zero-crop guards.
+  - **Control Panel (`kde-powertoys`):** Fixed `KStatusNotifierItem` destructor use-after-free by heap-allocating the tray `QMenu` once and cleaning child submenus on UI rebuild; fixed `powertoys-panel.service` boot race (`After=plasma-workspace.target`) that caused `wl_display` `SIGABRT`; added `QMutex` + cached locale resolution to `theme_i18n.h` and live Plasma palette reload for `Auto` theme.
+  - **Universal Drag Shelf (`pt-shelf`):** Eliminated off-thread `QPixmap` creation (moved thumbnail decoding to `QImage` on worker threads), joined `QFutureWatcher`s in `~Shelf()`, and switched D-Bus registration to `Q_SCRIPTABLE` + `ExportScriptableSlots` (eliminating `QPixmap grab()` journal spam and blocking D-Bus `deleteLater()`).
+  - **Ark Drag & Drop Hook (`libpt-ark-dnd.so`):** Removed nonexistent `Ark::Part::isBusy()` checks, tracked completion via `ready()` with `QPointer` guards, stopped freezing password prompts (`ExcludeUserInputEvents`), never attached partial files on timeout, and cleaned temp dirs on `aboutToQuit`.
+  - **Spatial Window Layouts (`pt-layouts`):** Fixed use-after-free by passing `LayoutProfile` by value into `restoreProfile()`, guarded KWin script re-entrancy, fixed swapped `setMaximize(vertical, horizontal)` bit order, polled only launched PIDs (eliminating 6-second freezes), fixed Flatpak `@@u %u @@` desktop launchers, and switched to `ExportScriptableSlots`.
+  - **Video & Image Studios (`pt-video`, `pt-images`):** Fixed `QThread` teardown races (connected `deleteLater` to `&QThread::finished`, clean shutdown on close), moved Image Studio batch work off the UI thread with Cancel support, fixed Dolphin servicemenu flags (`--action nvenc|audio|subs|gif|small|sheet`, `--png`/`--webp`/`--avif`/`--jpg`/`--clean`), added NVENC probe with CPU fallback, true 2-pass GIF palette & target-size compression, and real PNG metadata stripping.
+- **Security & Data Integrity (P0/P1):**
+  - **Universal File Hub (`pt-files`):** Replaced full-file RAM buffering in the LAN HTTP server with 64 KB chunked streaming (`bytesWritten` backpressure, zero OOM on multi-GB files), added full HTTP header buffering + `HEAD` support, closed one-time shares atomically, RFC 6266 UTF-8 headers, and fixed duplicate scanner `(st_dev, st_ino)` deduplication and trash fallback.
+  - **Nested Archive Explorer (`pt-archive`):** Blocked symlinks, hardlinks, FIFOs, and device nodes BEFORE extraction via `bsdtar -tvf`; passed repack file lists NUL-delimited via `--null -T -` to prevent `-flag`/`@archive` injection; added proper OCF-compliant `KZip` repacking for `.epub`; tracked unsaved inline edits and safe atomic `.bak` backups.
+  - **EPUB Book Studio (`pt-books`):** Fixed EPUB OCF compliance (`KZip::NoExtraField` + `NoCompression` on `mimetype`), atomic sibling temp-file rewrite, namespace-aware OPF parsing, adding missing `<dc:*>` tags and covers to coverless books, and Dolphin `--extract`/`--replace`/`--edit` flags.
+  - **File & GPU Locksmith (`pt-locksmith`):** Fixed broken `/proc/<pid>/maps` reading (pseudo-files report `st_size == 0` so `atEnd()` returned true immediately), added `/proc/<pid>/exe` + `/dev/dri/card*` + graphics VRAM aggregation, protected critical Plasma/Wayland session processes from `Terminate All`, copied entries by value + paused auto-refresh across confirmation dialogs, verified `/proc/<pid>/comm` before `kill()`, and enabled true headless `--cli` (`QCoreApplication`).
+- **Plasma 6 Patches, Utilities & Packaging (P1):**
+  - **Plasma 6 Patches (`pt-patches`):** Fixed `tame_baloo` writing to Plasma 6's real `[General]` section in `baloofilerc` (verified with `balooctl6`), fixed `wayland_no_midpaste` writing Plasma 6 Klipper's `SaveSelection=false`, hardened `ark_dnd` wrapper shell escaping, and fixed section-aware GTK 3/4 `settings.ini` parsing.
+  - **Smart Text & Layout (`pt-typos`) & Color Picker (`pt-color`):** Fixed Wayland `wl-copy`/`wl-paste` MIME mismatch (omitting forced `--type`), fixed `cleanUrl()` corrupting percent-encoded `%26`/`%3D` query values and Wikipedia balanced parentheses, fixed `looksLikeMistypedLayout()` false positives on contractions/filenames, added XDG Portal `Screenshot.PickColor` fallback, and fixed KMU 2010 mid-word uppercase transliteration.
+  - **PowerRename (`pt-rename`):** Fixed `"EPUB: Author - Title"` preset doubling filenames (`^.*$`), made token expansion single-pass with regex backslash escaping, added `(st_dev, st_ino)` case-insensitive FS detection and depth-first nested folder/child rename ordering.
+  - **Quick Look (`pt-look`), Content Search (`pt-search`), Dolphin Hooks (`libpt-dolphin-hooks.so`), Smart Clipboard (`pt-paste`), Ghost (`pt-ghost`):** Fixed Qt6 video/audio teardown, FTS5 WAL concurrency + EPUB decompression budget + async background reindexing, Wayland cursor/hover positioning and `ffprobe` respawn guards, clipboard deduplication & ephemeral temp caps, and unique D-Bus bridge paths.
+  - **CMake, Deploy & Packaging:** Installed `powertoys-panel.service` to `lib/systemd/user` for `/usr` prefixes, fixed executable permissions on `pt-rename.desktop` and `pt-locksmith.desktop`, added missing runtime deps (`gst-plugin-pipewire`, `libnotify`, `kde-cli-tools`, `qt6-tools`), and hardened `deploy.sh` & `install-prebuilt.sh`.
+
 ## [0.3.1] - 2026-12-25
 
 ### Fixed
