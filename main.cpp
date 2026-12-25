@@ -333,13 +333,28 @@ class Panel : public QWidget {
 
     void background(const QString &id, bool on) {
         if (std::ranges::any_of(fileTools, [&](const Tool &tool) { return tool.id == id; })) {
-            const auto root = QDir(QCoreApplication::applicationDirPath())
-                                  .absoluteFilePath("../share/kio/servicemenus/pt-" + id + ".desktop");
-            const auto hidden = root + ".disabled";
-            if (QFile::exists(root) && QFile::exists(hidden)) QFile::remove(hidden);
-            const auto source = on ? hidden : root;
-            if (QFile::exists(source) && !QFile::rename(source, on ? root : hidden))
-                report(pt::tr("Не вдалося змінити меню Dolphin: ", "Failed to update Dolphin menu: ") + id, true);
+            const auto installed = QDir(QCoreApplication::applicationDirPath())
+                                       .absoluteFilePath("../share/kio/servicemenus/pt-" + id + ".desktop");
+            const auto userDir = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/kio/servicemenus";
+            const auto userFile = userDir + "/pt-" + id + ".desktop";
+            if (QFileInfo(QFileInfo(installed).absolutePath()).isWritable()) {
+                const auto hidden = installed + ".disabled";
+                if (QFile::exists(installed) && QFile::exists(hidden)) QFile::remove(hidden);
+                const auto source = on ? hidden : installed;
+                if (QFile::exists(source) && !QFile::rename(source, on ? installed : hidden))
+                    report(pt::tr("Не вдалося змінити меню Dolphin: ", "Failed to update Dolphin menu: ") + id, true);
+            } else {
+                // System-wide (/usr) install: override visibility cleanly in ~/.local/share/kio/servicemenus
+                if (on) {
+                    QFile::remove(userFile);
+                } else {
+                    QDir().mkpath(userDir);
+                    QFile f(userFile);
+                    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                        f.write("[Desktop Entry]\nType=Service\nHidden=true\n");
+                    }
+                }
+            }
         }
         if (id == "paste") launch(id, {on ? "--background" : "--quit"});
         if (id == "shelf") launch(id, {on ? "--watch" : "--stop-watch"});

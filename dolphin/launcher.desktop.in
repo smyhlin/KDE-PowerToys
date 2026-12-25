@@ -2,6 +2,6 @@
 Type=Application
 Name=@title@ (PowerToys)
 Icon=@app@
-Exec="@CMAKE_INSTALL_PREFIX@/bin/pt-dolphin" --@app@ %U
+Exec=pt-dolphin --@app@ %U
 Terminal=false
 Categories=Utility;Qt;KDE;

@@ -1,0 +1,59 @@
+pkgname=kde-powertoys
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Native Qt6 / KDE Frameworks 6 PowerToys suite and Plasma 6 Wayland system patches'
+arch=('x86_64')
+url='https://github.com/smyhlin/KDE-PowerToys'
+license=('MIT')
+depends=(
+  'qt6-base'
+  'layer-shell-qt'
+  'kglobalaccel'
+  'kdbusaddons'
+  'kstatusnotifieritem'
+  'kwindowsystem'
+  'karchive'
+  'kio'
+  'gstreamer'
+  'gst-plugins-base'
+  'gst-plugins-good'
+  'wl-clipboard'
+  'spectacle'
+  'tesseract'
+  'ffmpeg'
+  'libarchive'
+  'qrencode'
+  'python'
+  'python-pyqt6'
+  'pyside6'
+  'python-pillow'
+  'python-lxml'
+  'python-pygments'
+)
+optdepends=(
+  'tesseract-data-eng: English OCR language pack'
+  'tesseract-data-ukr: Ukrainian OCR language pack'
+  'qt6-multimedia: Quick Look video preview'
+  'qt6-quick3d: Quick Look 3D model preview'
+  'ark: Ark Universal Drag & Drop hook and nested archive editing'
+  'dolphin: Dolphin smart right-click menus and opt-in hooks'
+  'gwenview: Gwenview OCR hook'
+  'telegram-desktop: Telegram document sending actions'
+  'btop: Monitoring workspace layout preset'
+  'nvtop: Monitoring workspace layout preset'
+)
+makedepends=('cmake' 'ninja' 'gcc' 'pkgconf')
+install='kde-powertoys.install'
+
+build() {
+  cmake -S "${srcdir}/src" -B "${srcdir}/build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DLOCAL_AUTODEPLOY=OFF
+  cmake --build "${srcdir}/build"
+}
+
+package() {
+  DESTDIR="${pkgdir}" cmake --install "${srcdir}/build"
+  install -Dm644 "${srcdir}/src/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

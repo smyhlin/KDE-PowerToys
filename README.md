@@ -10,6 +10,9 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/smyhlin/KDE-PowerToys/releases/latest">
+    <img alt="Latest Release" src="https://img.shields.io/github/v/release/smyhlin/KDE-PowerToys?color=2ecc71&label=Release" />
+  </a>
   <a href="https://github.com/smyhlin/KDE-PowerToys/actions/workflows/ci.yml">
     <img alt="CI" src="https://github.com/smyhlin/KDE-PowerToys/actions/workflows/ci.yml/badge.svg" />
   </a>
@@ -68,11 +71,35 @@
 
 ## Quick Start
 
-### 1. Install dependencies
+### Option A — Download Prebuilt Release (Recommended · No Compiling)
 
-<details open>
-<summary><strong>Arch Linux / EndeavourOS / CachyOS</strong></summary>
+Download the latest artifact from **[GitHub Releases](https://github.com/smyhlin/KDE-PowerToys/releases/latest)**:
 
+**Arch Linux / EndeavourOS / CachyOS (native package — pulls dependencies automatically):**
+```bash
+sudo pacman -U kde-powertoys-*-x86_64.pkg.tar.zst
+systemctl --user daemon-reload
+systemctl --user enable --now powertoys-panel.service
+pt-patches --apply-recommended   # optional: Ark Drag & Drop + recommended Plasma 6 tweaks
+```
+
+**Arch Linux or Fedora KDE (user-scoped `~/.local`, no `sudo`, no compiler):**
+```bash
+tar -xzf kde-powertoys-*-x86_64.tar.gz
+cd kde-powertoys-*
+./install-prebuilt.sh
+```
+
+> **Tip:** Pass `--no-patches` to `./install-prebuilt.sh` if you prefer to review and toggle Plasma 6 system tweaks manually from the **Patches & Tweaks** tab. Make sure `~/.local/bin` is in your `PATH`.
+
+Click the **KDE PowerToys** icon in your Plasma system tray anytime to open the control center, toggle modules, customize shortcuts, or switch theme/language.
+
+### Option B — Build from Source
+
+<details>
+<summary><strong>1. Install build &amp; runtime dependencies (Arch / Fedora)</strong></summary>
+
+**Arch Linux / EndeavourOS / CachyOS:**
 ```bash
 sudo pacman -S --needed \
   cmake ninja gcc rsync desktop-file-utils \
@@ -84,11 +111,7 @@ sudo pacman -S --needed \
   python-pyqt6 pyside6 python-pillow python-lxml python-pygments
 ```
 
-</details>
-
-<details>
-<summary><strong>Fedora KDE</strong></summary>
-
+**Fedora KDE:**
 ```bash
 sudo dnf install \
   cmake ninja-build gcc-c++ rsync desktop-file-utils \
@@ -101,7 +124,8 @@ sudo dnf install \
 
 </details>
 
-### 2. Build, install & start automatically
+<details>
+<summary><strong>2. Clone &amp; run <code>./install.sh</code></strong></summary>
 
 ```bash
 git clone https://github.com/smyhlin/KDE-PowerToys.git
@@ -109,11 +133,7 @@ cd KDE-PowerToys
 ./install.sh
 ```
 
-> **Tip:** `./install.sh` installs strictly into `~/.local`, sets up `powertoys-panel.service` (`systemd --user`) so it starts automatically on login, and applies the recommended Plasma 6 patches (including Ark Drag & Drop).
-> Want to review patches manually first? Run `./install.sh --no-patches`.
-> Make sure `~/.local/bin` is in your `PATH`.
-
-Click the **KDE PowerToys** icon in your Plasma system tray anytime to open the control center, toggle modules, customize shortcuts, or switch theme/language.
+</details>
 
 ---
 

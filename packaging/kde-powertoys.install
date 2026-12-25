@@ -1,0 +1,26 @@
+post_install() {
+  cat <<'MSG'
+==> KDE PowerToys installed!
+    Enable autostart and launch the tray panel for your user:
+      systemctl --user daemon-reload
+      systemctl --user enable --now powertoys-panel.service
+    Optional: apply recommended Plasma 6 patches (Ark Drag & Drop, Klipper, etc.):
+      pt-patches --apply-recommended
+MSG
+}
+
+post_upgrade() {
+  cat <<'MSG'
+==> KDE PowerToys upgraded! Restart the user panel if running:
+      systemctl --user daemon-reload
+      systemctl --user try-restart powertoys-panel.service
+MSG
+}
+
+pre_remove() {
+  cat <<'MSG'
+==> Tip: disable the user service and revert any user tweaks before removing:
+      pt-patches --reset-all
+      systemctl --user disable --now powertoys-panel.service
+MSG
+}

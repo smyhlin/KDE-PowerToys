@@ -9,24 +9,24 @@ Icon=application-epub+zip
 
 [Desktop Action extract]
 Name=Витягти обкладинку…
-Exec="@CMAKE_INSTALL_PREFIX@/bin/pt-books" --extract %f
+Exec=pt-books --extract %f
 
 [Desktop Action replace]
 Name=Замінити обкладинку…
-Exec="@CMAKE_INSTALL_PREFIX@/bin/pt-books" --replace %f
+Exec=pt-books --replace %f
 
 [Desktop Action edit]
 Name=Редагувати метадані…
-Exec="@CMAKE_INSTALL_PREFIX@/bin/pt-books" --edit %f
+Exec=pt-books --edit %f
 
 [Desktop Action validate]
 Name=Перевірити структуру
-Exec="@CMAKE_INSTALL_PREFIX@/bin/pt-books" --validate %f
+Exec=pt-books --validate %f
 
 [Desktop Action audit]
 Name=Перевірити український текст
-Exec="@CMAKE_INSTALL_PREFIX@/bin/pt-books" --audit %f
+Exec=pt-books --audit %f
 
 [Desktop Action translate]
 Name=Передати на локальний переклад…
-Exec="@CMAKE_INSTALL_PREFIX@/bin/pt-books" --translate %f
+Exec=pt-books --translate %f

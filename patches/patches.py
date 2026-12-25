@@ -15,7 +15,10 @@ from PyQt6.QtWidgets import (
 )
 
 PREFIX = Path.home() / '.local'
-ARK_LIB = PREFIX / 'lib/pt-patches/libpt-ark-dnd.so'
+INSTALL_ROOT = Path(__file__).resolve().parent.parent
+ARK_LIB = (INSTALL_ROOT / 'lib/pt-patches/libpt-ark-dnd.so'
+           if (INSTALL_ROOT / 'lib/pt-patches/libpt-ark-dnd.so').is_file()
+           else PREFIX / 'lib/pt-patches/libpt-ark-dnd.so')
 ARK_BIN = PREFIX / 'bin/ark'
 ARK_DESKTOP = PREFIX / 'share/applications/org.kde.ark.desktop'
 SYS_ARK_DESKTOP = Path('/usr/share/applications/org.kde.ark.desktop')
@@ -294,7 +297,9 @@ def apply_ark_dnd(enable):
         script = (
             '#!/bin/sh\n'
             f'{MARKER}\n'
-            'LIB="$HOME/.local/lib/pt-patches/libpt-ark-dnd.so"\n'
+            f'LIB="{ARK_LIB}"\n'
+            'if [ ! -r "$LIB" ]; then LIB="$HOME/.local/lib/pt-patches/libpt-ark-dnd.so"; fi\n'
+            'if [ ! -r "$LIB" ]; then LIB="/usr/lib/pt-patches/libpt-ark-dnd.so"; fi\n'
             'if [ -r "$LIB" ]; then\n'
             '    export LD_PRELOAD="$LIB${LD_PRELOAD:+:$LD_PRELOAD}"\n'
             'fi\n'

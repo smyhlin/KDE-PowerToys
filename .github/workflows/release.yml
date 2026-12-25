@@ -1,0 +1,194 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-arch:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel cmake ninja git pkgconf fakeroot desktop-file-utils \
+            qt6-base layer-shell-qt kglobalaccel kdbusaddons \
+            kstatusnotifieritem kwindowsystem karchive kio \
+            gstreamer gst-plugins-base python
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Build native Arch Linux package (.pkg.tar.zst)
+        run: |
+          useradd -m builder
+          work=/tmp/archpkg
+          mkdir -p "$work/src"
+          cp -a . "$work/src/"
+          rm -rf "$work/src/.git" "$work/src/build"
+          cp packaging/PKGBUILD packaging/kde-powertoys.install "$work/"
+          sed -i "s/^pkgver=.*/pkgver=${{ steps.ver.outputs.ver }}/" "$work/PKGBUILD"
+          chown -R builder:builder "$work"
+          su - builder -c "cd '$work' && makepkg -ef --noconfirm --nodeps"
+          mkdir -p dist
+          cp "$work"/kde-powertoys-*.pkg.tar.zst dist/
+          ls -lh dist/
+
+      - name: Build user-scoped Arch prebuilt tarball (.tar.gz)
+        run: |
+          cmake -S . -B build-user -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_INSTALL_PREFIX=/opt/pt-stage \
+            -DLOCAL_AUTODEPLOY=OFF
+          cmake --build build-user --parallel
+          bundle="kde-powertoys-${{ steps.ver.outputs.ver }}-arch-x86_64"
+          mkdir -p "/tmp/$bundle/payload"
+          DESTDIR="/tmp/raw" cmake --install build-user
+          cp -a /tmp/raw/opt/pt-stage/. "/tmp/$bundle/payload/"
+          install -m755 packaging/install-prebuilt.sh "/tmp/$bundle/install-prebuilt.sh"
+          cp README.md LICENSE "/tmp/$bundle/"
+          tar -C /tmp -czf "dist/${bundle}.tar.gz" "$bundle"
+          ls -lh dist/
+
+      - name: Upload Arch artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-artifacts
+          path: dist/*
+
+  build-fedora:
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+    steps:
+      - name: Install build dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            cmake ninja-build gcc-c++ git pkgconf-pkg-config tar gzip \
+            qt6-qtbase-devel layer-shell-qt-devel \
+            kf6-kglobalaccel-devel kf6-kdbusaddons-devel \
+            kf6-kstatusnotifieritem-devel kf6-kwindowsystem-devel \
+            kf6-karchive-devel kf6-kio-devel \
+            gstreamer1-devel gstreamer1-plugins-base-devel
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Build user-scoped Fedora KDE prebuilt tarball (.tar.gz)
+        run: |
+          cmake -S . -B build-fedora -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_INSTALL_PREFIX=/opt/pt-stage \
+            -DLOCAL_AUTODEPLOY=OFF
+          cmake --build build-fedora --parallel
+          bundle="kde-powertoys-${{ steps.ver.outputs.ver }}-fedora-x86_64"
+          mkdir -p "/tmp/$bundle/payload" dist
+          DESTDIR="/tmp/raw" cmake --install build-fedora
+          cp -a /tmp/raw/opt/pt-stage/. "/tmp/$bundle/payload/"
+          install -m755 packaging/install-prebuilt.sh "/tmp/$bundle/install-prebuilt.sh"
+          cp README.md LICENSE "/tmp/$bundle/"
+          tar -C /tmp -czf "dist/${bundle}.tar.gz" "$bundle"
+          ls -lh dist/
+
+      - name: Upload Fedora artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fedora-artifacts
+          path: dist/*
+
+  publish-release:
+    needs: [build-arch, build-fedora]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          python3 - "$TAG" "$VER" <<'PY' > /tmp/release-notes.md
+          import sys, textwrap
+          tag, ver = sys.argv[1], sys.argv[2]
+          print(textwrap.dedent(f"""\
+          ## KDE PowerToys {tag}
+
+          Prebuilt binaries for **KDE Plasma 6 Wayland** — no compiling required.
+
+          ### Quick Install (No Compiling)
+
+          **Arch Linux / EndeavourOS / CachyOS (native package — recommended):**
+          ```bash
+          sudo pacman -U kde-powertoys-{ver}-1-x86_64.pkg.tar.zst
+          systemctl --user daemon-reload
+          systemctl --user enable --now powertoys-panel.service
+          pt-patches --apply-recommended   # optional: Ark Drag & Drop, Klipper, Spectacle, Dolphin, KWin
+          ```
+
+          **Arch Linux (user-scoped `~/.local`, no `sudo`):**
+          ```bash
+          tar -xzf kde-powertoys-{ver}-arch-x86_64.tar.gz
+          cd kde-powertoys-{ver}-arch-x86_64 && ./install-prebuilt.sh
+          ```
+
+          **Fedora KDE (user-scoped `~/.local`, no `sudo`):**
+          ```bash
+          tar -xzf kde-powertoys-{ver}-fedora-x86_64.tar.gz
+          cd kde-powertoys-{ver}-fedora-x86_64 && ./install-prebuilt.sh
+          ```
+
+          ### Highlights
+          - Native Qt6 / KDE Frameworks 6 control center with **Light / Dark / Auto** Breeze themes and live **English / Українська** localization
+          - Native `KStatusNotifierItem` tray icon with Wayland `xdg_activation_v1` focus handling
+          - 19 utilities across Screen & OCR, Universal Drag Shelf, Smart Clipboard, Quick Look, Dolphin/Gwenview hooks, KRunner full-text search, Dolphin Smart Right-Click, and KWin Spatial Layouts
+          - 8 reversible Plasma 6 System Patches & Tweaks including the version-independent **Ark Universal Drag & Drop** hook (KDE #408233)
+          """))
+          PY
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "${{ github.repository }}"
+            gh release edit "$TAG" --notes-file /tmp/release-notes.md --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "${{ github.repository }}" \
+              --title "KDE PowerToys ${TAG}" \
+              --notes-file /tmp/release-notes.md
+          fi
