@@ -43,10 +43,11 @@ optdepends=(
   'nvtop: Monitoring workspace layout preset'
 )
 makedepends=('cmake' 'ninja' 'gcc' 'pkgconf')
+options=('!debug')
 install='kde-powertoys.install'
 
 build() {
-  cmake -S "${srcdir}/src" -B "${srcdir}/build" -G Ninja \
+  cmake -S "${srcdir}/KDE-PowerToys" -B "${srcdir}/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DLOCAL_AUTODEPLOY=OFF
@@ -55,5 +56,5 @@ build() {
 
 package() {
   DESTDIR="${pkgdir}" cmake --install "${srcdir}/build"
-  install -Dm644 "${srcdir}/src/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "${srcdir}/KDE-PowerToys/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

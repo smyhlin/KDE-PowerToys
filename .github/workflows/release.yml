@@ -43,9 +43,9 @@ jobs:
         run: |
           useradd -m builder
           work=/tmp/archpkg
-          mkdir -p "$work/src"
-          cp -a . "$work/src/"
-          rm -rf "$work/src/.git" "$work/src/build"
+          mkdir -p "$work/src/KDE-PowerToys"
+          cp -a . "$work/src/KDE-PowerToys/"
+          rm -rf "$work/src/KDE-PowerToys/.git" "$work/src/KDE-PowerToys/build"
           cp packaging/PKGBUILD packaging/kde-powertoys.install "$work/"
           sed -i "s/^pkgver=.*/pkgver=${{ steps.ver.outputs.ver }}/" "$work/PKGBUILD"
           chown -R builder:builder "$work"
