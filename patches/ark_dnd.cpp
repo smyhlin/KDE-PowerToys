@@ -72,6 +72,27 @@ bool isEnabled() {
     return s.value("patches/ark_dnd", true).toBool();
 }
 
+// Synchronous QObject slot receiver for Ark::Part's string-based ready()/busy() signals.
+// Runs directly inside emit ready() so completed is guaranteed true before loop.exec() returns.
+class ArkExtractWaiter final : public QObject {
+    Q_OBJECT
+public:
+    QEventLoop *loop = nullptr;
+    QTimer *timeout = nullptr;
+    bool completed = false;
+    bool sawBusy = false;
+
+public slots:
+    void onReady() {
+        completed = true;
+        if (loop && loop->isRunning()) loop->quit();
+    }
+    void onBusy() {
+        sawBusy = true;
+        if (timeout && timeout->isActive()) timeout->start(30000);
+    }
+};
+
 void populateArkDragUrls(QPointer<QDrag> selfGuard, QPointer<QMimeData> data) {
     if (!data || data->hasUrls()) return;
     if (!data->hasFormat(QStringLiteral("application/x-kde-ark-dndextract-path"))) return;
@@ -88,39 +109,26 @@ void populateArkDragUrls(QPointer<QDrag> selfGuard, QPointer<QMimeData> data) {
     if (!dir->isValid()) return;
 
     QEventLoop loop;
-    bool completed = false;
-    bool sawBusy = false;
+    ArkExtractWaiter waiter;
+    waiter.loop = &loop;
+
     const QMetaObject *mo = target->metaObject();
     const bool hasReadySignal = (mo->indexOfSignal("ready()") >= 0);
     const bool hasBusySignal = (mo->indexOfSignal("busy()") >= 0);
 
     QMetaObject::Connection readyConn;
     QMetaObject::Connection busyConn;
-    QMetaObject::Connection destroyedConn;
-
     if (hasReadySignal) {
-        readyConn = QObject::connect(target, SIGNAL(ready()), &loop, SLOT(quit()));
+        readyConn = QObject::connect(target, SIGNAL(ready()), &waiter, SLOT(onReady()));
     }
-    // Use a helper QObject lambda receiver to track completion accurately
-    QObject receiver;
-    if (hasReadySignal) {
-        QObject::connect(target, SIGNAL(ready()), &receiver, SLOT(deleteLater()));
-        QObject::connect(&receiver, &QObject::destroyed, &loop, [&] {
-            completed = true;
-            loop.quit();
-        });
-    }
-    QObject busyTracker;
     if (hasBusySignal) {
-        QObject::connect(target, SIGNAL(busy()), &busyTracker, SLOT(deleteLater()));
-        QObject::connect(&busyTracker, &QObject::destroyed, &loop, [&] {
-            sawBusy = true;
-        });
+        busyConn = QObject::connect(target, SIGNAL(busy()), &waiter, SLOT(onBusy()));
     }
-    destroyedConn = QObject::connect(target, &QObject::destroyed, &loop, &QEventLoop::quit);
+    QMetaObject::Connection destroyedConn = QObject::connect(target, &QObject::destroyed, &loop, &QEventLoop::quit);
 
     QTimer timeout;
     timeout.setSingleShot(true);
+    waiter.timeout = &timeout;
     QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
 
     QObject *invoker = target.data();
@@ -138,15 +146,17 @@ void populateArkDragUrls(QPointer<QDrag> selfGuard, QPointer<QMimeData> data) {
         invoker, "extractSelectedFilesTo", Qt::DirectConnection, Q_ARG(QString, dir->path()));
     if (!invoked) {
         if (readyConn) QObject::disconnect(readyConn);
+        if (busyConn) QObject::disconnect(busyConn);
         if (destroyedConn) QObject::disconnect(destroyedConn);
         return;
     }
 
-    // If Ark started an asynchronous ExtractJob (it emits busy() then ready()), wait cleanly
-    // without ExcludeUserInputEvents so password prompts for encrypted archives remain usable.
-    if (!completed && (sawBusy || hasReadySignal || QDir(dir->path()).entryList(QDir::NoDotAndDotDot | QDir::AllEntries).isEmpty())) {
-        // Give Ark up to 30s (encrypted archives / solid .7z) when ready() signal exists, else short poll
-        timeout.start(hasReadySignal ? 30000 : 10000);
+    // If Ark started an asynchronous ExtractJob (it emits busy() then ready()), wait cleanly.
+    // ExcludeUserInputEvents keeps in-flight mouse move/release events from cancelling QAbstractItemView::startDrag()
+    // before QDrag::exec() begins; modal password dialogs still run their own DialogExec event loop normally.
+    if (!waiter.completed && (waiter.sawBusy || hasReadySignal ||
+                              QDir(dir->path()).entryList(QDir::NoDotAndDotDot | QDir::AllEntries).isEmpty())) {
+        timeout.start((hasReadySignal && (waiter.sawBusy || !hasBusySignal)) ? 30000 : 1500);
         QTimer poll;
         int stableTicks = 0;
         qint64 lastTotalSize = -1;
@@ -162,8 +172,8 @@ void populateArkDragUrls(QPointer<QDrag> selfGuard, QPointer<QMimeData> data) {
                     ++count;
                 }
                 if (count > 0 && total == lastTotalSize) {
-                    if (++stableTicks >= 4) {
-                        completed = true;
+                    if (++stableTicks >= 3) {
+                        waiter.completed = true;
                         loop.quit();
                     }
                 } else {
@@ -171,19 +181,20 @@ void populateArkDragUrls(QPointer<QDrag> selfGuard, QPointer<QMimeData> data) {
                     lastTotalSize = total;
                 }
             });
-            poll.start(100);
+            poll.start(80);
         }
-        loop.exec();
+        loop.exec(QEventLoop::ExcludeUserInputEvents);
         poll.stop();
         timeout.stop();
     }
 
     if (readyConn) QObject::disconnect(readyConn);
+    if (busyConn) QObject::disconnect(busyConn);
     if (destroyedConn) QObject::disconnect(destroyedConn);
 
     // If extraction timed out or target/drag died before ready(), keep temp dir alive until quit
     // (never delete out from under a running ExtractJob) and do NOT attach partial files!
-    if (!completed || !target || !data || !selfGuard) {
+    if (!waiter.completed || !target || !data || !selfGuard) {
         registerExtractDir(std::move(dir));
         return;
     }
@@ -232,3 +243,5 @@ extern "C" void _ZN5QDrag11setMimeDataEP9QMimeData(QDrag *self, QMimeData *data)
     }
     if (realFn && selfGuard) realFn(selfGuard.data(), dataGuard.data());
 }
+
+#include "ark_dnd.moc"
