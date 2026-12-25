@@ -6,7 +6,7 @@
 #include <QTemporaryFile>
 #include <QUuid>
 #include <unistd.h>
-#include "../theme_i18n.h"
+#include "../ui_kit.h"
 
 namespace {
 
@@ -405,7 +405,7 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setApplicationName("pt-ghost");
     app.setDesktopFileName("local.kde-powertoys");
-    pt::applyTheme(app);
+    pt::applyModernStyle(app);
 
     const QStringList args = app.arguments();
     double opacity = 0.55;

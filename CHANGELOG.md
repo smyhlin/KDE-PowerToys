@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.3.0] - 2026-12-25
+
+### Changed — Full UX/UI Studio Overhaul (All 11 Modules)
+- **Shared Breeze Modern UI Kit (`ui_kit.h`):** Introduced a unified KDE Plasma 6 design system across all sub-tools (`pt::applyModernStyle`, headers, rounded cards, accent/status badges, drag-and-drop zones, checkerboard transparency previews, and Dolphin reveal helpers).
+- **Spatial Window Layout Studio (`pt-layouts`):** Replaced the basic list dialog with a full multi-virtual-desktop studio featuring an interactive drag/resize/draw canvas with 5% snap grid, Virtual Desktop tabs, Quick Grid Templates (`50/50`, `60/40`, `70/30`, `3 Cols`, `2×2`, `Main+2`), a searchable installed `.desktop` App Picker + Custom Command tab, per-slot geometry/desktop/monitor/flags inspector, Capture Current/All Desktops, and JSON Import/Export.
+- **PowerRename Studio (`pt-rename`):** Fixed broken directory renaming (`QDir().rename()`) and missing drag-and-drop; added folder expansion + recursive toggle, token expansion inside Replace/Prefix/Suffix, clickable token & preset chips, per-row include checkboxes, live Before → After diff table, and 1-click Undo.
+- **File & GPU Locksmith (`pt-locksmith`):** Added drag-and-drop, Quick Target chips (GPU / Mounted Drives / File / Folder), live `nvidia-smi` VRAM MiB column, live filter, 2s auto-refresh, Process Detail Card, Reveal Path, Copy PID, SIGTERM, SIGKILL, and Terminate All.
+- **Universal Drag Shelf (`pt-shelf`):** Eliminated clipped buttons with a clean 2-row toolbar (`640×440`), added image thumbnails with Grid/List toggle, prominent **Drag All Out** handle, format conversion dropdown, Pack ZIP, Copy Paths, and PowerRename handoff.
+- **Smart Clipboard Studio (`pt-paste`):** Upgraded from file-only to a universal clipboard studio tracking Files, Images (with runtime PNG thumbnails), URLs, and Text (up to 100 items), with search, category filter chips, Pin/Unpin, live preview pane, and 1-click Smart Transforms.
+- **Video Studio (`pt-video`):** Added drag-and-drop, FFprobe media card + extracted frame thumbnail, 5 tabbed modes (Transcode NVENC/CPU, Trim & Palette GIF, Target Size, real probed Audio/Subtitle stream picker, Contact Sheet), live FFmpeg progress bar, Cancel, Reveal Output, and Quick Look.
+- **Image Studio (`pt-images`):** Added thumbnail batch queue, checkerboard preview canvas, and 5 tabs (Convert/Resize/EXIF, Target Size WebP, Background Cut with live tolerance preview, 2×/4×/RealESRGAN Upscale, and inline OCR with Copy).
+- **Universal File Hub (`pt-files`):** Rebuilt into a 4-tab hub: Checksums (MD5/SHA-1/SHA-256/SHA-512) + live Hash Verifier badge, LAN Share + live QR + one-time mode + download log, Threaded Grouped Duplicate Finder with Move-to-Trash, and Quick Send handoff.
+- **EPUB Book Studio (`pt-books`):** Added cover thumbnail banner with chapter/word counts, Cover & Metadata editor, Chapter Reader, structured Validation & Ukrainian Audit table, and Local Translator tab.
+- **Nested Archive Explorer & Editor (`pt-archive`):** Added breadcrumb drill-down into nested archives, filterable tree view, inline text editor / image checkerboard preview / Edit in Kate, Add/Extract/Delete entries, Unsaved Changes badge, and atomic multi-level repack with `.bak` backups.
+- **Smart Text & Layout Utility (`pt-typos`):** Redesigned into a 3-tab utility with an auto-detecting Live Clipboard Smart Banner, QWERTY ↔ ЙЦУКЕН / RU Layout Fixer with swap button & example chips, Clean Paste & URL De-Tracker showing removed-tracker badges, and Quick Text Transforms with live word/char/line counts.
+
+### Fixed
+- **Wayland Middle-Click Paste Disabler (`wayland_no_midpaste`):** Now neutralizes primary-selection middle-click paste immediately without logout by writing `kwinrc` (`EnablePrimarySelection=false`), `klipperrc` (`IgnoreSelection=true`), GTK 3/4 `settings.ini` + `gsettings` (`gtk-enable-primary-paste=false`), and running a zero-CPU event-driven `wl-paste --primary --watch` neutralizer inside `kde-powertoys`.
+- **KWin Focus Stealing Prevention (`kwin_focus`):** Fixed revert value to `0` (None), marked optional, and clarified Wayland behavior.
+- **KDE #408233 Bugzilla Link:** Linked Ark Universal Drag & Drop directly to `https://bugs.kde.org/show_bug.cgi?id=408233` across the UI, `README.md`, and release notes.
+
 ## [0.2.1] - 2026-12-25
 
 ### Added

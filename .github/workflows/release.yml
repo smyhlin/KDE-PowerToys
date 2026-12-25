@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.2.1)'
+        description: 'Release tag (e.g. v0.3.0)'
         required: true
-        default: 'v0.2.1'
+        default: 'v0.3.0'
 
 permissions:
   contents: write
@@ -177,16 +177,15 @@ jobs:
           ```
 
           ### Highlights
-          - **100% Pure C++20 / Qt6 / KDE Frameworks 6** — completely eliminated Python runtime dependencies (`0% Python`!) for instant startup and unified Breeze theming across every single tool
-          - **5 New Wave 2 Native Utilities**:
-            - **Wayland Color Picker & WCAG Contrast** (`Meta+Shift+C`): native `org.kde.kwin.ColorPicker` with 1-click HEX/RGB/HSL/OKLCH/QColor copy, persistent palette, and WCAG AA/AAA contrast ratios
-            - **Layout Typo Switcher & Clean Paste** (`Meta+Shift+K` / `Meta+Shift+U`): instant `QWERTY ↔ ЙЦУКЕН` conversion + KWin layout switch, plus HTML/tracking-URL (`?utm_*`, `fbclid`, `si`) & zero-width Unicode cleanup
-            - **Always-on-Top & Ghost Window Mode** (`Meta+Alt+T` / `Meta+Alt+G`): native KWin Scripting pinning, translucent Ghost mode, and a live 25–100% Window Opacity Manager with 1-click Restore All
-            - **PowerRename** (Dolphin right-click): live Before → After batch renamer with RegEx, UA → Latin KMU 2010 transliteration, URL slugs, image/EPUB tokens, collision checks, and 1-click Undo
-            - **File & GPU Locksmith** (Dolphin right-click): pure `/proc` scanner showing processes locking files, folders, mounts, or `/dev/nvidia*` GPUs with SIGTERM/SIGKILL controls
-          - **Patches Pack v2 (14 Reversible Plasma 6 Patches & Tweaks)**: original 8 (including Ark Universal Drag & Drop [KDE #408233](https://bugs.kde.org/show_bug.cgi?id=408233)) + Native KDE File Picker Everywhere, Electron/Chromium Wayland & HiDPI, Baloo Dev Exclusions, Okular Ignore-DRM & Tabs, Kate Unsaved Scratchpad, and Dolphin `inode/directory` MIME Guard
-          - **30 Languages** for the interface, system tray, all 27 modules, and all 14 Plasma 6 patches — auto-detected from your system locale on first launch and switchable live without restarting
-          - Native control center with **Light / Dark / Auto** Breeze themes and Wayland `xdg_activation_v1` tray focus handling
+          - **Full UX/UI Studio Overhaul (All 11 Tools)** — every sub-tool upgraded from basic forms to a full Breeze Modern Plasma 6 studio sharing `ui_kit.h`:
+            - **Spatial Window Layout Studio (`pt-layouts`, `Meta+Shift+L`)**: multi-virtual-desktop visual drag/resize/draw canvas, Quick Grid Templates, searchable `.desktop` App Picker + Custom Commands, live Capture Current/All Desktops, and JSON Import/Export
+            - **PowerRename Studio (`pt-rename`)**: fixed file & directory renaming + full drag-and-drop, folder expansion, clickable token & preset chips, live diff table, and 1-click Undo
+            - **Smart Clipboard Studio (`pt-paste`, `Meta+Shift+V`)**: tracks Files, Images (thumbnails), URLs, and Text with search, category chips, pinning, preview pane, and 1-click transforms
+            - **Universal Drag Shelf (`pt-shelf`, `Meta+Shift+D`)**: thumbnail Grid/List view, prominent Drag All Out handle, clean unclipped 2-row toolbar
+            - **Video Studio (`pt-video`) & Image Studio (`pt-images`)**: FFprobe thumbnails + live FFmpeg progress, checkerboard alpha preview + live Background Cut preview, NVENC/CPU transcode, OCR
+            - **Universal File Hub (`pt-files`), EPUB Book Studio (`pt-books`), Nested Archive Explorer (`pt-archive`), File & GPU Locksmith (`pt-locksmith` with VRAM MiB), and Smart Text & Layout (`pt-typos`)**
+          - **Fixed Wayland Middle-Click Paste Disabler (`wayland_no_midpaste`)**: works immediately with **no logout required** across Wayland, XWayland, GTK 3/4, and Klipper via an event-driven zero-CPU neutralizer inside `kde-powertoys`
+          - **100% Pure C++20 / Qt6 / KDE Frameworks 6** — zero Python, instant startup, **30 languages**, **14 reversible Plasma 6 patches** (including Ark Universal Drag & Drop [KDE #408233](https://bugs.kde.org/show_bug.cgi?id=408233)), and Breeze **Light / Dark / Auto** themes
           """))
           PY
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then

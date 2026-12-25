@@ -2,7 +2,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include "../theme_i18n.h"
+#include "../ui_kit.h"
 
 namespace {
 
@@ -298,11 +298,15 @@ const QList<PatchDef> &allPatches() {
             "Wayland", "Wayland",
             "Wayland: вимкнути вставку середньою кнопкою миші",
             "Wayland: Disable Middle-Click Paste",
-            "Прибирає випадкову вставку виділеного тексту при натисканні на коліщатко миші під час прокрутки.",
-            "Prevents accidental primary-selection pasting when clicking the scroll wheel.",
-            "kwinrc [Wayland]: EnablePrimarySelection=false + живий KWin.reconfigure.",
-            "kwinrc [Wayland]: EnablePrimarySelection=false + live KWin.reconfigure.",
-            {{"kwinrc", "Wayland", "EnablePrimarySelection", "false", "true"}},
+            "Прибирає випадкову вставку виділеного тексту при натисканні на коліщатко миші — миттєво наживо (Wayland, XWayland, GTK, Klipper) без перелогіну.",
+            "Stops accidental primary-selection pasting on middle-click immediately (Wayland, XWayland, GTK, Klipper) — no logout needed.",
+            "kwinrc EnablePrimarySelection=false + gtk-3/4 gtk-enable-primary-paste=false + klipperrc IgnoreSelection=true + живий нейтралізатор у фоні.",
+            "kwinrc EnablePrimarySelection=false + gtk-3/4 gtk-enable-primary-paste=false + klipperrc IgnoreSelection=true + live background neutralizer.",
+            {
+                {"kwinrc", "Wayland", "EnablePrimarySelection", "false", "true"},
+                {"klipperrc", "General", "IgnoreSelection", "true", "false"},
+                {"klipperrc", "General", "SyncClipboards", "false", "false"},
+            },
             "kwinrc", "Wayland", "EnablePrimarySelection", "false"
         },
     };
@@ -398,6 +402,42 @@ bool setPatch(const QString &id, bool enable, QString *errOut = nullptr) {
         }
         return ok;
     }
+    if (id == "wayland_no_midpaste") {
+        kwrite("kwinrc", "Wayland", "EnablePrimarySelection", enable ? "false" : "true");
+        kwrite("klipperrc", "General", "IgnoreSelection", enable ? "true" : "false");
+        kwrite("klipperrc", "General", "SyncClipboards", "false");
+        for (const char *ver : {"gtk-3.0", "gtk-4.0"}) {
+            const QString iniPath = QDir::homePath() + QString("/.config/%1/settings.ini").arg(ver);
+            QString text;
+            readFileText(iniPath, text);
+            QStringList lines = text.split('\n');
+            bool hasSettings = false, replaced = false;
+            for (auto &line : lines) {
+                if (line.trimmed() == "[Settings]") hasSettings = true;
+                if (line.trimmed().startsWith("gtk-enable-primary-paste=")) {
+                    line = QString("gtk-enable-primary-paste=%1").arg(enable ? "false" : "true");
+                    replaced = true;
+                }
+            }
+            if (!replaced) {
+                if (!hasSettings) lines << "[Settings]";
+                lines << QString("gtk-enable-primary-paste=%1").arg(enable ? "false" : "true");
+            }
+            writeFileText(iniPath, lines.join('\n').trimmed() + "\n");
+        }
+        QProcess::execute("gsettings", {"set", "org.gnome.desktop.interface", "gtk-enable-primary-paste",
+                                        enable ? "false" : "true"});
+        if (enable) {
+            QProcess::execute("wl-copy", {"--primary", "--clear"});
+        }
+        reloadSubsystem("klipper");
+        reloadSubsystem("kwin");
+        const QString panelBin = QCoreApplication::applicationDirPath() + "/kde-powertoys";
+        if (QFileInfo::exists(panelBin)) {
+            QProcess::startDetached(panelBin, {"--sync-patches"});
+        }
+        return true;
+    }
     for (const auto &p : allPatches()) {
         if (p.id != id) continue;
         for (const auto &e : p.kentries) {
@@ -477,7 +517,7 @@ int main(int argc, char **argv) {
     }
 
     QApplication app(argc, argv);
-    pt::applyTheme(app);
+    pt::applyModernStyle(app);
     if (!langOverride.isEmpty()) pt::setLangOverride(langOverride);
 
     QWidget win;

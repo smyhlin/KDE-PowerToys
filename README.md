@@ -70,6 +70,10 @@
 |---|---|
 | ![Patches Dark](docs/screenshots/patches-dark.png) | ![Ukrainian Context Menu](docs/screenshots/context-menu-uk.png) |
 
+| Spatial Window Layout Studio (Multi-Desktop Canvas) | PowerRename Studio & File/GPU Locksmith |
+|---|---|
+| ![Layout Studio](docs/screenshots/layouts-studio-dark.png) | ![PowerRename Studio](docs/screenshots/rename-studio-dark.png) |
+
 ---
 
 ## Quick Start
@@ -147,9 +151,9 @@ cd KDE-PowerToys
 - **Color Picker & WCAG Contrast (`pt-color`)** — native `org.kde.kwin.ColorPicker` eyedropper with 1-click HEX, RGB, HSL, OKLCH, `QColor`, and CSS variable copy, persistent history palette, and live WCAG 2.1 AA/AAA contrast ratios.
 
 ### Desktop Utilities
-- **Universal Drag Shelf (`pt-shelf`)** — floating `LayerShellQt` file pocket summoned by shortcut or horizontal mouse shake during a drag; rename copies, convert images, or pack into ZIP before dragging out.
-- **Smart Clipboard (`pt-paste`)** — monitors copied files (`wl-paste --watch`), supports drag-out history, image → PNG file, shell-escaped paths, TSV/CSV → Markdown, multi-file → ZIP clipboard, and Telegram uncompressed image handoff.
-- **Layout Typo Switcher & Clean Paste (`pt-typos`)** — instant `QWERTY ↔ ЙЦУКЕН` conversion + KWin layout switch (`--fix`), tracking-URL / zero-width Unicode stripper (`--clean`), and side-by-side interactive GUI.
+- **Universal Drag Shelf (`pt-shelf`)** — floating `LayerShellQt` file pocket summoned by shortcut or horizontal mouse shake during a drag; thumbnail Grid/List view, prominent Drag All Out handle, rename copies, convert images, or pack into ZIP before dragging out.
+- **Smart Clipboard Studio (`pt-paste`)** — universal clipboard studio tracking Files, Images (thumbnails), URLs, and Text (`wl-paste --watch`) with search, category filter chips, pinning, preview pane, drag-out history, image → PNG, Clean Paste, Layout Fix, shell-quoted paths, TSV/CSV → Markdown, ZIP clipboard, and Telegram uncompressed image handoff.
+- **Smart Text & Layout Utility (`pt-typos`)** — 3-tab studio with a live auto-detecting Clipboard Smart Banner, `QWERTY ↔ ЙЦУКЕН / RU` Layout Fixer (`--fix`), Clean Paste & URL De-Tracker with removed-tracker badges (`--clean`), and Quick Text Transforms with live word/char/line counters.
 - **Always-on-Top & Ghost Window Mode (`pt-ghost`)** — toggle Always-on-Top (`--pin`), translucent Ghost mode (`--ghost`), or manage opacity (25–100%), pins, and All Desktops across all open KWin windows with 1-click **Restore All**.
 - **Quick Look Preview (`pt-look`)** — standalone fast viewer with `KSyntaxHighlighting`, `KZip` EPUB reader, PDF (`Qt6::PdfWidgets` or `pdftoppm` fallback), PSD/SVG/images, video, archives, Markdown, fonts, and 3D models (`←`/`→` browse folder, `Space`/`Esc` close).
 - **Dolphin & Gwenview Hooks (`pt-dolphin`)** — safe opt-in launchers adding `Space` Quick Look (even mid-drag), `Ctrl+V` clipboard image → PNG, FFmpeg video hover scrubbing, and `Ctrl+Shift+O` OCR in Gwenview.
@@ -206,7 +210,7 @@ Open the **Patches & Tweaks** tab (or click **Apply Recommended**) to fix common
 | **Klipper Image Persistence & 100 Items** | Saves copied images in clipboard history (`SaveImages=true`), prevents clearing on app exit, and raises history from 20 → 100. | ★ |
 | **Spectacle Instant Copy & Auto-Save** | Automatically copies screenshots to clipboard and saves silently without extra dialogs. | ★ |
 | **Dolphin Power-User Defaults** | Opens external folders in new tabs, remembers tabs, and displays the full path in the bar and titlebar. | ★ |
-| **KWin Focus Stealing Prevention** | Raises `FocusStealingPreventionLevel=2` and reloads KWin live so background windows don't hijack typing. | ★ |
+| **KWin Block Focus Stealing (Always On)** | Raises `FocusStealingPreventionLevel=2` (Off resets to `0`). Note: KWin Wayland cannot detect text inputs, so popups may open behind even when not typing. | Optional |
 | **KWin Centered Window Placement** | Opens new windows neatly centered (`Placement=Centered`) with live reload. | ★ |
 | **Native KDE File Picker Everywhere** | Sets `GTK_USE_PORTAL=1` in `~/.config/environment.d/` so GTK/Firefox/Electron apps use Plasma's native file dialog. | ★ |
 | **Electron / Chromium Native Wayland & HiDPI** | Adds `--ozone-platform-hint=auto` + Wayland IME flags so Electron & Chromium apps render crisp on fractional scaling without XWayland blur. | ★ |
@@ -215,7 +219,7 @@ Open the **Patches & Tweaks** tab (or click **Apply Recommended**) to fix common
 | **Kate Unsaved Scratchpad Mode** | Keeps unsaved buffers across restarts like Notepad++ / VS Code (`StashUnsavedFiles=true`). | ★ |
 | **MIME Guard (`inode/directory`)** | Pins Dolphin as the default folder handler so VS Code / browsers never hijack directory opens. | ★ |
 | **Snappier Plasma Animations (2×)** | Sets `AnimationDurationFactor=0.5` with live `--notify` + `KGlobalSettings.notifyChange`. | Optional |
-| **Disable Wayland Middle-Click Paste** | Turns off accidental middle-click primary-selection paste (`EnablePrimarySelection=false`). | Optional |
+| **Disable Wayland Middle-Click Paste** | Neutralizes primary-selection middle-click paste immediately (no logout required) across Wayland, XWayland, GTK 3/4, and Klipper. | Optional |
 
 ---
 

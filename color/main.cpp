@@ -2,7 +2,7 @@
 #include <QtDBus>
 #include <cmath>
 #include <numbers>
-#include "../theme_i18n.h"
+#include "../ui_kit.h"
 
 namespace {
 
@@ -306,7 +306,7 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setApplicationName("pt-color");
     app.setDesktopFileName("local.kde-powertoys");
-    pt::applyTheme(app);
+    pt::applyModernStyle(app);
 
     const QStringList args = app.arguments();
     if (args.contains("--test-format")) {

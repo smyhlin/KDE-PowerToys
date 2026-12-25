@@ -6,7 +6,7 @@
 #include <pwd.h>
 #include <signal.h>
 #include <unistd.h>
-#include "../theme_i18n.h"
+#include "../ui_kit.h"
 
 namespace {
 
@@ -17,6 +17,9 @@ struct LockEntry {
     QString kind; // FD, CWD, MAP, GPU
     QString path;
     QString cmdline;
+    QString cwd;
+    QString exe;
+    QString vram;
 };
 
 QString readSmallFile(const QString &p) {
@@ -62,12 +65,32 @@ QString readProcCmdline(pid_t pid) {
     return QString::fromUtf8(raw).trimmed();
 }
 
-bool pathMatches(const QString &candidate, const QString &target, bool targetIsDir) {
+QHash<pid_t, QString> queryNvidiaVram() {
+    QHash<pid_t, QString> map;
+    if (QStandardPaths::findExecutable("nvidia-smi").isEmpty()) return map;
+    QProcess p;
+    p.start("nvidia-smi", {"--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"});
+    if (p.waitForFinished(1500) && p.exitCode() == 0) {
+        for (const QString &line : QString::fromUtf8(p.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts)) {
+            const auto parts = line.split(',');
+            if (parts.size() >= 2) {
+                const pid_t pid = parts[0].trimmed().toInt();
+                const QString mb = parts[1].trimmed();
+                if (pid > 0 && !mb.isEmpty()) map[pid] = mb + " MiB";
+            }
+        }
+    }
+    return map;
+}
+
+bool pathMatches(const QString &candidate, const QStringList &targets, const QList<bool> &isDirs) {
     if (candidate.isEmpty()) return false;
-    if (candidate == target) return true;
-    if (targetIsDir) {
-        const QString prefix = target.endsWith('/') ? target : (target + '/');
-        return candidate.startsWith(prefix);
+    for (int i = 0; i < targets.size(); ++i) {
+        if (candidate == targets[i]) return true;
+        if (isDirs[i]) {
+            const QString prefix = targets[i].endsWith('/') ? targets[i] : (targets[i] + '/');
+            if (candidate.startsWith(prefix)) return true;
+        }
     }
     return false;
 }
@@ -76,18 +99,23 @@ bool isGpuDevice(const QString &p) {
     return p.startsWith("/dev/nvidia") || p.startsWith("/dev/dri/renderD") || p == "/dev/kfd";
 }
 
-QList<LockEntry> scanLocks(const QString &targetRaw, bool gpuMode) {
+QList<LockEntry> scanLocks(const QStringList &rawTargets, bool gpuMode) {
     QList<LockEntry> results;
-    QString target;
-    bool targetIsDir = false;
+    QStringList targets;
+    QList<bool> isDirs;
     if (!gpuMode) {
-        if (targetRaw.isEmpty()) return results;
-        QFileInfo fi(targetRaw);
-        target = fi.canonicalFilePath();
-        if (target.isEmpty()) target = fi.absoluteFilePath();
-        targetIsDir = fi.isDir();
+        for (const QString &t : rawTargets) {
+            if (t.isEmpty()) continue;
+            QFileInfo fi(t);
+            QString canon = fi.canonicalFilePath();
+            if (canon.isEmpty()) canon = fi.absoluteFilePath();
+            targets << canon;
+            isDirs << fi.isDir();
+        }
+        if (targets.isEmpty()) return results;
     }
 
+    const QHash<pid_t, QString> vramMap = gpuMode ? queryNvidiaVram() : QHash<pid_t, QString>{};
     const pid_t selfPid = ::getpid();
     DIR *procDir = ::opendir("/proc");
     if (!procDir) return results;
@@ -100,9 +128,7 @@ QList<LockEntry> scanLocks(const QString &targetRaw, bool gpuMode) {
         if (!ok || pid <= 0 || pid == selfPid) continue;
 
         QSet<QString> dedupPerPid;
-        QString comm;
-        QString user;
-        QString cmd;
+        QString comm, user, cmd, cwd, exe;
         auto addHit = [&](const QString &kind, const QString &matchedPath) {
             const QString key = kind + "|" + matchedPath;
             if (dedupPerPid.contains(key)) return;
@@ -111,17 +137,17 @@ QList<LockEntry> scanLocks(const QString &targetRaw, bool gpuMode) {
                 comm = readSmallFile(QString("/proc/%1/comm").arg(pid)).trimmed();
                 user = readProcUser(pid);
                 cmd = readProcCmdline(pid);
+                cwd = readLinkPath(QString("/proc/%1/cwd").arg(pid).toUtf8());
+                exe = readLinkPath(QString("/proc/%1/exe").arg(pid).toUtf8());
             }
-            results.append({pid, comm, user, kind, matchedPath, cmd});
+            results.append({pid, comm, user, kind, matchedPath, cmd, cwd, exe, vramMap.value(pid)});
         };
 
-        // 1. CWD
         if (!gpuMode) {
-            const QString cwd = readLinkPath(QString("/proc/%1/cwd").arg(pid).toUtf8());
-            if (pathMatches(cwd, target, targetIsDir)) addHit("CWD", cwd);
+            const QString procCwd = readLinkPath(QString("/proc/%1/cwd").arg(pid).toUtf8());
+            if (pathMatches(procCwd, targets, isDirs)) addHit("CWD", procCwd);
         }
 
-        // 2. Open File Descriptors
         const QByteArray fdDirPath = QString("/proc/%1/fd").arg(pid).toUtf8();
         if (DIR *fdDir = ::opendir(fdDirPath.constData())) {
             while (auto *fdEnt = ::readdir(fdDir)) {
@@ -130,13 +156,12 @@ QList<LockEntry> scanLocks(const QString &targetRaw, bool gpuMode) {
                 if (gpuMode) {
                     if (isGpuDevice(lp)) addHit("GPU", lp);
                 } else {
-                    if (pathMatches(lp, target, targetIsDir)) addHit("FD", lp);
+                    if (pathMatches(lp, targets, isDirs)) addHit("FD", lp);
                 }
             }
             ::closedir(fdDir);
         }
 
-        // 3. Memory-mapped files (/proc/<pid>/maps) for non-GPU mode
         if (!gpuMode) {
             QFile maps(QString("/proc/%1/maps").arg(pid));
             if (maps.open(QIODevice::ReadOnly)) {
@@ -146,9 +171,7 @@ QList<LockEntry> scanLocks(const QString &targetRaw, bool gpuMode) {
                     if (slash < 0) continue;
                     QString mp = QString::fromUtf8(line.mid(slash));
                     if (mp.endsWith(" (deleted)")) mp.chop(10);
-                    if (pathMatches(mp, target, targetIsDir)) {
-                        addHit("MAP", mp);
-                    }
+                    if (pathMatches(mp, targets, isDirs)) addHit("MAP", mp);
                 }
             }
         }
@@ -164,48 +187,69 @@ QList<LockEntry> scanLocks(const QString &targetRaw, bool gpuMode) {
 
 class LocksmithWindow final : public QWidget {
 public:
-    LocksmithWindow(const QString &initialPath, bool initialGpu)
-        : gpuMode_(initialGpu) {
-        setWindowTitle(pt::tr("File & GPU Locksmith — Хто тримає файл", "File & GPU Locksmith — Process Locks"));
+    LocksmithWindow(const QString &initialPath, bool initialGpu) : gpuMode_(initialGpu) {
+        setProperty("ptRoot", true);
+        setAcceptDrops(true);
+        setWindowTitle(pt::tr("File & GPU Locksmith · KDE PowerToys", "File & GPU Locksmith · KDE PowerToys"));
         setWindowIcon(QIcon::fromTheme("object-locked"));
-        resize(920, 520);
+        resize(1040, 620);
 
         auto *root = new QVBoxLayout(this);
-        root->setContentsMargins(16, 16, 16, 16);
+        root->setContentsMargins(16, 14, 16, 12);
         root->setSpacing(10);
 
-        auto *title = new QLabel(pt::tr("File & GPU Locksmith", "File & GPU Locksmith"));
-        QFont tf = title->font();
-        tf.setPointSize(tf.pointSize() + 4);
-        tf.setBold(true);
-        title->setFont(tf);
-        root->addWidget(title);
+        auto *autoCb = new QCheckBox(pt::tr("Автооновлення (2с)", "Auto-refresh (2s)"));
+        auto *scanBtn = new QPushButton(QIcon::fromTheme("view-refresh"), pt::tr("Сканувати", "Scan Now"));
+        scanBtn->setProperty("ptPrimary", true);
+        root->addWidget(pt::makeHeader(
+            "object-locked",
+            pt::tr("File & GPU Locksmith", "File & GPU Locksmith"),
+            pt::tr("Миттєвий /proc-сканер: дізнайтесь, хто тримає файл, теку, знімний диск або GPU (/dev/nvidia*), і завершіть процес",
+                   "Pure /proc scanner: find which processes lock any file, folder, mounted drive, or GPU (/dev/nvidia*) and stop them safely"),
+            {autoCb, scanBtn}));
 
-        auto *bar = new QHBoxLayout();
+        // Quick target chips + path input card
+        auto *topCard = pt::makeCard();
+        auto *tl = new QVBoxLayout(topCard);
+        tl->setContentsMargins(12, 10, 12, 10);
+        tl->setSpacing(8);
+
+        auto *chips = new QHBoxLayout;
+        chips->setSpacing(6);
+        auto *gpuChip = new QPushButton(QIcon::fromTheme("video-display"), pt::tr("Процеси GPU (/dev/nvidia* && DRI)", "GPU Locks (/dev/nvidia* && DRI)"));
+        gpuChip->setProperty("ptChip", true);
+        auto *mountsChip = new QPushButton(QIcon::fromTheme("drive-removable-media"), pt::tr("Знімні диски (/run/media, /mnt)", "Mounted Drives (/run/media, /mnt)"));
+        mountsChip->setProperty("ptChip", true);
+        auto *fileChip = new QPushButton(QIcon::fromTheme("document-open"), pt::tr("Вибрати файл…", "Pick File…"));
+        fileChip->setProperty("ptChip", true);
+        auto *dirChip = new QPushButton(QIcon::fromTheme("folder-open"), pt::tr("Вибрати теку…", "Pick Folder…"));
+        dirChip->setProperty("ptChip", true);
+        chips->addWidget(gpuChip);
+        chips->addWidget(mountsChip);
+        chips->addWidget(fileChip);
+        chips->addWidget(dirChip);
+        chips->addStretch();
+        tl->addLayout(chips);
+
+        auto *bar = new QHBoxLayout;
         pathEdit_ = new QLineEdit(initialPath);
-        pathEdit_->setPlaceholderText(pt::tr("Шлях до файлу, теки або точки монтування…",
-                                             "Path to file, directory, or mount point…"));
-        auto *fileBtn = new QPushButton(QIcon::fromTheme("document-open"), pt::tr("Файл…", "File…"));
-        auto *dirBtn = new QPushButton(QIcon::fromTheme("folder-open"), pt::tr("Тека…", "Folder…"));
-        auto *gpuBtn = new QPushButton(QIcon::fromTheme("video-display"), pt::tr("Сканувати GPU", "Scan GPU"));
-        auto *scanBtn = new QPushButton(QIcon::fromTheme("view-refresh"), pt::tr("Сканувати", "Scan"));
-        scanBtn->setDefault(true);
-
+        pathEdit_->setPlaceholderText(pt::tr("Перетягніть файл/теку сюди або введіть шлях…",
+                                             "Drop a file or folder here, or enter a path…"));
+        filterEdit_ = new QLineEdit;
+        filterEdit_->setPlaceholderText(pt::tr("Фільтр процесів…", "Filter processes…"));
+        filterEdit_->setClearButtonEnabled(true);
+        filterEdit_->setMaximumWidth(230);
         bar->addWidget(pathEdit_, 1);
-        bar->addWidget(fileBtn);
-        bar->addWidget(dirBtn);
-        bar->addWidget(gpuBtn);
-        bar->addWidget(scanBtn);
-        root->addLayout(bar);
+        bar->addWidget(filterEdit_);
+        tl->addLayout(bar);
+        root->addWidget(topCard);
 
-        table_ = new QTableWidget(0, 6);
+        // Table
+        table_ = new QTableWidget(0, 7);
+        table_->setAlternatingRowColors(true);
         table_->setHorizontalHeaderLabels({
-            pt::tr("Процес", "Process"),
-            "PID",
-            pt::tr("Користувач", "User"),
-            pt::tr("Тип", "Type"),
-            pt::tr("Ресурс", "Target"),
-            pt::tr("Команда", "Command")
+            pt::tr("Процес", "Process"), "PID", pt::tr("Користувач", "User"),
+            pt::tr("Тип", "Type"), "VRAM", pt::tr("Ресурс", "Target"), pt::tr("Команда", "Command")
         });
         table_->verticalHeader()->setVisible(false);
         table_->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -215,52 +259,97 @@ public:
         table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
         table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
         table_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-        table_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Interactive);
-        table_->horizontalHeader()->setSectionResizeMode(5, QHeaderView::Stretch);
-        table_->setColumnWidth(4, 240);
+        table_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
+        table_->horizontalHeader()->setSectionResizeMode(5, QHeaderView::Interactive);
+        table_->horizontalHeader()->setSectionResizeMode(6, QHeaderView::Stretch);
+        table_->setColumnWidth(5, 250);
         root->addWidget(table_, 1);
 
-        auto *footer = new QHBoxLayout();
-        status_ = new QLabel();
+        // Selected process detail card
+        auto *detCard = pt::makeCard(nullptr, true);
+        auto *dl = new QVBoxLayout(detCard);
+        dl->setContentsMargins(12, 8, 12, 8);
+        detailLbl_ = new QLabel(pt::tr("Оберіть рядок у таблиці, щоб побачити повний шлях і команду процесу.",
+                                       "Select a process row to inspect its executable path, CWD, and full command line."));
+        detailLbl_->setProperty("ptMuted", true);
+        detailLbl_->setWordWrap(true);
+        detailLbl_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        dl->addWidget(detailLbl_);
+        root->addWidget(detCard);
+
+        // Footer Actions
+        auto *footer = new QHBoxLayout;
+        status_ = new QLabel;
+        status_->setProperty("ptMuted", true);
+        auto *revealBtn = new QPushButton(QIcon::fromTheme("folder-open"), pt::tr("Відкрити теку", "Reveal Path"));
         auto *copyBtn = new QPushButton(QIcon::fromTheme("edit-copy"), pt::tr("Копіювати PID", "Copy PID"));
-        auto *termBtn = new QPushButton(QIcon::fromTheme("process-stop"), pt::tr("Завершити (SIGTERM)", "Terminate (SIGTERM)"));
-        auto *killBtn = new QPushButton(QIcon::fromTheme("edit-delete"), pt::tr("Примусово (SIGKILL)", "Force Kill (SIGKILL)"));
+        auto *termBtn = new QPushButton(QIcon::fromTheme("process-stop"), pt::tr("Завершити (SIGTERM)", "Terminate"));
+        auto *killBtn = new QPushButton(QIcon::fromTheme("edit-delete"), pt::tr("Примусово (SIGKILL)", "Force Kill"));
+        killBtn->setProperty("ptDanger", true);
+        auto *termAllBtn = new QPushButton(QIcon::fromTheme("process-stop"), pt::tr("Завершити всі", "Terminate All"));
+        termAllBtn->setProperty("ptDanger", true);
         footer->addWidget(status_, 1);
+        footer->addWidget(revealBtn);
         footer->addWidget(copyBtn);
         footer->addWidget(termBtn);
         footer->addWidget(killBtn);
+        footer->addWidget(termAllBtn);
         root->addLayout(footer);
 
-        connect(fileBtn, &QPushButton::clicked, this, [this] {
+        autoTimer_.setInterval(2000);
+        connect(&autoTimer_, &QTimer::timeout, this, &LocksmithWindow::refresh);
+        connect(autoCb, &QCheckBox::toggled, this, [this](bool on) {
+            if (on) autoTimer_.start(); else autoTimer_.stop();
+        });
+
+        connect(fileChip, &QPushButton::clicked, this, [this] {
             const QString p = QFileDialog::getOpenFileName(this, pt::tr("Вибрати файл", "Select File"));
-            if (!p.isEmpty()) { gpuMode_ = false; pathEdit_->setText(p); refresh(); }
+            if (!p.isEmpty()) { gpuMode_ = false; customTargets_.clear(); pathEdit_->setText(p); refresh(); }
         });
-        connect(dirBtn, &QPushButton::clicked, this, [this] {
+        connect(dirChip, &QPushButton::clicked, this, [this] {
             const QString p = QFileDialog::getExistingDirectory(this, pt::tr("Вибрати теку", "Select Folder"));
-            if (!p.isEmpty()) { gpuMode_ = false; pathEdit_->setText(p); refresh(); }
+            if (!p.isEmpty()) { gpuMode_ = false; customTargets_.clear(); pathEdit_->setText(p); refresh(); }
         });
-        connect(gpuBtn, &QPushButton::clicked, this, [this] {
-            gpuMode_ = true;
+        connect(gpuChip, &QPushButton::clicked, this, [this] {
+            gpuMode_ = true; customTargets_.clear();
             pathEdit_->setText("/dev/nvidia* · /dev/dri/renderD*");
             refresh();
         });
+        connect(mountsChip, &QPushButton::clicked, this, [this] {
+            gpuMode_ = false;
+            customTargets_ = {"/run/media", "/mnt"};
+            pathEdit_->setText("/run/media · /mnt");
+            refresh();
+        });
         connect(scanBtn, &QPushButton::clicked, this, [this] {
-            if (!pathEdit_->text().startsWith("/dev/nvidia*")) gpuMode_ = false;
+            if (!pathEdit_->text().contains(" · ")) { gpuMode_ = false; customTargets_.clear(); }
             refresh();
         });
         connect(pathEdit_, &QLineEdit::returnPressed, this, [this] {
-            gpuMode_ = false;
-            refresh();
+            gpuMode_ = false; customTargets_.clear(); refresh();
+        });
+        connect(filterEdit_, &QLineEdit::textChanged, this, &LocksmithWindow::renderTable);
+        connect(table_, &QTableWidget::currentCellChanged, this, [this](int row) {
+            if (row < 0 || row >= visibleHits_.size()) return;
+            const auto &h = visibleHits_[row];
+            detailLbl_->setText(QString("<b>%1</b> (PID %2 · %3)<br><b>EXE:</b> %4<br><b>CWD:</b> %5<br><b>CMD:</b> %6")
+                                    .arg(h.comm.toHtmlEscaped()).arg(h.pid).arg(h.user.toHtmlEscaped(),
+                                         h.exe.toHtmlEscaped(), h.cwd.toHtmlEscaped(), h.cmdline.toHtmlEscaped()));
+        });
+        connect(revealBtn, &QPushButton::clicked, this, [this] {
+            const int r = table_->currentRow();
+            if (r >= 0 && r < visibleHits_.size()) pt::revealInDolphin(visibleHits_[r].path);
         });
         connect(copyBtn, &QPushButton::clicked, this, [this] {
-            const pid_t pid = selectedPid();
-            if (pid > 0) {
-                QApplication::clipboard()->setText(QString::number(pid));
-                status_->setText(pt::tr("Скопійовано PID %1", "Copied PID %1").arg(pid));
+            const int r = table_->currentRow();
+            if (r >= 0 && r < visibleHits_.size()) {
+                QApplication::clipboard()->setText(QString::number(visibleHits_[r].pid));
+                status_->setText(pt::tr("Скопійовано PID %1", "Copied PID %1").arg(visibleHits_[r].pid));
             }
         });
         connect(termBtn, &QPushButton::clicked, this, [this] { sendSignal(SIGTERM); });
         connect(killBtn, &QPushButton::clicked, this, [this] { sendSignal(SIGKILL); });
+        connect(termAllBtn, &QPushButton::clicked, this, [this] { terminateAll(); });
 
         if (gpuMode_) {
             pathEdit_->setText("/dev/nvidia* · /dev/dri/renderD*");
@@ -268,69 +357,105 @@ public:
         } else if (!initialPath.isEmpty()) {
             refresh();
         } else {
-            status_->setText(pt::tr("Виберіть файл/теку або натисніть «Сканувати GPU».",
-                                    "Pick a file/folder or click \"Scan GPU\"."));
+            // Default to GPU scan immediately so the user never sees a blank empty table!
+            gpuMode_ = true;
+            pathEdit_->setText("/dev/nvidia* · /dev/dri/renderD*");
+            refresh();
         }
+    }
+
+protected:
+    void dragEnterEvent(QDragEnterEvent *e) override {
+        if (e->mimeData()->hasUrls()) e->acceptProposedAction();
+    }
+    void dropEvent(QDropEvent *e) override {
+        for (const QUrl &u : e->mimeData()->urls()) {
+            if (u.isLocalFile()) {
+                gpuMode_ = false;
+                customTargets_.clear();
+                pathEdit_->setText(u.toLocalFile());
+                refresh();
+                break;
+            }
+        }
+        e->acceptProposedAction();
     }
 
 private:
-    pid_t selectedPid() const {
-        const int row = table_->currentRow();
-        if (row < 0) return 0;
-        auto *item = table_->item(row, 1);
-        return item ? item->text().toInt() : 0;
-    }
-
     void sendSignal(int sig) {
-        const pid_t pid = selectedPid();
-        if (pid <= 0) return;
-        const int row = table_->currentRow();
-        const QString proc = table_->item(row, 0) ? table_->item(row, 0)->text() : QString();
+        const int r = table_->currentRow();
+        if (r < 0 || r >= visibleHits_.size()) return;
+        const auto &h = visibleHits_[r];
         const QString sigName = (sig == SIGKILL) ? "SIGKILL" : "SIGTERM";
-        const auto ans = QMessageBox::question(
-            this,
-            pt::tr("Підтвердження сигналу", "Confirm Signal"),
-            pt::tr("Надіслати %1 процесу «%2» (PID %3)?", "Send %1 to process \"%2\" (PID %3)?")
-                .arg(sigName, proc).arg(pid));
-        if (ans != QMessageBox::Yes) return;
-
-        if (::kill(pid, sig) == 0) {
-            status_->setText(pt::tr("Надіслано %1 процесу PID %2.", "Sent %1 to PID %2.").arg(sigName).arg(pid));
+        if (QMessageBox::question(this, pt::tr("Підтвердження", "Confirm Signal"),
+                                  pt::tr("Надіслати %1 процесу «%2» (PID %3)?", "Send %1 to \"%2\" (PID %3)?")
+                                      .arg(sigName, h.comm).arg(h.pid)) != QMessageBox::Yes) return;
+        if (::kill(h.pid, sig) == 0) {
+            status_->setText(pt::tr("Надіслано %1 процесу PID %2.", "Sent %1 to PID %2.").arg(sigName).arg(h.pid));
             QTimer::singleShot(300, this, &LocksmithWindow::refresh);
         } else {
             QMessageBox::warning(this, pt::tr("Помилка", "Error"),
-                                 pt::tr("Не вдалося надіслати сигнал (можливо, процес іншого користувача).",
-                                        "Failed to send signal (process may belong to another user)."));
+                                 pt::tr("Не вдалося надіслати сигнал (недостатньо прав).", "Failed to send signal (permission denied)."));
         }
+    }
+
+    void terminateAll() {
+        QSet<pid_t> pids;
+        for (const auto &h : visibleHits_) pids.insert(h.pid);
+        if (pids.isEmpty()) return;
+        if (QMessageBox::question(this, pt::tr("Завершити всі процеси", "Terminate All"),
+                                  pt::tr("Надіслати SIGTERM усім знайденим процесам (%1)?",
+                                         "Send SIGTERM to all %1 unique matching process(es)?").arg(pids.size())) != QMessageBox::Yes) return;
+        int ok = 0;
+        for (pid_t pid : pids) if (::kill(pid, SIGTERM) == 0) ++ok;
+        status_->setText(pt::tr("Надіслано SIGTERM %1 процесам.", "Sent SIGTERM to %1 process(es).").arg(ok));
+        QTimer::singleShot(350, this, &LocksmithWindow::refresh);
     }
 
     void refresh() {
-        const auto hits = scanLocks(pathEdit_->text().trimmed(), gpuMode_);
-        table_->setRowCount(hits.size());
-        for (int i = 0; i < hits.size(); ++i) {
-            const auto &h = hits[i];
-            table_->setItem(i, 0, new QTableWidgetItem(h.comm));
+        const QStringList tgts = customTargets_.isEmpty() ? QStringList{pathEdit_->text().trimmed()} : customTargets_;
+        allHits_ = scanLocks(tgts, gpuMode_);
+        table_->setColumnHidden(4, !gpuMode_);
+        renderTable();
+    }
+
+    void renderTable() {
+        visibleHits_.clear();
+        const QString f = filterEdit_->text().trimmed().toLower();
+        for (const auto &h : allHits_) {
+            if (!f.isEmpty() && !h.comm.toLower().contains(f) && !h.path.toLower().contains(f) &&
+                !h.cmdline.toLower().contains(f) && !QString::number(h.pid).contains(f)) continue;
+            visibleHits_.append(h);
+        }
+        table_->setRowCount(visibleHits_.size());
+        for (int i = 0; i < visibleHits_.size(); ++i) {
+            const auto &h = visibleHits_[i];
+            auto *procItem = new QTableWidgetItem(QIcon::fromTheme("application-x-executable"), h.comm);
+            QFont bf = procItem->font(); bf.setBold(true); procItem->setFont(bf);
+            auto *kindItem = new QTableWidgetItem(h.kind);
+            kindItem->setForeground(h.kind == "GPU" ? QColor("#9b59b6")
+                                  : h.kind == "FD" ? QColor("#3daee9")
+                                  : QColor("#f39c12"));
+            table_->setItem(i, 0, procItem);
             table_->setItem(i, 1, new QTableWidgetItem(QString::number(h.pid)));
             table_->setItem(i, 2, new QTableWidgetItem(h.user));
-            table_->setItem(i, 3, new QTableWidgetItem(h.kind));
-            table_->setItem(i, 4, new QTableWidgetItem(h.path));
-            table_->setItem(i, 5, new QTableWidgetItem(h.cmdline));
+            table_->setItem(i, 3, kindItem);
+            table_->setItem(i, 4, new QTableWidgetItem(h.vram.isEmpty() ? "—" : h.vram));
+            table_->setItem(i, 5, new QTableWidgetItem(h.path));
+            table_->setItem(i, 6, new QTableWidgetItem(h.cmdline));
         }
-        if (hits.isEmpty()) {
-            status_->setText(gpuMode_
-                ? pt::tr("Активних процесів на GPU не виявлено (у межах прав користувача).",
-                         "No active GPU locks found (within current user permissions).")
-                : pt::tr("Жоден доступний процес не тримає цей ресурс.",
-                         "No accessible process is locking this path."));
-        } else {
-            status_->setText(pt::tr("Знайдено блокувань: %1", "Found %1 active lock(s).").arg(hits.size()));
-        }
+        status_->setText(visibleHits_.isEmpty()
+            ? pt::tr("Активних блокувань не знайдено.", "No active locks found for this target.")
+            : pt::tr("Знайдено блокувань: %1", "Found %1 active lock(s).").arg(visibleHits_.size()));
     }
 
     bool gpuMode_ = false;
-    QLineEdit *pathEdit_ = nullptr;
+    QStringList customTargets_;
+    QList<LockEntry> allHits_, visibleHits_;
+    QTimer autoTimer_;
+    QLineEdit *pathEdit_ = nullptr, *filterEdit_ = nullptr;
     QTableWidget *table_ = nullptr;
-    QLabel *status_ = nullptr;
+    QLabel *detailLbl_ = nullptr, *status_ = nullptr;
 };
 
 } // namespace
@@ -339,7 +464,7 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setApplicationName("pt-locksmith");
     app.setDesktopFileName("local.kde-powertoys");
-    pt::applyTheme(app);
+    pt::applyModernStyle(app);
 
     const QStringList args = app.arguments();
     const bool gpuMode = args.contains("--gpu");
@@ -350,12 +475,12 @@ int main(int argc, char **argv) {
     }
 
     if (cliMode) {
-        const auto hits = scanLocks(target, gpuMode);
+        const auto hits = scanLocks({target}, gpuMode);
         QJsonArray arr;
         for (const auto &h : hits) {
             arr.append(QJsonObject{
                 {"pid", int(h.pid)}, {"comm", h.comm}, {"user", h.user},
-                {"kind", h.kind}, {"path", h.path}, {"cmdline", h.cmdline}
+                {"kind", h.kind}, {"path", h.path}, {"cmdline", h.cmdline}, {"vram", h.vram}
             });
         }
         QTextStream(stdout) << QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Indented));

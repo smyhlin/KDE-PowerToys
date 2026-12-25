@@ -232,6 +232,7 @@ class Panel : public QWidget {
     QTemporaryDir temp;
     QSettings settings;
     QProcess process;
+    QProcess primaryGuard;
     QString capturePath;
     bool recognize = false;
     bool capturing = false;
@@ -658,6 +659,7 @@ class Panel : public QWidget {
             if (errOut) *errOut = QString::fromUtf8(p.readAllStandardError()).trimmed();
             return false;
         }
+        syncPrimaryGuard();
         return true;
     }
 
@@ -1386,6 +1388,25 @@ protected:
     }
 
 public:
+    void syncPrimaryGuard() {
+        QProcess p;
+        p.start("kreadconfig6", {"--file", "kwinrc", "--group", "Wayland", "--key", "EnablePrimarySelection", "--default", "true"});
+        p.waitForFinished(2000);
+        const bool disabled = QString::fromUtf8(p.readAllStandardOutput()).trimmed().compare("false", Qt::CaseInsensitive) == 0;
+        if (disabled) {
+            if (primaryGuard.state() == QProcess::NotRunning) {
+                QProcess::execute("wl-copy", {"--primary", "--clear"});
+                primaryGuard.start("wl-paste", {"--primary", "--watch", "sh", "-c",
+                                                "if [ \"$(wc -c)\" -gt 0 ]; then wl-copy --primary --clear; fi"});
+            }
+        } else {
+            if (primaryGuard.state() != QProcess::NotRunning) {
+                primaryGuard.terminate();
+                if (!primaryGuard.waitForFinished(1000)) primaryGuard.kill();
+            }
+        }
+    }
+
     Panel() {
         setObjectName("mainWindow");
         setWindowTitle("KDE PowerToys");
@@ -1403,6 +1424,7 @@ public:
         });
 
         rebuildUi(0);
+        syncPrimaryGuard();
 
         setMinimumSize(720, 520);
         resize(QSize(1020, 740).boundedTo(screen()->availableSize() * 0.92));
@@ -1410,6 +1432,10 @@ public:
         connect(qApp, &QApplication::aboutToQuit, this, [this] {
             background("paste", false);
             background("shelf", false);
+            if (primaryGuard.state() != QProcess::NotRunning) {
+                primaryGuard.terminate();
+                if (!primaryGuard.waitForFinished(800)) primaryGuard.kill();
+            }
         });
 
         connect(&process, &QProcess::finished, this, &Panel::finish);
@@ -1445,6 +1471,10 @@ public:
 
     void run(const QStringList &args) {
         if (args.contains("--background")) return;
+        if (args.contains("--sync-patches")) {
+            syncPrimaryGuard();
+            return;
+        }
         if (args.contains("--quit")) {
             QTimer::singleShot(0, qApp, &QApplication::quit);
             return;
