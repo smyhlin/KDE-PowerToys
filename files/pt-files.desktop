@@ -1,0 +1,26 @@
+[Desktop Entry]
+Type=Service
+MimeType=all/allfiles;inode/directory;
+X-KDE-Protocol=file
+X-KDE-Submenu=PowerToys — Файли
+Actions=telegram;sha256;share;duplicates;
+
+[Desktop Action telegram]
+Name=Надіслати через Telegram…
+Icon=telegram
+Exec=pt-files --telegram %F
+
+[Desktop Action sha256]
+Name=Скопіювати SHA-256
+Icon=edit-copy
+Exec=pt-files --sha256 %F
+
+[Desktop Action share]
+Name=Поділитися через QR-код…
+Icon=network-wireless
+Exec=pt-files --share %F
+
+[Desktop Action duplicates]
+Name=Знайти дублікати
+Icon=edit-find
+Exec=pt-files --duplicates %F

@@ -1,0 +1,8 @@
+find_package(Qt6 REQUIRED COMPONENTS Widgets DBus Concurrent)
+find_package(KF6Archive REQUIRED)
+find_package(LayerShellQt 6.6 REQUIRED)
+add_executable(pt-shelf main.cpp)
+set_target_properties(pt-shelf PROPERTIES AUTOMOC ON)
+target_link_libraries(pt-shelf PRIVATE Qt6::Widgets Qt6::DBus Qt6::Concurrent KF6::Archive LayerShellQt::Interface)
+install(TARGETS pt-shelf DESTINATION bin)
+install(FILES shake.js DESTINATION share/kde-powertoys/shelf)

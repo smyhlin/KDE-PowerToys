@@ -1,0 +1,39 @@
+[Desktop Entry]
+Type=Service
+MimeType=image/png;image/jpeg;image/webp;image/avif;image/bmp;image/tiff;
+X-KDE-Protocol=file
+X-KDE-Submenu=PowerToys — Зображення
+Icon=image-x-generic
+Actions=png;webp;avif;cut;upscale;ocr;clean;compress;
+
+[Desktop Action png]
+Name=Перетворити на PNG
+Exec=pt-images --png %F
+
+[Desktop Action webp]
+Name=Перетворити на WebP
+Exec=pt-images --webp %F
+
+[Desktop Action avif]
+Name=Перетворити на AVIF
+Exec=pt-images --avif %F
+
+[Desktop Action cut]
+Name=Видалити тло
+Exec=pt-images --cut %F
+
+[Desktop Action upscale]
+Name=Збільшити за допомогою ШІ
+Exec=pt-images --upscale %F
+
+[Desktop Action ocr]
+Name=Розпізнати текст
+Exec=pt-images --ocr %F
+
+[Desktop Action clean]
+Name=Видалити метадані
+Exec=pt-images --clean %F
+
+[Desktop Action compress]
+Name=Стиснути до заданого розміру
+Exec=pt-images --compress %F

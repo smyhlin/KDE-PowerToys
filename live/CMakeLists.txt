@@ -1,0 +1,8 @@
+find_package(Qt6 REQUIRED COMPONENTS Widgets DBus)
+find_package(LayerShellQt REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIVE_GST REQUIRED IMPORTED_TARGET gstreamer-app-1.0>=1.20 gstreamer-video-1.0)
+add_executable(pt-live live.cpp)
+set_target_properties(pt-live PROPERTIES AUTOMOC ON)
+target_link_libraries(pt-live PRIVATE Qt6::Widgets Qt6::DBus LayerShellQt::Interface PkgConfig::LIVE_GST)
+install(TARGETS pt-live DESTINATION bin)

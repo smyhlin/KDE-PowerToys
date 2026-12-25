@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=KDE PowerToys
+Icon=powertoys
+Exec=kde-powertoys
+Categories=Utility;Qt;KDE;
+Terminal=false

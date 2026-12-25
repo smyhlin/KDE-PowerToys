@@ -1,0 +1,31 @@
+[Desktop Entry]
+Type=Service
+MimeType=video/*;
+X-KDE-Protocols=file
+X-KDE-Submenu=Відео · PowerToys
+Icon=video-x-generic
+Actions=nvenc;audio;subs;gif;small;sheet;
+
+[Desktop Action nvenc]
+Name=Перекодувати через NVENC…
+Exec=pt-video --action nvenc %F
+
+[Desktop Action audio]
+Name=Витягти аудіодоріжки…
+Exec=pt-video --action audio %F
+
+[Desktop Action subs]
+Name=Витягти субтитри…
+Exec=pt-video --action subs %F
+
+[Desktop Action gif]
+Name=Створити GIF…
+Exec=pt-video --action gif %F
+
+[Desktop Action small]
+Name=Стиснути до 50 МБ…
+Exec=pt-video --action small %F
+
+[Desktop Action sheet]
+Name=Створити аркуш кадрів…
+Exec=pt-video --action sheet %F
