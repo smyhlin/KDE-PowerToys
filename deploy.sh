@@ -42,6 +42,12 @@ if ! systemctl --user is-active --quiet powertoys-panel.service; then
     fi
     systemctl --user start powertoys-panel.service
 elif [[ -n $changes ]]; then
+    if grep -qE 'bin/pt-shelf|shelf/shake\.js' <<<"$changes"; then
+        "$prefix/bin/pt-shelf" --stop-watch >/dev/null 2>&1 || true
+    fi
+    if grep -qE 'bin/pt-paste' <<<"$changes"; then
+        "$prefix/bin/pt-paste" --quit >/dev/null 2>&1 || true
+    fi
     systemctl --user restart powertoys-panel.service
 fi
 systemctl --user is-active powertoys-panel.service

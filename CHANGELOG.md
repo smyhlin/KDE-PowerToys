@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.1] - 2026-12-25
+
+### Fixed
+- **Universal Drag Shelf (`pt-shelf` + `shake.js`):** Fixed broken black-box window triggered by shaking an empty cursor on Wayland. Replaced in-place masking/hiding of the main shelf with a dedicated 100%-invisible `DragProbe` overlay that immediately cancels on empty-cursor `wl_pointer.enter` (<1 frame) and only opens the shelf when a real local-file drag (`wl_data_device.enter`) is active. Also tightened `shake.js` gesture thresholds and updated `deploy.sh` to cleanly restart background `pt-shelf` and `pt-paste` daemons on upgrade.
+
+### Added
+- **Universal Drag Shelf Rich Media Preview & Quick Look:** Added a toggleable live Media Preview pane inside `pt-shelf` supporting high-res images & razor-sharp SVGs on transparency checkerboard, animated GIF/WebP playback, async FFmpeg video frame thumbnails + duration/resolution/codec badges, audio tags & cover art, EPUB covers, PDF first-page previews, archive contents, and text snippets. Added `Space` / click / double-click **Quick Look (`pt-look`)** integration, `Ctrl+V` clipboard file/screenshot paste, folder support, right-click item menu, **Copy Image**, and context-aware **Open in Studio** handoff.
+
 ## [0.3.0] - 2026-12-25
 
 ### Changed — Full UX/UI Studio Overhaul (All 11 Modules)
