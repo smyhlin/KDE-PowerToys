@@ -110,7 +110,7 @@ sudo dnf install \
 ### One-Command Install & Autostart
 
 ```bash
-git clone https://github.com/<your-username>/KDE-PowerToys.git
+git clone https://github.com/smyhlin/KDE-PowerToys.git
 cd KDE-PowerToys
 ./install.sh
 ```
