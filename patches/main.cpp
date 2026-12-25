@@ -422,6 +422,8 @@ QJsonArray statusJson(const QString &lang) {
         o["name"] = pt::tr(p.nameUk, p.nameEn);
         o["summary"] = pt::tr(p.sumUk, p.sumEn);
         o["detail"] = pt::tr(p.detUk, p.detEn);
+        if (p.id == QLatin1String("ark_dnd"))
+            o["url"] = QStringLiteral("https://bugs.kde.org/show_bug.cgi?id=408233");
         o["applied"] = isApplied(p.id);
         arr.append(o);
     }
@@ -538,6 +540,13 @@ int main(int argc, char **argv) {
         d->setWordWrap(true);
         d->setEnabled(false);
         col->addWidget(d);
+        if (p.id == QLatin1String("ark_dnd")) {
+            auto *lnk = new QLabel(QStringLiteral("<a href=\"https://bugs.kde.org/show_bug.cgi?id=408233\">https://bugs.kde.org/show_bug.cgi?id=408233</a>"));
+            lnk->setOpenExternalLinks(true);
+            lnk->setTextFormat(Qt::RichText);
+            lnk->setTextInteractionFlags(Qt::TextBrowserInteraction);
+            col->addWidget(lnk);
+        }
         hl->addLayout(col, 1);
         bl->addWidget(card);
 

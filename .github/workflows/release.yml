@@ -184,7 +184,7 @@ jobs:
             - **Always-on-Top & Ghost Window Mode** (`Meta+Alt+T` / `Meta+Alt+G`): native KWin Scripting pinning, translucent Ghost mode, and a live 25–100% Window Opacity Manager with 1-click Restore All
             - **PowerRename** (Dolphin right-click): live Before → After batch renamer with RegEx, UA → Latin KMU 2010 transliteration, URL slugs, image/EPUB tokens, collision checks, and 1-click Undo
             - **File & GPU Locksmith** (Dolphin right-click): pure `/proc` scanner showing processes locking files, folders, mounts, or `/dev/nvidia*` GPUs with SIGTERM/SIGKILL controls
-          - **Patches Pack v2 (14 Reversible Plasma 6 Patches & Tweaks)**: original 8 (including Ark Universal Drag & Drop KDE #408233) + Native KDE File Picker Everywhere, Electron/Chromium Wayland & HiDPI, Baloo Dev Exclusions, Okular Ignore-DRM & Tabs, Kate Unsaved Scratchpad, and Dolphin `inode/directory` MIME Guard
+          - **Patches Pack v2 (14 Reversible Plasma 6 Patches & Tweaks)**: original 8 (including Ark Universal Drag & Drop [KDE #408233](https://bugs.kde.org/show_bug.cgi?id=408233)) + Native KDE File Picker Everywhere, Electron/Chromium Wayland & HiDPI, Baloo Dev Exclusions, Okular Ignore-DRM & Tabs, Kate Unsaved Scratchpad, and Dolphin `inode/directory` MIME Guard
           - **30 Languages** for the interface, system tray, all 27 modules, and all 14 Plasma 6 patches — auto-detected from your system locale on first launch and switchable live without restarting
           - Native control center with **Light / Dark / Auto** Breeze themes and Wayland `xdg_activation_v1` tray focus handling
           """))

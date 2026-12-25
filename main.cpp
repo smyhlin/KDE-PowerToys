@@ -777,6 +777,17 @@ class Panel : public QWidget {
             tf.setPointSizeF(tf.pointSizeF() + 0.5);
             tf.setBold(true);
             t->setFont(tf);
+            const auto issueUrl = obj.value("url").toString();
+            if (!issueUrl.isEmpty() && name.contains(QLatin1String("KDE #408233"))) {
+                QString rich = name.toHtmlEscaped();
+                rich.replace(QLatin1String("KDE #408233"),
+                             QStringLiteral("<a href=\"%1\" style=\"color:%2;\">KDE #408233</a>")
+                                 .arg(issueUrl.toHtmlEscaped(), palette().color(QPalette::Link).name()));
+                t->setTextFormat(Qt::RichText);
+                t->setOpenExternalLinks(true);
+                t->setTextInteractionFlags(Qt::TextBrowserInteraction);
+                t->setText(rich);
+            }
             headCol->addWidget(t);
 
             if (!badge.isEmpty() || rec) {

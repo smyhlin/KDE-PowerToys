@@ -55,7 +55,7 @@
 - **Copy text from anywhere (`Meta+Shift+T`)** — drag over any video, game, manga, or screenshot and OCR (`ukr+eng+rus`) lands straight in your clipboard.
 - **Pin anything on top (`Meta+Shift+P` / `Meta+Shift+M`)** — freeze a screenshot or pin a **live PipeWire mirror** of any cropped window region.
 - **Dropover-style Drag Shelf (`Meta+Shift+D`)** — shake the mouse horizontally while dragging a file to collect files across folders, rename copies, convert images, or pack to ZIP.
-- **14 Reversible Plasma 6 Patches & Tweaks** — including the version-independent **Ark Universal Drag & Drop fix (KDE #408233)**, Native KDE File Picker everywhere, Electron/Chromium native Wayland & HiDPI, Baloo dev exclusions, Okular Ignore-DRM, Kate Scratchpad, and Dolphin MIME guard.
+- **14 Reversible Plasma 6 Patches & Tweaks** — including the version-independent **Ark Universal Drag & Drop fix ([KDE #408233](https://bugs.kde.org/show_bug.cgi?id=408233))**, Native KDE File Picker everywhere, Electron/Chromium native Wayland & HiDPI, Baloo dev exclusions, Okular Ignore-DRM, Kate Scratchpad, and Dolphin MIME guard.
 - **Quick Look, KRunner Full-Text Search & KWin Layouts** — `Space` previews EPUB/PDF/PSD/SVG/video/archives/code/Markdown/fonts/3D; `Alt+Space` searches inside EPUBs and notes; `Meta+Ctrl+1…4` snaps multi-window workspaces.
 
 ---
@@ -202,7 +202,7 @@ Open the **Patches & Tweaks** tab (or click **Apply Recommended**) to fix common
 
 | Patch / Tweak | What It Fixes | Recommended |
 |---|---|:-:|
-| **Ark Universal Drag & Drop (KDE #408233)** | Version-independent Qt6 hook (`libpt-ark-dnd.so`) adding `text/uri-list` via Ark's public D-Bus `DndExtract` API — works in browsers, Telegram, Kate, and survives `ark` updates. | ★ |
+| **Ark Universal Drag & Drop ([KDE #408233](https://bugs.kde.org/show_bug.cgi?id=408233))** | Version-independent Qt6 hook (`libpt-ark-dnd.so`) adding `text/uri-list` via Ark's public D-Bus `DndExtract` API — works in browsers, Telegram, Kate, and survives `ark` updates. | ★ |
 | **Klipper Image Persistence & 100 Items** | Saves copied images in clipboard history (`SaveImages=true`), prevents clearing on app exit, and raises history from 20 → 100. | ★ |
 | **Spectacle Instant Copy & Auto-Save** | Automatically copies screenshots to clipboard and saves silently without extra dialogs. | ★ |
 | **Dolphin Power-User Defaults** | Opens external folders in new tabs, remembers tabs, and displays the full path in the bar and titlebar. | ★ |
