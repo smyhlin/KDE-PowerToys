@@ -1,2 +1,6 @@
-install(PROGRAMS video.py DESTINATION bin RENAME pt-video)
+find_package(Qt6 REQUIRED COMPONENTS Widgets)
+add_executable(pt-video main.cpp)
+set_target_properties(pt-video PROPERTIES AUTOMOC ON)
+target_link_libraries(pt-video PRIVATE Qt6::Widgets)
+install(TARGETS pt-video DESTINATION bin)
 install(PROGRAMS pt-video.desktop DESTINATION share/kio/servicemenus)

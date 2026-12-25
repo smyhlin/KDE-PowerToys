@@ -1,2 +1,6 @@
-install(PROGRAMS images.py DESTINATION bin RENAME pt-images)
+find_package(Qt6 REQUIRED COMPONENTS Widgets)
+add_executable(pt-images main.cpp)
+set_target_properties(pt-images PROPERTIES AUTOMOC ON)
+target_link_libraries(pt-images PRIVATE Qt6::Widgets)
+install(TARGETS pt-images DESTINATION bin)
 install(PROGRAMS pt-images.desktop DESTINATION share/kio/servicemenus)

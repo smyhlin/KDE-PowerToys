@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Service
+MimeType=all/allfiles;inode/directory;
+X-KDE-Protocol=file
+Actions=rename;
+
+[Desktop Action rename]
+Name=PowerRename (Пакетне перейменування)…
+Name[en]=PowerRename (Batch Rename)…
+Icon=edit-rename
+Exec=pt-rename %F

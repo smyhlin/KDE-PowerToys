@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.22)
+find_package(Qt6 REQUIRED COMPONENTS Widgets DBus)
+add_executable(pt-color main.cpp)
+target_link_libraries(pt-color PRIVATE Qt6::Widgets Qt6::DBus)
+install(TARGETS pt-color DESTINATION bin)

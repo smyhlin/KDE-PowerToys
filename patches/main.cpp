@@ -1,0 +1,580 @@
+#include <QtWidgets>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include "../theme_i18n.h"
+
+namespace {
+
+struct KEntry {
+    QString file, group, key, onVal, offVal; // offVal == "__DELETE__" deletes key
+};
+
+struct PatchDef {
+    QString id, icon, reload;
+    bool recommended;
+    QString badgeUk, badgeEn;
+    QString nameUk, nameEn;
+    QString sumUk, sumEn;
+    QString detUk, detEn;
+    QList<KEntry> kentries;
+    QString checkFile, checkGroup, checkKey, checkExpected;
+};
+
+constexpr auto kArkMarker = "# Managed by KDE PowerToys (ark_dnd)";
+constexpr auto kManagedStart = "# >>> KDE PowerToys managed >>>";
+constexpr auto kManagedEnd = "# <<< KDE PowerToys managed <<<";
+
+QString installRoot() {
+    return QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("..");
+}
+
+QString arkLibPath() {
+    const QString rel = QDir::cleanPath(installRoot() + "/lib/pt-patches/libpt-ark-dnd.so");
+    if (QFileInfo::exists(rel)) return rel;
+    const QString loc = QDir::homePath() + "/.local/lib/pt-patches/libpt-ark-dnd.so";
+    if (QFileInfo::exists(loc)) return loc;
+    return "/usr/lib/pt-patches/libpt-ark-dnd.so";
+}
+
+QString kread(const QString &file, const QString &group, const QString &key, const QString &def = {}) {
+    QProcess p;
+    p.start("kreadconfig6", {"--file", file, "--group", group, "--key", key, "--default", def});
+    p.waitForFinished(4000);
+    return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+}
+
+void kwrite(const QString &file, const QString &group, const QString &key, const QString &val) {
+    QStringList args{"--notify", "--file", file, "--group", group, "--key", key};
+    if (val == "__DELETE__") {
+        args << "--delete";
+    } else {
+        if (val == "true" || val == "false") args << "--type" << "bool";
+        args << val;
+    }
+    QProcess p;
+    p.start("kwriteconfig6", args);
+    p.waitForFinished(4000);
+}
+
+void reloadSubsystem(const QString &kind) {
+    if (kind == "kwin" || kind == "plasma") {
+        QProcess::execute("dbus-send", {"--session", "--type=signal", "/KGlobalSettings",
+                                        "org.kde.KGlobalSettings.notifyChange", "int32:3", "int32:0"});
+        QProcess::execute("qdbus6", {"org.kde.KWin", "/KWin", "org.kde.KWin.reconfigure"});
+    } else if (kind == "klipper") {
+        QProcess::execute("qdbus6", {"org.kde.klipper", "/klipper", "org.kde.klipper.klipper.reloadConfig"});
+    } else if (kind == "baloo") {
+        QProcess::startDetached("balooctl6", {"check"});
+    }
+}
+
+bool readFileText(const QString &path, QString &out) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    out = QString::fromUtf8(f.readAll());
+    return true;
+}
+
+bool writeFileText(const QString &path, const QString &text, QFile::Permissions perms = {}) {
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    f.write(text.toUtf8());
+    if (!f.commit()) return false;
+    if (perms != QFile::Permissions{}) QFile::setPermissions(path, perms);
+    return true;
+}
+
+bool setManagedBlock(const QString &path, const QString &blockBody, bool enable) {
+    QString existing;
+    readFileText(path, existing);
+    const int s = existing.indexOf(kManagedStart);
+    const int e = existing.indexOf(kManagedEnd);
+    if (s >= 0 && e > s) {
+        int endPos = e + int(strlen(kManagedEnd));
+        if (endPos < existing.size() && existing[endPos] == '\n') ++endPos;
+        existing.remove(s, endPos - s);
+    }
+    if (!enable) {
+        if (existing.trimmed().isEmpty()) {
+            QFile::remove(path);
+            return true;
+        }
+        return writeFileText(path, existing);
+    }
+    if (!existing.isEmpty() && !existing.endsWith('\n')) existing += '\n';
+    existing += QString(kManagedStart) + "\n" + blockBody.trimmed() + "\n" + kManagedEnd + "\n";
+    return writeFileText(path, existing);
+}
+
+bool hasManagedBlock(const QString &path) {
+    QString text;
+    return readFileText(path, text) && text.contains(kManagedStart);
+}
+
+const QList<PatchDef> &allPatches() {
+    static const QList<PatchDef> list = {
+        {
+            "ark_dnd", "ark", "", true,
+            "Патч Ark", "Ark Patch",
+            "Ark: універсальний Drag & Drop (KDE #408233)",
+            "Ark: Universal Drag & Drop (KDE #408233)",
+            "Дозволяє перетягувати файли з архівів Ark напряму в браузери, Telegram, Kate та будь-які програми.",
+            "Drag files directly from Ark archives into browsers, Telegram, Kate, and any app accepting file drops.",
+            "Версійно-незалежний Qt6-хук (libpt-ark-dnd.so): використовує публічний D-Bus API Ark і переживає оновлення.",
+            "Version-independent Qt6 hook (libpt-ark-dnd.so): invokes Ark’s public D-Bus API and survives future ark updates.",
+            {}, {}, {}, {}, {}
+        },
+        {
+            "klipper_images", "klipper", "klipper", true,
+            "Klipper", "Klipper",
+            "Klipper: збереження зображень і 100 записів історії",
+            "Klipper: Save Images & 100-Item History",
+            "Вмикає збереження скопійованих зображень в історії буфера Plasma та розширює ліміт із 20 до 100.",
+            "Stores copied images in Plasma’s clipboard history and raises the cap from 20 to 100 items.",
+            "klipperrc: SaveImages=true, KeepClipboardContents=true, NoEmptyClipboard=true, MaxClipItems=100.",
+            "klipperrc: SaveImages=true, KeepClipboardContents=true, NoEmptyClipboard=true, MaxClipItems=100.",
+            {
+                {"klipperrc", "General", "SaveImages", "true", "false"},
+                {"klipperrc", "General", "KeepClipboardContents", "true", "true"},
+                {"klipperrc", "General", "NoEmptyClipboard", "true", "true"},
+                {"klipperrc", "General", "MaxClipItems", "100", "20"},
+            },
+            "klipperrc", "General", "SaveImages", "true"
+        },
+        {
+            "spectacle_instant", "spectacle", "", true,
+            "Spectacle", "Spectacle",
+            "Spectacle: миттєве копіювання і тихе автозбереження",
+            "Spectacle: Instant Copy & Silent Auto-Save",
+            "Після скриншота зображення автоматично копіюється в буфер обміну та зберігається без зайвих діалогів.",
+            "Automatically copies screenshots to clipboard and saves silently without extra dialogs.",
+            "spectaclerc: clipboardGroup=PostScreenshotCopyImage, autoSaveImage=true, quitAfterSaveCopyExport=true.",
+            "spectaclerc: clipboardGroup=PostScreenshotCopyImage, autoSaveImage=true, quitAfterSaveCopyExport=true.",
+            {
+                {"spectaclerc", "General", "clipboardGroup", "PostScreenshotCopyImage", "PostScreenshotDoNothing"},
+                {"spectaclerc", "General", "autoSaveImage", "true", "false"},
+                {"spectaclerc", "GuiConfig", "quitAfterSaveCopyExport", "true", "false"},
+            },
+            "spectaclerc", "General", "clipboardGroup", "PostScreenshotCopyImage"
+        },
+        {
+            "dolphin_power", "system-file-manager", "", true,
+            "Dolphin", "Dolphin",
+            "Dolphin: вкладки, повний шлях і прев’ю великих файлів",
+            "Dolphin: Tabs, Full Path & Large File Thumbnails",
+            "Зовнішні теки відкриваються в новій вкладці, видно повний шлях і працюють мініатюри на зовнішніх дисках.",
+            "Opens external folders in new tabs, displays full paths, and unlocks thumbnails on external drives.",
+            "dolphinrc: OpenExternallyCalledFolderInNewTab=true, ShowFullPath=true, ShowFullPathInTitlebar=true, MaximumRemoteSize=52428800.",
+            "dolphinrc: OpenExternallyCalledFolderInNewTab=true, ShowFullPath=true, ShowFullPathInTitlebar=true, MaximumRemoteSize=52428800.",
+            {
+                {"dolphinrc", "General", "OpenExternallyCalledFolderInNewTab", "true", "false"},
+                {"dolphinrc", "General", "RememberOpenedTabs", "true", "true"},
+                {"dolphinrc", "General", "ShowFullPath", "true", "false"},
+                {"dolphinrc", "General", "ShowFullPathInTitlebar", "true", "false"},
+                {"kdeglobals", "PreviewSettings", "MaximumRemoteSize", "52428800", "__DELETE__"},
+            },
+            "dolphinrc", "General", "OpenExternallyCalledFolderInNewTab", "true"
+        },
+        {
+            "kwin_focus", "preferences-system-windows", "kwin", true,
+            "KWin", "KWin",
+            "KWin: захист від «крадіжки фокусу»",
+            "KWin: Focus Stealing Prevention",
+            "Фонові вікна та спливаючі діалоги не перехоплюють клавіатуру, коли ви друкуєте.",
+            "Prevents background apps and popups from stealing keyboard focus while typing.",
+            "kwinrc [Windows]: FocusStealingPreventionLevel=2 + живий KWin.reconfigure.",
+            "kwinrc [Windows]: FocusStealingPreventionLevel=2 + live KWin.reconfigure.",
+            {{"kwinrc", "Windows", "FocusStealingPreventionLevel", "2", "1"}},
+            "kwinrc", "Windows", "FocusStealingPreventionLevel", "2"
+        },
+        {
+            "kwin_center", "window-new", "kwin", true,
+            "KWin", "KWin",
+            "KWin: нові вікна по центру екрана",
+            "KWin: Center New Windows",
+            "Нові вікна відкриваються акуратно по центру активного монітора замість випадкового кута.",
+            "Places newly opened windows neatly centered on the active monitor.",
+            "kwinrc [Windows]: Placement=Centered + живий KWin.reconfigure.",
+            "kwinrc [Windows]: Placement=Centered + live KWin.reconfigure.",
+            {{"kwinrc", "Windows", "Placement", "Centered", "__DELETE__"}},
+            "kwinrc", "Windows", "Placement", "Centered"
+        },
+        {
+            "portal_everywhere", "document-open-folder", "", true,
+            "Portal", "Portal",
+            "Нативний діалог файлів KDE у GTK / Firefox / Electron",
+            "Native KDE File Picker Everywhere (GTK / Portal)",
+            "Змушує GTK-програми та браузери використовувати рідний діалог файлів KDE Plasma замість чужого GTK-вікна.",
+            "Forces GTK and cross-toolkit apps to use Plasma’s native KDE file picker with Places and previews.",
+            "~/.config/environment.d/90-kde-powertoys-portal.conf: GTK_USE_PORTAL=1 (діє після повторного входу).",
+            "~/.config/environment.d/90-kde-powertoys-portal.conf: GTK_USE_PORTAL=1 (takes effect on next login).",
+            {}, {}, {}, {}, {}
+        },
+        {
+            "electron_wayland", "preferences-desktop-display", "", true,
+            "Wayland HiDPI", "Wayland HiDPI",
+            "Electron / Chromium: нативний Wayland, чіткий HiDPI та IME",
+            "Electron / Chromium: Native Wayland, Crisp HiDPI & IME",
+            "Прибирає розмитий XWayland-текст і ламаний ввід у VS Code, Electron і Chromium на Wayland.",
+            "Eliminates blurry XWayland text and broken Wayland IME in Electron, Chromium, and VS Code.",
+            "Керований блок --ozone-platform-hint=auto --enable-wayland-ime у ~/.config/{electron,code,chromium}-flags.conf.",
+            "Managed --ozone-platform-hint=auto --enable-wayland-ime block in ~/.config/{electron,code,chromium}-flags.conf.",
+            {}, {}, {}, {}, {}
+        },
+        {
+            "tame_baloo", "edit-find", "baloo", true,
+            "Baloo", "Baloo",
+            "Baloo: виключити теки розробки (node_modules, .venv, build, .git)",
+            "Tame Baloo: Exclude Dev & Model Folders",
+            "Забороняє індексатору Baloo навантажувати CPU й SSD на величезних теках розробки та AI-моделях.",
+            "Stops KDE’s Baloo indexer from burning CPU/SSD on build artifacts, virtualenvs, and model weights.",
+            "baloofilerc [Basic Settings]: виключення node_modules, .venv, build, target, .cargo, .git, __pycache__, *.gguf, *.safetensors.",
+            "baloofilerc [Basic Settings]: excludes node_modules, .venv, build, target, .cargo, .git, __pycache__, *.gguf, *.safetensors.",
+            {
+                {"baloofilerc", "Basic Settings", "exclude filters",
+                 "*~,*.part,*.o,*.la,*.lo,*.loT,*.moc,moc_*.cpp,qrc_*.cpp,ui_*.h,cmake_install.cmake,CMakeCache.txt,CTestTestfile.cmake,libtool,config.status,confdefs.h,autom4te,conftest,confstat,Makefile.am,*.gcode,.ninja_deps,.ninja_log,build.ninja,*.csproj,*.m4,*.rej,*.gmo,*.pc,*.omf,*.aux,*.tmp,*.po,*.vm*,*.nvram,*.rcore,*.swp,*.swap,lzo,litmain.sh,*.orig,.histfile.*,.xsession-errors*,*.map,*.so,*.a,*.db,*.qrc,*.ini,*.init,*.img,*.vdi,*.vbox*,vbox.log,*.qcow2,*.vmdk,*.vhd,*.vhdx,*.sql,*.sql.gz,*.ytdl,*.class,*.pyc,*.pyo,*.elc,*.qmlc,*.jsc,*.fastq,*.fq,*.gb,*.fasta,*.fna,*.gbff,*.faa,po,CVS,.svn,.git,_darcs,.bzr,.hg,CMakeFiles,CMakeTmp,CMakeTmpQmake,.moc,.obj,.pch,.uic,.npm,.yarn,.yarn-cache,__pycache__,node_modules,node_packages,nbproject,.venv,venv,build,target,.cargo,*.gguf,*.safetensors,*.pth,*.ckpt",
+                 "__DELETE__"},
+            },
+            "baloofilerc", "Basic Settings", "exclude filters", ""
+        },
+        {
+            "okular_power", "okular", "", true,
+            "Okular", "Okular",
+            "Okular: вкладки для PDF та ігнорування DRM-обмежень копіювання",
+            "Okular: Open PDFs in Tabs & Ignore Copy-DRM",
+            "Відкриває нові PDF у вкладках одного вікна й дозволяє копіювати текст із PDF із забороною копіювання.",
+            "Opens PDFs in tabs inside one window and lets you copy text from copy-restricted PDFs.",
+            "okularpartrc [General]: ObeyDRM=false; okularrc [General]: ShellOpenFileInTabs=true.",
+            "okularpartrc [General]: ObeyDRM=false; okularrc [General]: ShellOpenFileInTabs=true.",
+            {
+                {"okularpartrc", "General", "ObeyDRM", "false", "true"},
+                {"okularrc", "General", "ShellOpenFileInTabs", "true", "false"},
+            },
+            "okularpartrc", "General", "ObeyDRM", "false"
+        },
+        {
+            "kate_scratchpad", "kate", "", true,
+            "Kate", "Kate",
+            "Kate: режим чернеток без запитів «Зберегти файл?»",
+            "Kate: Crash-Proof Unsaved Scratchpad Mode",
+            "Зберігає незбережені вкладки Kate при закритті (як у Notepad++ / VS Code) без набридливих діалогів.",
+            "Stashes untitled and unsaved tabs across closes/restarts (like Notepad++ / VS Code) without nag dialogs.",
+            "katerc [General]: Stash new unsaved files=true, Stash unsaved file changes=true.",
+            "katerc [General]: Stash new unsaved files=true, Stash unsaved file changes=true.",
+            {
+                {"katerc", "General", "Stash new unsaved files", "true", "false"},
+                {"katerc", "General", "Stash unsaved file changes", "true", "false"},
+            },
+            "katerc", "General", "Stash new unsaved files", "true"
+        },
+        {
+            "mime_repair", "inode-directory", "", true,
+            "MIME", "MIME",
+            "Ремонт MIME: завжди відкривати теки в Dolphin",
+            "MIME Guard: Always Open Folders in Dolphin",
+            "Виправляє викрадення асоціації inode/directory (коли теки починають відкриватися у VS Code чи Wine).",
+            "Repairs hijacked inode/directory associations when VS Code, Wine, or Flatpaks steal folder opening.",
+            "mimeapps.list [Default Applications]: inode/directory=org.kde.dolphin.desktop.",
+            "mimeapps.list [Default Applications]: inode/directory=org.kde.dolphin.desktop.",
+            {{"mimeapps.list", "Default Applications", "inode/directory", "org.kde.dolphin.desktop", "__DELETE__"}},
+            "mimeapps.list", "Default Applications", "inode/directory", "org.kde.dolphin.desktop"
+        },
+        {
+            "kwin_snappy", "preferences-desktop-effects", "plasma", false,
+            "Plasma", "Plasma",
+            "Plasma: швидші анімації інтерфейсу (×2)",
+            "Plasma: Snappier Animations (2×)",
+            "Прискорює анімації вікон, меню та Plasma вдвічі — інтерфейс відчувається чуйнішим без втрати плавності.",
+            "Makes window, menu, and Plasma animations twice as fast for a snappier feel while staying smooth.",
+            "kdeglobals [KDE]: AnimationDurationFactor=0.5 з --notify + KGlobalSettings.notifyChange + KWin.reconfigure.",
+            "kdeglobals [KDE]: AnimationDurationFactor=0.5 with --notify + KGlobalSettings.notifyChange + KWin.reconfigure.",
+            {{"kdeglobals", "KDE", "AnimationDurationFactor", "0.5", "__DELETE__"}},
+            "kdeglobals", "KDE", "AnimationDurationFactor", "0.5"
+        },
+        {
+            "wayland_no_midpaste", "input-mouse", "kwin", false,
+            "Wayland", "Wayland",
+            "Wayland: вимкнути вставку середньою кнопкою миші",
+            "Wayland: Disable Middle-Click Paste",
+            "Прибирає випадкову вставку виділеного тексту при натисканні на коліщатко миші під час прокрутки.",
+            "Prevents accidental primary-selection pasting when clicking the scroll wheel.",
+            "kwinrc [Wayland]: EnablePrimarySelection=false + живий KWin.reconfigure.",
+            "kwinrc [Wayland]: EnablePrimarySelection=false + live KWin.reconfigure.",
+            {{"kwinrc", "Wayland", "EnablePrimarySelection", "false", "true"}},
+            "kwinrc", "Wayland", "EnablePrimarySelection", "false"
+        },
+    };
+    return list;
+}
+
+bool isApplied(const QString &id) {
+    if (id == "ark_dnd") {
+        QSettings s("KDEPowerToys", "kde-powertoys");
+        const bool enabled = s.value("patches/ark_dnd", true).toBool();
+        QString txt;
+        const QString bin = QDir::homePath() + "/.local/bin/ark";
+        return enabled && QFileInfo::exists(arkLibPath()) && QFileInfo(bin).isExecutable() &&
+               readFileText(bin, txt) && txt.contains("libpt-ark-dnd.so");
+    }
+    if (id == "portal_everywhere") {
+        return QFileInfo::exists(QDir::homePath() + "/.config/environment.d/90-kde-powertoys-portal.conf");
+    }
+    if (id == "electron_wayland") {
+        return hasManagedBlock(QDir::homePath() + "/.config/electron-flags.conf");
+    }
+    if (id == "tame_baloo") {
+        return kread("baloofilerc", "Basic Settings", "exclude filters").contains("*.safetensors");
+    }
+    for (const auto &p : allPatches()) {
+        if (p.id == id) {
+            return kread(p.checkFile, p.checkGroup, p.checkKey).compare(p.checkExpected, Qt::CaseInsensitive) == 0;
+        }
+    }
+    return false;
+}
+
+bool setPatch(const QString &id, bool enable, QString *errOut = nullptr) {
+    if (id == "ark_dnd") {
+        QSettings s("KDEPowerToys", "kde-powertoys");
+        s.setValue("patches/ark_dnd", enable);
+        s.sync();
+        const QString bin = QDir::homePath() + "/.local/bin/ark";
+        const QString desk = QDir::homePath() + "/.local/share/applications/org.kde.ark.desktop";
+        if (enable) {
+            const QString lib = arkLibPath();
+            if (!QFileInfo::exists(lib)) {
+                if (errOut) *errOut = "Missing library: " + lib;
+                return false;
+            }
+            const QString script = QString(
+                "#!/bin/sh\n%1\nLIB=\"%2\"\n"
+                "if [ ! -r \"$LIB\" ]; then LIB=\"$HOME/.local/lib/pt-patches/libpt-ark-dnd.so\"; fi\n"
+                "if [ ! -r \"$LIB\" ]; then LIB=\"/usr/lib/pt-patches/libpt-ark-dnd.so\"; fi\n"
+                "if [ -r \"$LIB\" ]; then\n    export LD_PRELOAD=\"$LIB${LD_PRELOAD:+:$LD_PRELOAD}\"\nfi\n"
+                "exec /usr/bin/ark \"$@\"\n").arg(kArkMarker, lib);
+            if (!writeFileText(bin, script,
+                               QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner |
+                               QFile::ReadGroup | QFile::ExeGroup | QFile::ReadOther | QFile::ExeOther)) {
+                if (errOut) *errOut = "Cannot write " + bin;
+                return false;
+            }
+            QString sysDesk;
+            if (readFileText("/usr/share/applications/org.kde.ark.desktop", sysDesk)) {
+                QStringList outLines;
+                for (auto line : sysDesk.split('\n')) {
+                    if (line.startsWith("Exec=/usr/bin/ark")) line.replace(0, 17, "Exec=" + bin);
+                    else if (line.startsWith("Exec=ark")) line.replace(0, 8, "Exec=" + bin);
+                    outLines << line;
+                }
+                writeFileText(desk, outLines.join('\n'));
+                QProcess::startDetached("kbuildsycoca6", {});
+            }
+        } else {
+            QString txt;
+            if (readFileText(bin, txt) && txt.contains(kArkMarker)) {
+                QFile::remove(bin);
+                QString dtxt;
+                if (readFileText(desk, dtxt) && dtxt.contains(bin)) {
+                    QFile::remove(desk);
+                    QProcess::startDetached("kbuildsycoca6", {});
+                }
+            }
+        }
+        return true;
+    }
+    if (id == "portal_everywhere") {
+        const QString p = QDir::homePath() + "/.config/environment.d/90-kde-powertoys-portal.conf";
+        if (enable) return writeFileText(p, QString(kManagedStart) + "\nGTK_USE_PORTAL=1\n" + kManagedEnd + "\n");
+        QFile::remove(p);
+        return true;
+    }
+    if (id == "electron_wayland") {
+        const QString flags = "--ozone-platform-hint=auto\n--enable-wayland-ime";
+        bool ok = true;
+        for (const char *name : {"electron-flags.conf", "code-flags.conf", "chromium-flags.conf"}) {
+            ok = setManagedBlock(QDir::homePath() + "/.config/" + name, flags, enable) && ok;
+        }
+        return ok;
+    }
+    for (const auto &p : allPatches()) {
+        if (p.id != id) continue;
+        for (const auto &e : p.kentries) {
+            kwrite(e.file, e.group, e.key, enable ? e.onVal : e.offVal);
+        }
+        reloadSubsystem(p.reload);
+        return true;
+    }
+    if (errOut) *errOut = "Unknown patch: " + id;
+    return false;
+}
+
+QJsonArray statusJson(const QString &lang) {
+    const bool uk = (lang == "uk");
+    QJsonArray arr;
+    for (const auto &p : allPatches()) {
+        QJsonObject o;
+        o["id"] = p.id;
+        o["icon"] = p.icon;
+        o["recommended"] = p.recommended;
+        o["badge"] = uk ? p.badgeUk : p.badgeEn;
+        o["name"] = uk ? p.nameUk : p.nameEn;
+        o["summary"] = uk ? p.sumUk : p.sumEn;
+        o["detail"] = uk ? p.detUk : p.detEn;
+        o["applied"] = isApplied(p.id);
+        arr.append(o);
+    }
+    return arr;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    // Handle pure CLI flags fast without even needing a display server
+    QStringList rawArgs;
+    for (int i = 1; i < argc; ++i) rawArgs << QString::fromLocal8Bit(argv[i]);
+    QString langOverride;
+    for (int i = 0; i + 1 < rawArgs.size(); ++i) {
+        if (rawArgs[i] == "--lang") langOverride = rawArgs[i + 1];
+    }
+    const bool cliMode = rawArgs.contains("--status") || rawArgs.contains("--apply") ||
+                         rawArgs.contains("--revert") || rawArgs.contains("--apply-recommended") ||
+                         rawArgs.contains("--reset-all");
+    if (cliMode) {
+        QCoreApplication app(argc, argv);
+        const QString lang = (langOverride == "uk" || langOverride == "en") ? langOverride : pt::resolvedLang();
+        if (rawArgs.contains("--status")) {
+            QTextStream(stdout) << QString::fromUtf8(QJsonDocument(statusJson(lang)).toJson(QJsonDocument::Compact)) << "\n";
+            return 0;
+        }
+        QString err;
+        if (rawArgs.contains("--apply-recommended")) {
+            for (const auto &p : allPatches())
+                if (p.recommended && !setPatch(p.id, true, &err)) {
+                    QTextStream(stderr) << err << "\n";
+                    return 1;
+                }
+            return 0;
+        }
+        if (rawArgs.contains("--reset-all")) {
+            for (const auto &p : allPatches()) setPatch(p.id, false, &err);
+            return 0;
+        }
+        for (int i = 0; i + 1 < rawArgs.size(); ++i) {
+            if (rawArgs[i] == "--apply" || rawArgs[i] == "--revert") {
+                if (!setPatch(rawArgs[i + 1], rawArgs[i] == "--apply", &err)) {
+                    QTextStream(stderr) << err << "\n";
+                    return 2;
+                }
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    QApplication app(argc, argv);
+    pt::applyTheme(app);
+    const bool uk = (langOverride == "uk") || (langOverride != "en" && pt::isUkrainian());
+
+    QWidget win;
+    win.setWindowTitle(uk ? "Системні патчі та твіки Plasma 6 · KDE PowerToys"
+                          : "Plasma 6 System Patches & Tweaks · KDE PowerToys");
+    win.resize(760, 640);
+    auto *root = new QVBoxLayout(&win);
+    root->setContentsMargins(18, 16, 18, 14);
+    root->setSpacing(12);
+
+    auto *title = new QLabel(uk ? "Системні патчі та твіки Plasma 6" : "Plasma 6 System Patches & Tweaks");
+    auto tf = title->font();
+    tf.setPointSize(15);
+    tf.setBold(true);
+    title->setFont(tf);
+    root->addWidget(title);
+
+    auto *bar = new QHBoxLayout;
+    auto *recBtn = new QPushButton(QIcon::fromTheme("dialog-ok-apply"),
+                                   uk ? "Застосувати рекомендовані" : "Apply Recommended");
+    auto *rstBtn = new QPushButton(QIcon::fromTheme("edit-undo"),
+                                   uk ? "Скинути всі" : "Reset All");
+    bar->addWidget(recBtn);
+    bar->addWidget(rstBtn);
+    bar->addStretch();
+    root->addLayout(bar);
+
+    auto *scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto *body = new QWidget;
+    auto *bl = new QVBoxLayout(body);
+    bl->setSpacing(10);
+
+    QHash<QString, QCheckBox *> boxes;
+    auto *status = new QLabel(uk ? "Готово" : "Ready");
+
+    for (const auto &p : allPatches()) {
+        auto *card = new QFrame;
+        card->setFrameShape(QFrame::StyledPanel);
+        auto *hl = new QHBoxLayout(card);
+        hl->setContentsMargins(12, 10, 12, 10);
+        auto *ic = new QLabel;
+        ic->setPixmap(QIcon::fromTheme(p.icon, QIcon::fromTheme("configure")).pixmap(26, 26));
+        hl->addWidget(ic, 0, Qt::AlignTop);
+        auto *col = new QVBoxLayout;
+        const QString label = (uk ? p.nameUk : p.nameEn) + (p.recommended ? (uk ? "  ★ Рекомендовано" : "  ★ Recommended") : "");
+        auto *cb = new QCheckBox(label);
+        auto bf = cb->font();
+        bf.setBold(true);
+        cb->setFont(bf);
+        cb->setChecked(isApplied(p.id));
+        boxes.insert(p.id, cb);
+        col->addWidget(cb);
+        auto *s = new QLabel(uk ? p.sumUk : p.sumEn);
+        s->setWordWrap(true);
+        col->addWidget(s);
+        auto *d = new QLabel(uk ? p.detUk : p.detEn);
+        d->setWordWrap(true);
+        d->setEnabled(false);
+        col->addWidget(d);
+        hl->addLayout(col, 1);
+        bl->addWidget(card);
+
+        QObject::connect(cb, &QCheckBox::toggled, &win, [pid = p.id, status, cb](bool on) {
+            QString err;
+            if (!setPatch(pid, on, &err)) {
+                QMessageBox::warning(nullptr, "KDE PowerToys", err);
+                cb->blockSignals(true);
+                cb->setChecked(!on);
+                cb->blockSignals(false);
+                return;
+            }
+            status->setText(pid + " → " + (on ? "ON" : "OFF"));
+        });
+    }
+    bl->addStretch();
+    scroll->setWidget(body);
+    root->addWidget(scroll, 1);
+    root->addWidget(status);
+
+    auto refresh = [&] {
+        for (auto it = boxes.begin(); it != boxes.end(); ++it) {
+            it.value()->blockSignals(true);
+            it.value()->setChecked(isApplied(it.key()));
+            it.value()->blockSignals(false);
+        }
+    };
+    QObject::connect(recBtn, &QPushButton::clicked, &win, [&] {
+        for (const auto &p : allPatches()) if (p.recommended) setPatch(p.id, true);
+        refresh();
+        status->setText(uk ? "Рекомендовані патчі застосовано." : "Recommended patches applied.");
+    });
+    QObject::connect(rstBtn, &QPushButton::clicked, &win, [&] {
+        for (const auto &p : allPatches()) setPatch(p.id, false);
+        refresh();
+        status->setText(uk ? "Усі твіки скинуто." : "All tweaks reset.");
+    });
+
+    win.show();
+    return app.exec();
+}

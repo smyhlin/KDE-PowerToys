@@ -3,6 +3,7 @@
 #include <LayerShellQt/Window>
 #include <gst/app/gstappsink.h>
 #include <gst/video/video.h>
+#include "../theme_i18n.h"
 
 namespace {
 constexpr auto portal = "org.freedesktop.portal.Desktop";
@@ -110,10 +111,10 @@ class Pin : public QWidget {
     }
 public:
     explicit Pin(Preview &preview) : QWidget(nullptr, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint), source(preview) {
-        setWindowTitle("Живий фрагмент");
+        setWindowTitle(pt::tr("Живий фрагмент", "Live Crop"));
         setCursor(Qt::SizeAllCursor);
         auto closeButton = new QPushButton("×", this);
-        closeButton->setToolTip("Зупинити трансляцію");
+        closeButton->setToolTip(pt::tr("Зупинити трансляцію", "Stop stream"));
         closeButton->setFixedSize(30, 30);
         closeButton->setCursor(Qt::ArrowCursor);
         connect(closeButton, &QPushButton::clicked, this, &QWidget::close);
@@ -139,7 +140,7 @@ class Live : public QWidget {
     Preview preview;
     std::unique_ptr<Pin> pin;
     QLabel *status = new QLabel;
-    QPushButton *choose = new QPushButton("Вибрати вікно або екран");
+    QPushButton *choose = new QPushButton(pt::tr("Вибрати вікно або екран", "Choose Window or Screen"));
     QDBusConnection bus = QDBusConnection::sessionBus();
     QString handle, pending, stage;
     QDBusUnixFileDescriptor remote;
@@ -182,18 +183,18 @@ class Live : public QWidget {
         args << options;
         pending = QString(desktop) + "/request/" + bus.baseService().mid(1).replace('.', '_') + '/' + token;
         if (!bus.connect(portal, pending, request, "Response", this, SLOT(response(uint,QVariantMap))))
-            return fail("Не вдалося підключитися до порталу.");
+            return fail(pt::tr("Не вдалося підключитися до порталу.", "Could not connect to portal."));
         auto msg = QDBusMessage::createMethodCall(portal, desktop, cast, method);
         msg.setArguments(args);
         QDBusReply<QDBusObjectPath> result = bus.call(msg);
-        if (!result.isValid()) return fail("Помилка порталу: " + result.error().message());
-        if (result.value().path() != pending) return fail("Портал повернув неочікуваний ідентифікатор запиту.");
+        if (!result.isValid()) return fail(pt::tr("Помилка порталу: ", "Portal error: ") + result.error().message());
+        if (result.value().path() != pending) return fail(pt::tr("Портал повернув неочікуваний ідентифікатор запиту.", "Portal returned an unexpected request handle."));
     }
     void stream(uint node) {
         auto msg = QDBusMessage::createMethodCall(portal, desktop, cast, "OpenPipeWireRemote");
         msg << QVariant::fromValue(QDBusObjectPath(handle)) << QVariantMap{};
         QDBusReply<QDBusUnixFileDescriptor> reply = bus.call(msg);
-        if (!reply.isValid() || !reply.value().isValid()) return fail("Помилка PipeWire: " + reply.error().message());
+        if (!reply.isValid() || !reply.value().isValid()) return fail(pt::tr("Помилка PipeWire: ", "PipeWire error: ") + reply.error().message());
         remote = reply.value();
         const auto description = QString("pipewiresrc fd=%1 path=%2 always-copy=true ! videoconvert ! "
             "video/x-raw,format=BGRA ! appsink name=frames sync=false max-buffers=1 drop=true enable-last-sample=false")
@@ -203,19 +204,19 @@ class Live : public QWidget {
         if (error) {
             QString reason = QString::fromUtf8(error->message);
             g_error_free(error);
-            return fail("Не вдалося відкрити відеопотік: " + reason);
+            return fail(pt::tr("Не вдалося відкрити відеопотік: ", "Failed to open video stream: ") + reason);
         }
         sink = GST_APP_SINK(gst_bin_get_by_name(GST_BIN(pipeline), "frames"));
         messages = gst_element_get_bus(pipeline);
         if (gst_element_set_state(pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE)
-            return fail("Не вдалося запустити трансляцію.");
-        status->setText("Очікуємо на перший кадр…");
+            return fail(pt::tr("Не вдалося запустити трансляцію.", "Failed to start playback."));
+        status->setText(pt::tr("Очікуємо на перший кадр…", "Waiting for first frame…"));
         timer.start(33);
     }
     void refresh() {
         if (auto m = gst_bus_pop_filtered(messages, GstMessageType(GST_MESSAGE_ERROR | GST_MESSAGE_EOS))) {
             gst_message_unref(m);
-            return fail("Трансляцію завершено.");
+            return fail(pt::tr("Трансляцію завершено.", "Stream ended."));
         }
         auto sample = gst_app_sink_try_pull_sample(sink, 0);
         if (!sample) return;
@@ -225,7 +226,7 @@ class Live : public QWidget {
             !gst_video_frame_map(frame, &info, gst_sample_get_buffer(sample), GST_MAP_READ)) {
             delete frame;
             gst_sample_unref(sample);
-            return fail("Не вдалося прочитати кадр.");
+            return fail(pt::tr("Не вдалося прочитати кадр.", "Failed to map video frame."));
         }
         gst_sample_unref(sample);
         const bool first = preview.image.isNull();
@@ -237,29 +238,30 @@ class Live : public QWidget {
                 delete f;
             }, frame);
         if (first) {
-            status->setText("Обведіть фрагмент мишею. Перетягуйте закріплене вікно, коліщатком змінюйте розмір. × — зупинити.");
+            status->setText(pt::tr("Обведіть фрагмент мишею. Перетягуйте закріплене вікно, коліщатком змінюйте розмір. × — зупинити.",
+                                   "Drag to crop a region. Drag the floating window to move, scroll to resize, × to stop."));
             resize(screen()->availableGeometry().size()*0.7);
             preview.show();
         }
         if (pin) pin->update(); else preview.update();
     }
 private slots:
-    void ended() { if (!handle.isEmpty()) fail("Доступ до трансляції припинено."); }
+    void ended() { if (!handle.isEmpty()) fail(pt::tr("Доступ до трансляції припинено.", "ScreenCast session closed.")); }
     void response(uint code, const QVariantMap &results) {
         if (pending.isEmpty()) return;
         bus.disconnect(portal, pending, request, "Response", this, SLOT(response(uint,QVariantMap)));
         pending.clear();
-        if (code) return fail(code == 1 ? "Вибір скасовано." : "Портал відхилив запит.");
+        if (code) return fail(code == 1 ? pt::tr("Вибір скасовано.", "Selection cancelled.") : pt::tr("Портал відхилив запит.", "Portal rejected the request."));
         if (stage == "CreateSession") {
             handle = results.value("session_handle").toString();
-            if (handle.isEmpty()) return fail("Портал не створив сеанс.");
+            if (handle.isEmpty()) return fail(pt::tr("Портал не створив сеанс.", "Portal did not create a session."));
             bus.connect(portal, handle, session, "Closed", this, SLOT(ended()));
             ask("SelectSources", {QVariant::fromValue(QDBusObjectPath(handle))}, {{"types", 3u}, {"multiple", false}});
         } else if (stage == "SelectSources") {
             ask("Start", {QVariant::fromValue(QDBusObjectPath(handle)), QString()}, {});
         } else {
             const auto streams = results.value("streams").value<QDBusArgument>();
-            if (streams.currentSignature() != "a(ua{sv})") return fail("Портал не надав відеопотоку.");
+            if (streams.currentSignature() != "a(ua{sv})") return fail(pt::tr("Портал не надав відеопотоку.", "Portal did not provide a stream."));
             uint node = 0;
             QVariantMap properties;
             streams.beginArray();
@@ -269,17 +271,18 @@ private slots:
                 streams.endStructure();
             }
             streams.endArray();
-            if (!node) return fail("Джерело не вибрано.");
+            if (!node) return fail(pt::tr("Джерело не вибрано.", "No source selected."));
             stream(node);
         }
     }
 public:
     Live() {
-        setWindowTitle("Живий фрагмент");
+        setWindowTitle(pt::tr("Живий фрагмент", "Live Screen Crop"));
         auto layout = new QVBoxLayout(this);
         status->setWordWrap(true);
         status->setTextFormat(Qt::PlainText);
-        status->setText("Надайте доступ через системний діалог, потім обведіть потрібну ділянку. Якщо транслюєте весь екран, перемістіть це вікно за межі ділянки.");
+        status->setText(pt::tr("Надайте доступ через системний діалог, потім обведіть потрібну ділянку. Якщо транслюєте весь екран, перемістіть це вікно за межі ділянки.",
+                               "Grant access in the system dialog, then drag to select a region. If sharing the whole screen, move this window outside the area."));
         layout->addWidget(status);
         layout->addWidget(choose);
         layout->addWidget(&preview, 1);
@@ -287,7 +290,7 @@ public:
         resize(440, 130);
         connect(choose, &QPushButton::clicked, this, [this] {
             choose->hide();
-            status->setText("Виберіть джерело в системному діалозі…");
+            status->setText(pt::tr("Виберіть джерело в системному діалозі…", "Choose a source in the system dialog…"));
             ask("CreateSession", {}, {{"session_handle_token", "s" + QUuid::createUuid().toString(QUuid::Id128)}});
         });
         connect(&timer, &QTimer::timeout, this, &Live::refresh);
@@ -303,6 +306,7 @@ public:
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
+    pt::applyTheme(app);
     gst_init(nullptr, nullptr);
     Live live;
     live.show();

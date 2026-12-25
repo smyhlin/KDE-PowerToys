@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.22)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Xml)
+find_package(KF6Archive REQUIRED)
+add_executable(pt-rename main.cpp)
+target_link_libraries(pt-rename PRIVATE Qt6::Widgets Qt6::Xml KF6::Archive)
+install(TARGETS pt-rename DESTINATION bin)
+install(FILES pt-rename.desktop DESTINATION share/kio/servicemenus)

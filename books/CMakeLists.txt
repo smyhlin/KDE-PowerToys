@@ -1,3 +1,7 @@
-install(PROGRAMS books.py DESTINATION bin RENAME pt-books)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Xml)
+find_package(KF6Archive REQUIRED)
+add_executable(pt-books main.cpp)
+target_link_libraries(pt-books PRIVATE Qt6::Widgets Qt6::Xml KF6::Archive)
+install(TARGETS pt-books DESTINATION bin)
 configure_file(pt-books.desktop.in pt-books.desktop @ONLY)
 install(PROGRAMS "${CMAKE_CURRENT_BINARY_DIR}/pt-books.desktop" DESTINATION share/kio/servicemenus)

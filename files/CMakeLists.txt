@@ -1,2 +1,6 @@
-install(PROGRAMS files.py DESTINATION bin RENAME pt-files)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
+add_executable(pt-files main.cpp)
+set_target_properties(pt-files PROPERTIES AUTOMOC ON)
+target_link_libraries(pt-files PRIVATE Qt6::Widgets Qt6::Network)
+install(TARGETS pt-files DESTINATION bin)
 install(PROGRAMS pt-files.desktop DESTINATION share/kio/servicemenus)

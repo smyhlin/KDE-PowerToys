@@ -1,2 +1,5 @@
-install(PROGRAMS archive.py DESTINATION bin RENAME pt-archive)
+find_package(Qt6 REQUIRED COMPONENTS Widgets)
+add_executable(pt-archive main.cpp)
+target_link_libraries(pt-archive PRIVATE Qt6::Widgets)
+install(TARGETS pt-archive DESTINATION bin)
 install(PROGRAMS pt-archive.desktop DESTINATION share/kio/servicemenus)

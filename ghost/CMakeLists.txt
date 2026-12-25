@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22)
+set(CMAKE_AUTOMOC ON)
+find_package(Qt6 REQUIRED COMPONENTS Widgets DBus)
+add_executable(pt-ghost main.cpp)
+target_link_libraries(pt-ghost PRIVATE Qt6::Widgets Qt6::DBus)
+install(TARGETS pt-ghost DESTINATION bin)

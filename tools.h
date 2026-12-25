@@ -61,6 +61,18 @@ inline const QList<Tool> captureTools = {
         "Meta+Shift+M", "video-display",
         {"Обрати область", "Choose Region"},
         "live", {}, true, true
+    },
+    {
+        "color",
+        {"Піпетка кольорів і контраст WCAG", "Color Picker & WCAG Contrast"},
+        {"Нативна піпетка KWin Wayland із миттєвим копіюванням HEX, RGB, HSL, OKLCH, QColor, історією палітри та перевіркою контрасту WCAG AA/AAA.",
+         "Native KWin Wayland eyedropper with 1-click HEX, RGB, HSL, OKLCH, QColor copy, persistent palette history, and WCAG AA/AAA contrast checks."},
+        {"Працює поверх будь-яких вікон Wayland без скриншотів; порівнює контраст із білим, темним і попереднім кольором.",
+         "Works over any Wayland surface natively via KWin D-Bus; compares contrast against light, dark, and previous picks."},
+        {"KWin ColorPicker", "KWin ColorPicker"},
+        "Meta+Shift+C", "color-picker",
+        {"Вибрати колір", "Pick Color"},
+        "color", {"--pick"}, true, true
     }
 };
 
@@ -100,6 +112,66 @@ inline const QList<Tool> desktopTools = {
         "Meta+Shift+G", "telegram",
         {"Підготувати файл", "Prepare File"},
         "paste", {"--telegram"}, true, false
+    },
+    {
+        "typos",
+        {"Виправлення розкладки (QWERTY ↔ ЙЦУКЕН)", "Layout Typo Switcher (QWERTY ↔ UK)"},
+        {"Миттєво перетворює текст у буфері обміну, набраний не тією розкладкою (напр. «ghbdsn» → «привіт»), і перемикає розкладку KWin.",
+         "Instantly converts clipboard text typed in the wrong layout (e.g. “ghbdsn” → “привіт”) and switches the active KWin keyboard layout."},
+        {"Скопіюйте помилковий текст, натисніть Meta+Shift+K і вставте Ctrl+V. Якщо буфер порожній — відкриється інтерактивний конвертер.",
+         "Copy mistyped text, press Meta+Shift+K, then paste with Ctrl+V. Opens the interactive converter if clipboard is empty."},
+        {"Буфер + KWin", "Clipboard + KWin"},
+        "Meta+Shift+K", "preferences-desktop-keyboard",
+        {"Виправити буфер", "Fix Clipboard"},
+        "typos", {"--fix"}, true, false
+    },
+    {
+        "cleanpaste",
+        {"Чисте вставлення й очищення URL", "Clean Paste & URL Tracker Stripper"},
+        {"Прибирає форматування HTML, невидимі символи Unicode та трекери (?utm_*, fbclid, si, gclid) з тексту й посилань у буфері обміну.",
+         "Strips HTML formatting, zero-width Unicode junk, and tracking parameters (?utm_*, fbclid, si, gclid) from clipboard text and URLs."},
+        {"Ідеально перед вставленням посилань у Telegram, нотатки чи документи.",
+         "Ideal before pasting links into Telegram, notes, or documents."},
+        {"Швидка дія", "Quick Action"},
+        "Meta+Shift+U", "edit-clear-history",
+        {"Очистити буфер", "Clean Clipboard"},
+        "typos", {"--clean"}, true, false
+    },
+    {
+        "pinwin",
+        {"Закріпити вікно поверх усіх", "Always-on-Top Window Pin"},
+        {"Одним натисканням закріплює або відкріплює активне вікно поверх усіх інших програм через KWin Scripting.",
+         "Toggles Always-on-Top on the currently active window in one shortcut via native KWin Scripting."},
+        {"Зручно для відео, калькулятора, чатів або документації поруч із редактором.",
+         "Great for keeping video, calculators, chat, or docs pinned above your workspace."},
+        {"KWin", "KWin"},
+        "Meta+Alt+T", "window-pin",
+        {"Закріпити активне", "Toggle Active Pin"},
+        "ghost", {"--pin"}, true, false
+    },
+    {
+        "ghost",
+        {"Режим привида (прозорість поверх вікон)", "Ghost Window Mode"},
+        {"Робить активне вікно напівпрозорим (55%) і закріплює поверх усіх — повторне натискання повертає звичайний стан.",
+         "Makes the active window translucent (55%) and pinned on top — press again to restore it to normal."},
+        {"Зручно для референсів, логів або трансляцій поверх коду й дизайну.",
+         "Handy for reference overlays, live logs, or streams floating gently over code or art."},
+        {"KWin", "KWin"},
+        "Meta+Alt+G", "view-hidden",
+        {"Перемкнути привид", "Toggle Ghost"},
+        "ghost", {"--ghost"}, true, false
+    },
+    {
+        "ghostmgr",
+        {"Менеджер прозорості й закріплення вікон", "Window Opacity & Pin Manager"},
+        {"Список усіх відкритих вікон KWin із повзунком прозорості (25–100%), закріпленням поверх усіх, «На всіх стільницях» і кнопкою «Відновити всі».",
+         "Lists all open KWin windows with live 25–100% opacity sliders, Always-on-Top, All Desktops toggles, and 1-click Restore All."},
+        {"Дозволяє швидко зняти прозорість або закріплення з будь-якого вікна.",
+         "Quickly inspect and restore opacity or pin state for any window."},
+        {"KWin UI", "KWin UI"},
+        {}, "preferences-system-windows",
+        {"Керувати вікнами", "Manage Windows"},
+        "ghost", {}, false, true
     },
     {
         "look",
@@ -199,6 +271,30 @@ inline const QList<Tool> fileTools = {
         {}, "package-x-generic",
         {"Відкрити вікно", "Open Tool"},
         "archive", {}, false, false
+    },
+    {
+        "rename",
+        {"PowerRename (пакетне перейменування)", "PowerRename (Batch File Renamer)"},
+        {"Масове перейменування з живим переглядом Було → Стане, RegEx, транслітерацією UA → Latin, URL-slug, нумерацією, розмірами зображень і метаданими EPUB.",
+         "Batch renamer with live Before → After preview, RegEx, UA → Latin transliteration, URL slugs, numbering, image dimensions, and EPUB metadata tokens."},
+        {"Доступно в Dolphin: ПКМ по файлах → «PowerRename». Підтримує виявлення колізій і скасування в 1 клік (Undo).",
+         "Available in Dolphin: Right-click files → “PowerRename”. Includes collision detection and 1-click Undo."},
+        {"ПКМ у Dolphin", "Dolphin Right-Click"},
+        {}, "edit-rename",
+        {"Відкрити PowerRename", "Open PowerRename"},
+        "rename", {}, false, true
+    },
+    {
+        "locksmith",
+        {"File & GPU Locksmith (хто тримає файл)", "File & GPU Locksmith"},
+        {"Показує, які процеси тримають файл, теку, точку монтування або GPU (/dev/nvidia*), і дозволяє завершити їх (SIGTERM / SIGKILL).",
+         "Shows which processes hold open handles, CWD, or memory maps on a file, folder, mount, or GPU (/dev/nvidia*), with SIGTERM / SIGKILL controls."},
+        {"Доступно в Dolphin: ПКМ по файлу чи теці → «Хто тримає цей файл?». Працює напряму через /proc без зовнішніх залежностей.",
+         "Available in Dolphin: Right-click any file or folder → “Who is locking this file?”. Pure /proc scanner with zero external deps."},
+        {"ПКМ у Dolphin", "Dolphin Right-Click"},
+        {}, "object-locked",
+        {"Відкрити Locksmith", "Open Locksmith"},
+        "locksmith", {}, false, true
     }
 };
 

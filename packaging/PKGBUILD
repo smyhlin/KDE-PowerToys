@@ -1,7 +1,7 @@
 pkgname=kde-powertoys
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc='Native Qt6 / KDE Frameworks 6 PowerToys suite and Plasma 6 Wayland system patches'
+pkgdesc='Pure C++20 / Qt6 / KDE Frameworks 6 PowerToys suite and Plasma 6 Wayland system patches'
 arch=('x86_64')
 url='https://github.com/smyhlin/KDE-PowerToys'
 license=('MIT')
@@ -14,6 +14,7 @@ depends=(
   'kwindowsystem'
   'karchive'
   'kio'
+  'syntax-highlighting'
   'gstreamer'
   'gst-plugins-base'
   'gst-plugins-good'
@@ -23,18 +24,14 @@ depends=(
   'ffmpeg'
   'libarchive'
   'qrencode'
-  'python'
-  'python-pyqt6'
-  'pyside6'
-  'python-pillow'
-  'python-lxml'
-  'python-pygments'
 )
 optdepends=(
   'tesseract-data-eng: English OCR language pack'
   'tesseract-data-ukr: Ukrainian OCR language pack'
+  'poppler: Quick Look PDF preview fallback (pdftoppm)'
   'qt6-multimedia: Quick Look video preview'
   'qt6-quick3d: Quick Look 3D model preview'
+  'kimageformats: Quick Look PSD / AVIF / HEIF / KRA support'
   'ark: Ark Universal Drag & Drop hook and nested archive editing'
   'dolphin: Dolphin smart right-click menus and opt-in hooks'
   'gwenview: Gwenview OCR hook'

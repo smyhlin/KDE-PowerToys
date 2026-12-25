@@ -17,7 +17,7 @@ jobs:
             base-devel cmake ninja git pkgconf desktop-file-utils \
             qt6-base layer-shell-qt kglobalaccel kdbusaddons \
             kstatusnotifieritem kwindowsystem karchive kio \
-            gstreamer gst-plugins-base python
+            syntax-highlighting gstreamer gst-plugins-base
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -31,24 +31,18 @@ jobs:
           cmake --build build --parallel
           DESTDIR=/tmp/stage cmake --install build
 
-      - name: Validate installed executables, Python syntax, desktop entries, and shell scripts
+      - name: Validate installed ELF binaries, desktop entries, and shell scripts
         run: |
           root=/tmp/stage/usr/local
-          for id in shelf paste look dolphin archive layouts search images video books files live patches; do
+          for id in shelf paste look dolphin archive layouts search images video books files live patches typos ghost color rename locksmith; do
             test -x "$root/bin/pt-$id"
+            file "$root/bin/pt-$id" | grep -q "ELF"
           done
           test -x "$root/bin/kde-powertoys"
           test -f "$root/lib/pt-dolphin/generic/libpt-dolphin-hooks.so"
           test -f "$root/lib/pt-patches/libpt-ark-dnd.so"
           test -f "$root/share/icons/hicolor/scalable/apps/powertoys.svg"
           test -f "$root/share/systemd/user/powertoys-panel.service"
+          test -z "$(find . -name '*.py')"
           desktop-file-validate "$root"/share/applications/*.desktop
-          bash -n deploy.sh install.sh
-          python3 - "$root/bin" <<'PY'
-          import pathlib, sys
-          for path in sorted(pathlib.Path(sys.argv[1]).glob('pt-*')):
-              with path.open('rb') as f:
-                  if f.read(2) == b'#!' and b'python' in f.readline():
-                      compile(path.read_bytes(), str(path), 'exec')
-                      print('OK:', path.name)
-          PY
+          bash -n deploy.sh install.sh packaging/install-prebuilt.sh

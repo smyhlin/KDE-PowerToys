@@ -12,13 +12,6 @@ root=$stage$prefix
 for id in "$@"; do
     test -x "$root/bin/pt-$id" || { echo "Missing pt-$id" >&2; exit 1; }
 done
-/usr/bin/python - "$root/bin" <<'PY'
-import pathlib, sys
-for path in pathlib.Path(sys.argv[1]).glob('pt-*'):
-    with path.open('rb') as f:
-        if f.read(2) == b'#!' and b'python' in f.readline():
-            compile(path.read_bytes(), str(path), 'exec')
-PY
 desktop-file-validate "$root"/share/applications/*.desktop
 for entry in "$root"/share/kio/servicemenus/pt-*.desktop; do
     id=${entry##*/pt-}

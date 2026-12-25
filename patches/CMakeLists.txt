@@ -1,5 +1,7 @@
 find_package(Qt6 REQUIRED COMPONENTS Widgets DBus)
 add_library(pt-ark-dnd SHARED ark_dnd.cpp)
 target_link_libraries(pt-ark-dnd PRIVATE Qt6::Widgets Qt6::DBus ${CMAKE_DL_LIBS})
+add_executable(pt-patches main.cpp)
+target_link_libraries(pt-patches PRIVATE Qt6::Widgets)
 install(TARGETS pt-ark-dnd DESTINATION lib/pt-patches)
-install(PROGRAMS patches.py DESTINATION bin RENAME pt-patches)
+install(TARGETS pt-patches DESTINATION bin)

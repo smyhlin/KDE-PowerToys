@@ -1,1 +1,5 @@
-install(PROGRAMS layouts.py DESTINATION bin RENAME pt-layouts)
+find_package(Qt6 REQUIRED COMPONENTS Widgets DBus)
+add_executable(pt-layouts main.cpp)
+set_target_properties(pt-layouts PROPERTIES AUTOMOC ON)
+target_link_libraries(pt-layouts PRIVATE Qt6::Widgets Qt6::DBus)
+install(TARGETS pt-layouts DESTINATION bin)
