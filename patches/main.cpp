@@ -178,15 +178,15 @@ const QList<PatchDef> &allPatches() {
             "dolphinrc", "General", "OpenExternallyCalledFolderInNewTab", "true"
         },
         {
-            "kwin_focus", "preferences-system-windows", "kwin", true,
+            "kwin_focus", "preferences-system-windows", "kwin", false,
             "KWin", "KWin",
             "KWin: захист від «крадіжки фокусу»",
             "KWin: Focus Stealing Prevention",
-            "Фонові вікна та спливаючі діалоги не перехоплюють клавіатуру, коли ви друкуєте.",
-            "Prevents background apps and popups from stealing keyboard focus while typing.",
-            "kwinrc [Windows]: FocusStealingPreventionLevel=2 + живий KWin.reconfigure.",
-            "kwinrc [Windows]: FocusStealingPreventionLevel=2 + live KWin.reconfigure.",
-            {{"kwinrc", "Windows", "FocusStealingPreventionLevel", "2", "1"}},
+            "Обмежує перехоплення фокусу новими вікнами через евристики KWin (працює постійно, навіть коли ви не друкуєте).",
+            "Blocks background apps and popups from taking focus using KWin’s global activation heuristic (applies even when not typing).",
+            "Увімк.: kwinrc [Windows] FocusStealingPreventionLevel=2 (Medium) · Вимк.: 0 (None) + живий KWin.reconfigure.",
+            "On: kwinrc [Windows] FocusStealingPreventionLevel=2 (Medium) · Off: 0 (None) + live KWin.reconfigure.",
+            {{"kwinrc", "Windows", "FocusStealingPreventionLevel", "2", "0"}},
             "kwinrc", "Windows", "FocusStealingPreventionLevel", "2"
         },
         {
