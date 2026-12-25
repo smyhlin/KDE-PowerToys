@@ -180,12 +180,12 @@ const QList<PatchDef> &allPatches() {
         {
             "kwin_focus", "preferences-system-windows", "kwin", false,
             "KWin", "KWin",
-            "KWin: захист від «крадіжки фокусу»",
-            "KWin: Focus Stealing Prevention",
-            "Обмежує перехоплення фокусу новими вікнами через евристики KWin (працює постійно, навіть коли ви не друкуєте).",
-            "Blocks background apps and popups from taking focus using KWin’s global activation heuristic (applies even when not typing).",
-            "Увімк.: kwinrc [Windows] FocusStealingPreventionLevel=2 (Medium) · Вимк.: 0 (None) + живий KWin.reconfigure.",
-            "On: kwinrc [Windows] FocusStealingPreventionLevel=2 (Medium) · Off: 0 (None) + live KWin.reconfigure.",
+            "KWin: блокування перехоплення фокусу (завжди)",
+            "KWin: Block Focus Stealing (Always On)",
+            "KWin не вміє визначати текстові поля на Wayland — коли увімкнено, нові вікна та спливаючі діалоги можуть лишатися позаду навіть коли ви не друкуєте.",
+            "KWin cannot detect text inputs on Wayland — when enabled, new windows and popups may stay behind even when you are not typing.",
+            "Увімк.: FocusStealingPreventionLevel=2 (Medium) · Вимк.: 0 (None, рекомендовано для миттєвого показу вікон) + живий KWin.reconfigure.",
+            "On: FocusStealingPreventionLevel=2 (Medium) · Off: 0 (None, recommended so popups/apps always come to front) + live KWin.reconfigure.",
             {{"kwinrc", "Windows", "FocusStealingPreventionLevel", "2", "0"}},
             "kwinrc", "Windows", "FocusStealingPreventionLevel", "2"
         },
