@@ -4,6 +4,8 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QFontMetrics>
 #include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -11,9 +13,12 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QPalette>
+#include <QRegularExpression>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QString>
+#include <algorithm>
+#include <cmath>
 
 namespace pt {
 
@@ -59,6 +64,17 @@ inline const QList<LangEntry> &supportedLanguages() {
     return langs;
 }
 
+// A flag is neither a language identifier nor reliably available in desktop fonts.
+inline QString languageDisplayName(const LangEntry &entry, const QFontMetrics &font) {
+    const auto name = QString::fromUtf8(entry.nativeName);
+    for (const QChar ch : name) {
+        if (font.inFont(ch)) continue;
+        const auto code = QString::fromLatin1(entry.code);
+        return QLocale::languageToString(QLocale(code).language()) + " (" + code + ')';
+    }
+    return name;
+}
+
 inline bool isSupportedLang(const QString &code) {
     for (const auto &l : supportedLanguages()) {
         if (code == QLatin1String(l.code)) return true;
@@ -71,11 +87,13 @@ inline QString normalizeLangCode(QString raw) {
     raw.replace('-', '_');
     if (isSupportedLang(raw)) return raw;
     const QString low = raw.toLower();
-    if (low == "zh_tw" || low == "zh_hk" || low == "zh_mo" || low == "zh_hant") return QStringLiteral("zh_TW");
-    if (low == "zh_cn" || low == "zh_sg" || low == "zh_hans" || low == "zh") return QStringLiteral("zh_CN");
-    if (low == "no" || low == "nn") return QStringLiteral("nb");
-    if (isSupportedLang(low)) return low;
     const QString base = low.section('_', 0, 0);
+    if (base == "zh") {
+        const QString variant = low.section('_', 1, 1);
+        if (variant == "tw" || variant == "hk" || variant == "mo" || variant == "hant") return QStringLiteral("zh_TW");
+        if (variant == "cn" || variant == "sg" || variant == "hans" || low == "zh") return QStringLiteral("zh_CN");
+    }
+    if (base == "no" || base == "nn") return QStringLiteral("nb");
     if (isSupportedLang(base)) return base;
     return {};
 }
@@ -136,13 +154,9 @@ inline QString &cachedSettingLang() {
     static QString s;
     return s;
 }
-inline QString &cachedLangCode() {
-    static QString code;
-    return code;
-}
-inline QHash<QString, QString> &catalogStorage() {
-    static QHash<QString, QString> map;
-    return map;
+inline QHash<QString, QJsonObject> &catalogs() {
+    static QHash<QString, QJsonObject> cache;
+    return cache;
 }
 
 inline QString findLocaleFile(const QString &lang) {
@@ -151,6 +165,7 @@ inline QString findLocaleFile(const QString &lang) {
     if (QCoreApplication::instance()) {
         const QString appDir = QCoreApplication::applicationDirPath();
         candidates << (appDir + QStringLiteral("/../share/") + rel)
+                   << (appDir + QStringLiteral("/../locales/%1.json").arg(lang))
                    << (appDir + QStringLiteral("/../../locales/%1.json").arg(lang))
                    << (appDir + QStringLiteral("/locales/%1.json").arg(lang));
     }
@@ -161,44 +176,58 @@ inline QString findLocaleFile(const QString &lang) {
                << (QStringLiteral("/usr/local/share/") + rel)
                << (QDir::currentPath() + QStringLiteral("/locales/%1.json").arg(lang));
     for (const QString &c : candidates) {
-        if (QFile::exists(c)) return c;
+        if (QFileInfo(c).isFile()) return c;
     }
     return {};
 }
 
-inline const QHash<QString, QString> &catalogFor(const QString &lang) {
-    if (cachedLangCode() == lang) return catalogStorage();
-    cachedLangCode() = lang;
-    catalogStorage().clear();
-    if (lang == QLatin1String("en") || lang == QLatin1String("uk")) return catalogStorage();
+// Translators may reorder QString::arg placeholders but must keep their arguments.
+inline QStringList placeholders(const QString &text) {
+    static const QRegularExpression pattern(QStringLiteral("%L?[0-9]{1,2}"));
+    QStringList args;
+    auto it = pattern.globalMatch(text);
+    while (it.hasNext()) args.append(it.next().captured());
+    args.sort();
+    return args;
+}
 
+inline QJsonObject loadCatalog(const QString &lang) {
     const QString path = findLocaleFile(lang);
-    if (path.isEmpty()) return catalogStorage();
+    if (path.isEmpty()) return {};
     QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) return catalogStorage();
-    const auto doc = QJsonDocument::fromJson(f.readAll());
-    if (!doc.isObject()) return catalogStorage();
-    const auto obj = doc.object();
-    catalogStorage().reserve(obj.size());
+    constexpr qint64 maxBytes = 2 * 1024 * 1024;
+    if (!f.open(QIODevice::ReadOnly) || f.size() > maxBytes) return {};
+    const QByteArray bytes = f.read(maxBytes + 1);
+    if (bytes.size() > maxBytes || f.error() != QFileDevice::NoError) return {};
+    const auto obj = QJsonDocument::fromJson(bytes).object();
     for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
-        if (it.value().isString()) {
-            catalogStorage().insert(it.key(), it.value().toString());
-        }
+        const QString key = it.key();
+        const QString value = it.value().toString();
+        if (key.trimmed().isEmpty() || value.trimmed().isEmpty()) return {};
+        if ((key.contains('%') || value.contains('%')) && placeholders(key) != placeholders(value)) return {};
     }
-    return catalogStorage();
+    return obj;
+}
+
+// Called under localeMutex. Cache failures too, so fallback never reopens a file per string.
+inline const QJsonObject &catalogFor(const QString &lang) {
+    auto &cache = catalogs();
+    auto it = cache.constFind(lang);
+    if (it != cache.cend()) return it.value();
+    return cache.insert(lang, loadCatalog(lang)).value();
 }
 } // namespace detail
 
 inline void setLangOverride(const QString &code) {
     QMutexLocker lk(&detail::localeMutex());
     detail::langOverrideStorage() = normalizeLangCode(code);
-    detail::cachedLangCode().clear();
+    detail::catalogs().clear();
     detail::cachedSettingLang().clear();
 }
 
 inline void reloadLocale() {
     QMutexLocker lk(&detail::localeMutex());
-    detail::cachedLangCode().clear();
+    detail::catalogs().clear();
     detail::cachedSettingLang().clear();
 }
 
@@ -209,14 +238,26 @@ inline QString langSetting() {
     return norm.isEmpty() ? QStringLiteral("auto") : norm;
 }
 
+namespace detail {
+inline QString resolvedLangLocked() {
+    if (!langOverrideStorage().isEmpty()) return langOverrideStorage();
+    if (cachedSettingLang().isEmpty()) cachedSettingLang() = langSetting();
+    return cachedSettingLang() == QLatin1String("auto") ? detectSystemLang() : cachedSettingLang();
+}
+} // namespace detail
+
 inline QString resolvedLang() {
     QMutexLocker lk(&detail::localeMutex());
-    if (!detail::langOverrideStorage().isEmpty()) return detail::langOverrideStorage();
-    if (detail::cachedSettingLang().isEmpty()) {
-        detail::cachedSettingLang() = langSetting();
-    }
-    if (detail::cachedSettingLang() != QLatin1String("auto")) return detail::cachedSettingLang();
-    return detectSystemLang();
+    return detail::resolvedLangLocked();
+}
+
+inline bool localeAvailable(const QString &code) {
+    const QString lang = code.trimmed().compare(QLatin1String("auto"), Qt::CaseInsensitive) == 0
+                             ? detectSystemLang() : normalizeLangCode(code);
+    if (lang.isEmpty()) return false;
+    if (lang == QLatin1String("en") || lang == QLatin1String("uk")) return true;
+    QMutexLocker lk(&detail::localeMutex());
+    return !detail::catalogFor(lang).isEmpty();
 }
 
 inline bool isUkrainian() {
@@ -225,18 +266,10 @@ inline bool isUkrainian() {
 
 inline QString tr(const QString &uk, const QString &en) {
     QMutexLocker lk(&detail::localeMutex());
-    QString lang;
-    if (!detail::langOverrideStorage().isEmpty()) {
-        lang = detail::langOverrideStorage();
-    } else {
-        if (detail::cachedSettingLang().isEmpty()) detail::cachedSettingLang() = langSetting();
-        lang = detail::cachedSettingLang() == QLatin1String("auto") ? detectSystemLang() : detail::cachedSettingLang();
-    }
-    if (lang == QLatin1String("uk")) return uk;
+    const QString lang = detail::resolvedLangLocked();
+    if (lang == QLatin1String("uk")) return uk.isEmpty() ? en : uk;
     if (lang == QLatin1String("en")) return en;
-    const auto &cat = detail::catalogFor(lang);
-    auto it = cat.constFind(en);
-    return (it != cat.cend() && !it.value().isEmpty()) ? it.value() : en;
+    return detail::catalogFor(lang).value(en).toString(en);
 }
 
 inline QString tr(const char *uk, const char *en) {
@@ -259,19 +292,71 @@ inline QPalette &baseSystemPalette() {
     return pal;
 }
 
+namespace detail {
+inline double luminance(const QColor &color) {
+    const auto linear = [](double c) {
+        return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * linear(color.redF()) + 0.7152 * linear(color.greenF()) + 0.0722 * linear(color.blueF());
+}
+
+inline double contrast(double a, double b) {
+    return (std::max(a, b) + 0.05) / (std::min(a, b) + 0.05);
+}
+
+inline QColor blend(const QColor &from, const QColor &to, double amount) {
+    const auto mix = [amount](int a, int b) { return qRound(a + (b - a) * amount); };
+    return QColor(mix(from.red(), to.red()), mix(from.green(), to.green()), mix(from.blue(), to.blue()));
+}
+
+// Keep the user's color when readable; otherwise shift it just far enough towards black or white.
+inline QColor legible(const QColor &color, const QColor &background, double minimum = 4.5) {
+    const double bg = luminance(background);
+    if (contrast(luminance(color), bg) >= minimum) return color;
+    QColor result = contrast(0, bg) > contrast(1, bg) ? Qt::black : Qt::white;
+    const QColor target = result;
+    double low = 0, high = 1;
+    for (int i = 0; i < 8; ++i) {
+        const double amount = (low + high) / 2;
+        const QColor candidate = blend(color, target, amount);
+        if (contrast(luminance(candidate), bg) >= minimum) {
+            result = candidate;
+            high = amount;
+        } else {
+            low = amount;
+        }
+    }
+    return result;
+}
+
+inline void setSecondaryColors(QPalette &pal) {
+    const auto subdued = [&pal](QPalette::ColorRole foreground, QPalette::ColorRole background,
+                                double minimum) {
+        const QColor bg = pal.color(background);
+        return legible(blend(pal.color(foreground), bg, 0.5), bg, minimum);
+    };
+    pal.setColor(QPalette::PlaceholderText, subdued(QPalette::Text, QPalette::Base, 4.5));
+    pal.setColor(QPalette::Disabled, QPalette::WindowText, subdued(QPalette::WindowText, QPalette::Window, 3.0));
+    pal.setColor(QPalette::Disabled, QPalette::Text, subdued(QPalette::Text, QPalette::Base, 3.0));
+    pal.setColor(QPalette::Disabled, QPalette::ButtonText, subdued(QPalette::ButtonText, QPalette::Button, 3.0));
+    const QColor selection = blend(pal.color(QPalette::Window), pal.color(QPalette::Highlight), 0.25);
+    pal.setColor(QPalette::Disabled, QPalette::Highlight, selection);
+    pal.setColor(QPalette::Disabled, QPalette::HighlightedText, legible(pal.color(QPalette::WindowText), selection));
+}
+} // namespace detail
+
 inline QPalette breezeDarkPalette(const QPalette &sys) {
     QPalette p;
     const QColor accent = sys.color(QPalette::Highlight).isValid()
                               ? sys.color(QPalette::Highlight)
                               : QColor("#3daee9");
-    const QColor accentText = accent.lightness() > 165 ? QColor("#232629") : QColor("#fcfcfc");
+    const QColor accentText = detail::legible(sys.color(QPalette::HighlightedText), accent);
     p.setColor(QPalette::Window, QColor("#232629"));
     p.setColor(QPalette::WindowText, QColor("#eff0f1"));
     p.setColor(QPalette::Base, QColor("#1b1e20"));
     p.setColor(QPalette::AlternateBase, QColor("#2a2e32"));
     p.setColor(QPalette::ToolTipBase, QColor("#31363b"));
     p.setColor(QPalette::ToolTipText, QColor("#eff0f1"));
-    p.setColor(QPalette::PlaceholderText, QColor("#8f99a3"));
     p.setColor(QPalette::Text, QColor("#eff0f1"));
     p.setColor(QPalette::Button, QColor("#31363b"));
     p.setColor(QPalette::ButtonText, QColor("#eff0f1"));
@@ -283,15 +368,10 @@ inline QPalette breezeDarkPalette(const QPalette &sys) {
     p.setColor(QPalette::Shadow, QColor("#111315"));
     p.setColor(QPalette::Highlight, accent);
     p.setColor(QPalette::HighlightedText, accentText);
-    p.setColor(QPalette::Link, QColor("#3daee9"));
-    p.setColor(QPalette::LinkVisited, QColor("#9b59b6"));
+    p.setColor(QPalette::Link, detail::legible(accent, p.color(QPalette::Window)));
+    p.setColor(QPalette::LinkVisited, detail::legible(sys.color(QPalette::LinkVisited), p.color(QPalette::Window)));
 
-    const QColor disText("#767e85");
-    p.setColor(QPalette::Disabled, QPalette::WindowText, disText);
-    p.setColor(QPalette::Disabled, QPalette::Text, disText);
-    p.setColor(QPalette::Disabled, QPalette::ButtonText, disText);
-    p.setColor(QPalette::Disabled, QPalette::Highlight, QColor("#3b4045"));
-    p.setColor(QPalette::Disabled, QPalette::HighlightedText, disText);
+    detail::setSecondaryColors(p);
     return p;
 }
 
@@ -300,14 +380,13 @@ inline QPalette breezeLightPalette(const QPalette &sys) {
     const QColor accent = sys.color(QPalette::Highlight).isValid()
                               ? sys.color(QPalette::Highlight)
                               : QColor("#3daee9");
-    const QColor accentText = accent.lightness() > 165 ? QColor("#232629") : QColor("#fcfcfc");
+    const QColor accentText = detail::legible(sys.color(QPalette::HighlightedText), accent);
     p.setColor(QPalette::Window, QColor("#eff0f1"));
     p.setColor(QPalette::WindowText, QColor("#232629"));
     p.setColor(QPalette::Base, QColor("#fcfcfc"));
     p.setColor(QPalette::AlternateBase, QColor("#f5f6f7"));
     p.setColor(QPalette::ToolTipBase, QColor("#fcfcfc"));
     p.setColor(QPalette::ToolTipText, QColor("#232629"));
-    p.setColor(QPalette::PlaceholderText, QColor("#6c757d"));
     p.setColor(QPalette::Text, QColor("#232629"));
     p.setColor(QPalette::Button, QColor("#eff0f1"));
     p.setColor(QPalette::ButtonText, QColor("#232629"));
@@ -319,15 +398,10 @@ inline QPalette breezeLightPalette(const QPalette &sys) {
     p.setColor(QPalette::Shadow, QColor("#7f8c8d"));
     p.setColor(QPalette::Highlight, accent);
     p.setColor(QPalette::HighlightedText, accentText);
-    p.setColor(QPalette::Link, QColor("#1d99f3"));
-    p.setColor(QPalette::LinkVisited, QColor("#8e44ad"));
+    p.setColor(QPalette::Link, detail::legible(accent, p.color(QPalette::Window)));
+    p.setColor(QPalette::LinkVisited, detail::legible(sys.color(QPalette::LinkVisited), p.color(QPalette::Window)));
 
-    const QColor disText("#95a0a8");
-    p.setColor(QPalette::Disabled, QPalette::WindowText, disText);
-    p.setColor(QPalette::Disabled, QPalette::Text, disText);
-    p.setColor(QPalette::Disabled, QPalette::ButtonText, disText);
-    p.setColor(QPalette::Disabled, QPalette::Highlight, QColor("#c5cbd0"));
-    p.setColor(QPalette::Disabled, QPalette::HighlightedText, disText);
+    detail::setSecondaryColors(p);
     return p;
 }
 

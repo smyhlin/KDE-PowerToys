@@ -3,8 +3,8 @@
 #include <QUuid>
 #include <cmath>
 #include <numbers>
-#include <optional>
 #include "../ui_kit.h"
+#include "../clipboard.h"
 
 namespace {
 
@@ -66,116 +66,155 @@ QString formatHsl(const QColor &c) {
 QString wcagBadge(double ratio) {
     if (ratio >= 7.0) return QStringLiteral("AAA");
     if (ratio >= 4.5) return QStringLiteral("AA");
-    if (ratio >= 3.0) return QStringLiteral("AA Large");
-    return QStringLiteral("Fail");
+    if (ratio >= 3.0) return pt::tr("AA для великого тексту", "AA Large");
+    return pt::tr("Недостатньо", "Fail");
 }
 
-class PortalColorWaiter : public QObject {
+class ScreenPicker final : public QObject {
     Q_OBJECT
-public:
-    std::optional<QColor> color;
-    QEventLoop loop;
+    static constexpr auto portal = "org.freedesktop.portal.Desktop";
+    static constexpr auto request = "org.freedesktop.portal.Request";
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    QTimer deadline;
+    QString pending;
+    bool waitingForHandle = false;
+    QHash<QString, QPair<uint, QVariantMap>> earlyResponses;
 
-public slots:
-    void onResponse(uint code, const QVariantMap &results) {
-        if (code == 0 && results.contains("color")) {
-            const QVariant v = results.value("color");
-            if (v.canConvert<QDBusArgument>()) {
-                const auto arg = v.value<QDBusArgument>();
-                if (arg.currentType() == QDBusArgument::StructureType) {
-                    double r = 0.0, g = 0.0, b = 0.0;
-                    arg.beginStructure();
-                    arg >> r >> g >> b;
-                    arg.endStructure();
-                    color = QColor::fromRgbF(
-                        float(qBound(0.0, r, 1.0)),
-                        float(qBound(0.0, g, 1.0)),
-                        float(qBound(0.0, b, 1.0)));
-                }
+    void closeRequest() {
+        if (pending.isEmpty()) return;
+        bus.send(QDBusMessage::createMethodCall(portal, pending, request, "Close"));
+        pending.clear();
+    }
+
+    void finish(const QColor &color = {}, const QString &error = {}) {
+        deadline.stop();
+        closeRequest();
+        deleteLater();
+        emit finished(color, error);
+    }
+
+    void timedOut() {
+        finish({}, pt::tr("Час очікування вибору кольору минув. Спробуйте ще раз.",
+                          "Color selection timed out. Try again."));
+    }
+
+    void dbusError(const QDBusError &error) {
+        if (error.name() == "org.kde.kwin.ColorPicker.Error.Cancelled" ||
+            error.name() == "org.freedesktop.portal.Error.Cancelled")
+            return finish();
+        if (error.type() == QDBusError::NoReply || error.type() == QDBusError::Timeout ||
+            error.type() == QDBusError::TimedOut)
+            return timedOut();
+        finish({}, pt::tr("Не вдалося вибрати колір з екрана: %1", "Screen color picker failed: %1")
+                       .arg(error.message().isEmpty() ? error.name() : error.message()));
+    }
+
+    void pickViaPortal() {
+        // Older portals can choose a different path and emit Response before the
+        // method reply is dispatched. Subscribe first, then match the returned path.
+        if (!bus.connect(portal, {}, request, "Response", this, SLOT(response(uint,QVariantMap,QDBusMessage))))
+            return finish({}, pt::tr("Не вдалося підключитися до порталу вибору кольору.",
+                                     "Could not connect to the color picker portal."));
+        const QString token = "ptcol" + QUuid::createUuid().toString(QUuid::Id128);
+        pending = QString("/org/freedesktop/portal/desktop/request/%1/%2")
+                      .arg(bus.baseService().mid(1).replace('.', '_'), token);
+        waitingForHandle = true;
+        auto call = QDBusMessage::createMethodCall(portal, "/org/freedesktop/portal/desktop",
+                                                   "org.freedesktop.portal.Screenshot", "PickColor");
+        call << QString() << QVariantMap{{"handle_token", token}};
+        auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(call, 5000), this);
+        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *done) {
+            const QDBusPendingReply<QDBusObjectPath> reply = *done;
+            done->deleteLater();
+            waitingForHandle = false;
+            if (reply.isError()) return dbusError(reply.error());
+            const QString path = reply.value().path();
+            if (path.isEmpty() || path == "/")
+                return finish({}, pt::tr("Портал повернув некоректний ідентифікатор запиту.",
+                                         "The portal returned an invalid request handle."));
+            pending = path;
+            if (earlyResponses.contains(path)) {
+                const auto result = earlyResponses.take(path);
+                return applyResponse(result.first, result.second);
+            }
+            earlyResponses.clear();
+            deadline.start(60000);
+        });
+    }
+
+    void applyResponse(uint code, const QVariantMap &results) {
+        pending.clear(); // Response closes the portal request.
+        if (code == 1) return finish();
+        if (code != 0)
+            return finish({}, pt::tr("Портал відхилив запит. Перевірте дозвіл на знімки екрана.",
+                                     "The portal rejected the request. Check screenshot permissions."));
+        const auto value = results.value("color");
+        if (value.canConvert<QDBusArgument>()) {
+            const auto arg = value.value<QDBusArgument>();
+            if (arg.currentSignature() == "(ddd)") {
+                double r = 0, g = 0, b = 0;
+                arg.beginStructure();
+                arg >> r >> g >> b;
+                arg.endStructure();
+                if (r >= 0 && r <= 1 && g >= 0 && g <= 1 && b >= 0 && b <= 1)
+                    return finish(QColor::fromRgbF(float(r), float(g), float(b)));
             }
         }
-        loop.quit();
+        finish({}, pt::tr("Портал не повернув коректного кольору.", "The portal did not return a valid color."));
+    }
+
+private slots:
+    void response(uint code, const QVariantMap &results, const QDBusMessage &message) {
+        if (pending.isEmpty()) return;
+        if (waitingForHandle)
+            earlyResponses.insert(message.path(), qMakePair(code, results));
+        else if (message.path() == pending)
+            applyResponse(code, results);
+    }
+
+signals:
+    void finished(const QColor &color, const QString &error);
+
+public:
+    explicit ScreenPicker(QObject *parent) : QObject(parent) {
+        deadline.setSingleShot(true);
+        connect(&deadline, &QTimer::timeout, this, &ScreenPicker::timedOut);
+    }
+    ~ScreenPicker() override { closeRequest(); }
+
+    void start() {
+        if (!bus.isConnected() || bus.baseService().isEmpty())
+            return finish({}, pt::tr("Сеансова шина D-Bus недоступна.", "Session D-Bus is unavailable."));
+        const auto call = QDBusMessage::createMethodCall(
+            "org.kde.KWin", "/ColorPicker", "org.kde.kwin.ColorPicker", "pick");
+        auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(call, 60000), this);
+        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *done) {
+            const auto reply = done->reply();
+            done->deleteLater();
+            if (reply.type() == QDBusMessage::ErrorMessage) {
+                const auto name = reply.errorName();
+                if (name == "org.freedesktop.DBus.Error.ServiceUnknown" ||
+                    name == "org.freedesktop.DBus.Error.UnknownObject" ||
+                    name == "org.freedesktop.DBus.Error.UnknownInterface" ||
+                    name == "org.freedesktop.DBus.Error.UnknownMethod" ||
+                    name == "org.freedesktop.DBus.Error.NotSupported")
+                    return pickViaPortal();
+                return dbusError(QDBusError(reply));
+            }
+            if (reply.signature() == "u")
+                return finish(QColor::fromRgba(reply.arguments().first().toUInt()));
+            if (reply.signature() == "(u)") {
+                const auto arg = reply.arguments().first().value<QDBusArgument>();
+                quint32 rgba = 0;
+                arg.beginStructure();
+                arg >> rgba;
+                arg.endStructure();
+                return finish(QColor::fromRgba(rgba));
+            }
+            finish({}, pt::tr("KWin не повернув коректного кольору.", "KWin did not return a valid color."));
+        });
     }
 };
-
-std::optional<QColor> pickViaPortal() {
-    auto bus = QDBusConnection::sessionBus();
-    if (!bus.isConnected() || bus.baseService().isEmpty()) return std::nullopt;
-    const QString token = "ptcol" + QUuid::createUuid().toString(QUuid::Id128).left(12);
-    const QString expectedPath = QString("/org/freedesktop/portal/desktop/request/%1/%2")
-                                     .arg(bus.baseService().mid(1).replace('.', '_'), token);
-    PortalColorWaiter waiter;
-    if (!bus.connect("org.freedesktop.portal.Desktop", expectedPath,
-                     "org.freedesktop.portal.Request", "Response",
-                     &waiter, SLOT(onResponse(uint,QVariantMap)))) {
-        return std::nullopt;
-    }
-    QDBusMessage call = QDBusMessage::createMethodCall(
-        "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.Screenshot", "PickColor");
-    call << QString() << QVariantMap{{"handle_token", token}};
-    QDBusReply<QDBusObjectPath> reply = bus.call(call, QDBus::Block, 5000);
-    if (!reply.isValid()) {
-        bus.disconnect("org.freedesktop.portal.Desktop", expectedPath,
-                       "org.freedesktop.portal.Request", "Response",
-                       &waiter, SLOT(onResponse(uint,QVariantMap)));
-        return std::nullopt;
-    }
-    QTimer::singleShot(60000, &waiter.loop, &QEventLoop::quit);
-    waiter.loop.exec();
-    bus.disconnect("org.freedesktop.portal.Desktop", expectedPath,
-                   "org.freedesktop.portal.Request", "Response",
-                   &waiter, SLOT(onResponse(uint,QVariantMap)));
-    return waiter.color;
-}
-
-std::optional<QColor> pickViaKWin() {
-    QDBusMessage call = QDBusMessage::createMethodCall(
-        "org.kde.KWin", "/ColorPicker", "org.kde.kwin.ColorPicker", "pick");
-    QDBusMessage reply = QDBusConnection::sessionBus().call(call, QDBus::Block, 60000);
-    if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()) {
-        const QVariant arg = reply.arguments().first();
-        if (arg.canConvert<QDBusArgument>()) {
-            const auto dbusArg = arg.value<QDBusArgument>();
-            if (dbusArg.currentType() == QDBusArgument::StructureType) {
-                quint32 rgba = 0;
-                dbusArg.beginStructure();
-                dbusArg >> rgba;
-                dbusArg.endStructure();
-                return QColor::fromRgba(rgba);
-            }
-        }
-        if (arg.canConvert<quint32>()) {
-            return QColor::fromRgba(arg.toUInt());
-        }
-        return std::nullopt;
-    }
-    // Fall back to XDG Desktop Portal Screenshot.PickColor if KWin ColorPicker is unavailable
-    if (reply.errorName() == "org.freedesktop.DBus.Error.ServiceUnknown" ||
-        reply.errorName() == "org.freedesktop.DBus.Error.UnknownObject" ||
-        reply.errorName() == "org.freedesktop.DBus.Error.UnknownInterface") {
-        return pickViaPortal();
-    }
-    return std::nullopt;
-}
-
-void copyText(const QString &text) {
-    if (auto *cb = QApplication::clipboard()) {
-        cb->setText(text);
-    }
-    if (!QStandardPaths::findExecutable("wl-copy").isEmpty()) {
-        QProcess p;
-        p.setStandardOutputFile(QProcess::nullDevice());
-        p.setStandardErrorFile(QProcess::nullDevice());
-        p.start("wl-copy", {});
-        if (p.waitForStarted(800)) {
-            p.write(text.toUtf8());
-            p.waitForBytesWritten(800);
-            p.closeWriteChannel();
-            p.waitForFinished(1000);
-        }
-    }
-}
 
 class ColorWindow final : public QWidget {
 public:
@@ -192,7 +231,7 @@ public:
         // Top swatch + buttons
         auto *top = new QHBoxLayout();
         swatch_ = new QFrame();
-        swatch_->setFixedSize(96, 96);
+        swatch_->setFixedSize(76, 76);
         swatch_->setFrameShape(QFrame::StyledPanel);
 
         auto *topRight = new QVBoxLayout();
@@ -204,11 +243,13 @@ public:
 
         auto *btnRow = new QHBoxLayout();
         auto *pickBtn = new QPushButton(QIcon::fromTheme("color-picker"),
-                                        pt::tr("Вибрати з екрана (Wayland)", "Pick from Screen (Wayland)"));
+                                        pt::tr("З екрана", "Pick from Screen"));
+        pickBtn->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_P));
+        pickBtn->setToolTip(pt::tr("Вибрати колір з екрана (Ctrl+P)", "Pick a screen color (Ctrl+P)"));
         pickBtn->setProperty("ptPrimary", true);
         pickBtn->setDefault(true);
         auto *dlgBtn = new QPushButton(QIcon::fromTheme("color-management"),
-                                       pt::tr("Палітра…", "Dialog…"));
+                                       pt::tr("Палітра…", "Choose…"));
         btnRow->addWidget(pickBtn);
         btnRow->addWidget(dlgBtn);
 
@@ -221,22 +262,27 @@ public:
         root->addLayout(top);
 
         // Formats grid
-        auto *formatsGroup = new QGroupBox(pt::tr("Формати кольору (1 клік — копіювати)", "Color Formats (1-click copy)"));
+        auto *formatsGroup = new QGroupBox(pt::tr("Формати кольору", "Color Formats"));
         auto *grid = new QGridLayout(formatsGroup);
         grid->setSpacing(8);
-        const QStringList labels = {"HEX", "RGB", "HSL", "OKLCH", "Qt QColor", "CSS Var"};
+        const QStringList labels = {"HEX", "RGB", "HSL", "OKLCH", "QColor", "CSS"};
+        grid->setColumnStretch(1, 1);
         for (int i = 0; i < labels.size(); ++i) {
             grid->addWidget(new QLabel(labels[i]), i, 0);
             auto *ed = new QLineEdit();
             ed->setReadOnly(true);
-            auto *copyBtn = new QPushButton(QIcon::fromTheme("edit-copy"), pt::tr("Копіювати", "Copy"));
+            ed->setAccessibleName(labels[i]);
+            auto *copyBtn = new QToolButton;
+            const auto name = pt::tr("Копіювати %1", "Copy %1").arg(labels[i]);
+            copyBtn->setIcon(QIcon::fromTheme("edit-copy"));
+            copyBtn->setText(pt::tr("Копіювати", "Copy"));
+            copyBtn->setAccessibleName(name);
+            copyBtn->setToolTip(name);
+            copyBtn->setFocusPolicy(Qt::StrongFocus);
             grid->addWidget(ed, i, 1);
             grid->addWidget(copyBtn, i, 2);
             formatEdits_.append(ed);
-            connect(copyBtn, &QPushButton::clicked, this, [this, ed] {
-                copyText(ed->text());
-                status_->setText(pt::tr("Скопійовано: %1", "Copied: %1").arg(ed->text()));
-            });
+            connect(copyBtn, &QToolButton::clicked, this, [this, ed] { copyText(ed->text()); });
         }
         root->addWidget(formatsGroup);
 
@@ -246,63 +292,72 @@ public:
         wcagLight_ = new QLabel();
         wcagDark_ = new QLabel();
         wcagPrev_ = new QLabel();
+        for (auto *label : {wcagLight_, wcagDark_, wcagPrev_}) label->setWordWrap(true);
         wcagLay->addWidget(wcagLight_);
         wcagLay->addWidget(wcagDark_);
         wcagLay->addWidget(wcagPrev_);
         root->addWidget(wcagGroup);
 
         // History palette
-        auto *histGroup = new QGroupBox(pt::tr("Останні кольори", "Recent Palette"));
-        histLay_ = new QHBoxLayout(histGroup);
-        histLay_->setSpacing(6);
-        root->addWidget(histGroup);
+        histGroup_ = new QGroupBox(pt::tr("Останні кольори", "Recent Colors"));
+        histLay_ = new QGridLayout(histGroup_);
+        histLay_->setHorizontalSpacing(6);
+        root->addWidget(histGroup_);
 
-        status_ = new QLabel(pt::tr("Натисніть «Вибрати з екрана» або Meta+Shift+C.",
-                                    "Click \"Pick from Screen\" or press Meta+Shift+C."));
+        status_ = new QLabel(pt::tr("Виберіть колір, щоб скопіювати HEX.", "Choose a color to copy its HEX value."));
         status_->setProperty("ptMuted", true);
+        status_->setTextFormat(Qt::PlainText);
+        status_->setWordWrap(true);
         root->addWidget(status_);
 
         loadHistory();
-        setColor(initial, false);
+        if (history_.size() > 1) previous_ = QColor(history_.at(1));
+        setColor(history_.isEmpty() ? initial : QColor(history_.first()), false);
+        hasSelection_ = !history_.isEmpty();
 
-        connect(pickBtn, &QPushButton::clicked, this, &ColorWindow::pickNow);
+        connect(pickBtn, &QPushButton::clicked, this, [this] { pickNow(); });
         connect(dlgBtn, &QPushButton::clicked, this, [this] {
             const QColor c = QColorDialog::getColor(current_, this, pt::tr("Обрати колір", "Choose Color"));
             if (c.isValid()) {
                 setColor(c, true);
-                copyText(c.name(QColor::HexRgb));
-                status_->setText(pt::tr("Обрано і скопійовано: %1", "Selected and copied: %1").arg(c.name()));
+                copyText(c.name());
             }
         });
     }
 
-    void pickNow() {
+    void pickNow(bool startup = false) {
         hide();
-        // Give the Wayland compositor a moment to unmap this window before invoking the screen eyedropper
-        QEventLoop delay;
-        QTimer::singleShot(140, &delay, &QEventLoop::quit);
-        delay.exec();
-
-        const auto picked = pickViaKWin();
-        show();
-        raise();
-        activateWindow();
-        if (picked.has_value() && picked->isValid()) {
-            setColor(*picked, true);
-            copyText(picked->name(QColor::HexRgb));
-            status_->setText(pt::tr("Скопійовано HEX: %1", "Copied HEX: %1").arg(picked->name()));
-        } else {
-            status_->setText(pt::tr("Вибір кольору скасовано.", "Color pick cancelled."));
-        }
+        auto *picker = new ScreenPicker(this);
+        connect(picker, &ScreenPicker::finished, this, [this, startup](const QColor &color, const QString &error) {
+            if (startup && !color.isValid()) {
+                if (!error.isEmpty()) {
+                    QTextStream(stderr) << error << '\n';
+                    QProcess::startDetached("notify-send", {"-a", "KDE PowerToys", "-i", "color-picker",
+                                                           pt::tr("Піпетка кольорів", "Color Picker"), error});
+                }
+                QCoreApplication::exit(error.isEmpty() ? 0 : 1);
+                return;
+            }
+            show();
+            raise();
+            activateWindow();
+            if (!color.isValid()) {
+                status_->setText(error.isEmpty() ? pt::tr("Вибір кольору скасовано.", "Color pick cancelled.") : error);
+                return;
+            }
+            setColor(color, true);
+            copyText(color.name());
+        });
+        // Let Wayland unmap the window without spinning a nested event loop.
+        QTimer::singleShot(startup ? 0 : 140, picker, &ScreenPicker::start);
     }
 
-    void showPickedStatus(const QColor &c) {
-        status_->setText(pt::tr("Скопійовано HEX: %1", "Copied HEX: %1").arg(c.name(QColor::HexRgb)));
-    }
-
-    void setColor(const QColor &c, bool recordHistory) {
-        if (!c.isValid()) return;
-        if (current_.isValid() && current_ != c) previous_ = current_;
+    void setColor(const QColor &color, bool recordHistory) {
+        if (!color.isValid()) return;
+        // Present the same opaque, 8-bit sRGB sample in every format and contrast result.
+        const QColor c = QColor::fromRgb(color.rgb());
+        if (hasSelection_ && current_ != c) previous_ = current_;
+        hasSelection_ = true;
         current_ = c;
 
         const QString hex = c.name(QColor::HexRgb);
@@ -316,16 +371,23 @@ public:
         formatEdits_[4]->setText(QString("QColor(%1, %2, %3)").arg(c.red()).arg(c.green()).arg(c.blue()));
         formatEdits_[5]->setText(QString("--color-accent: %1;").arg(hex));
 
+        for (auto *edit : std::as_const(formatEdits_)) {
+            edit->setCursorPosition(0);
+            edit->setToolTip(edit->text());
+        }
         const double onWhite = contrastRatio(c, QColor("#ffffff"));
         const double onDark = contrastRatio(c, QColor("#232629"));
-        const double onPrev = contrastRatio(c, previous_);
 
         wcagLight_->setText(pt::tr("Проти білого (#ffffff): %1:1  [%2]", "Against white (#ffffff): %1:1  [%2]")
                                 .arg(onWhite, 0, 'f', 2).arg(wcagBadge(onWhite)));
         wcagDark_->setText(pt::tr("Проти Breeze Dark (#232629): %1:1  [%2]", "Against Breeze Dark (#232629): %1:1  [%2]")
                                .arg(onDark, 0, 'f', 2).arg(wcagBadge(onDark)));
-        wcagPrev_->setText(pt::tr("Проти попереднього (%1): %2:1  [%3]", "Against previous (%1): %2:1  [%3]")
-                               .arg(previous_.name()).arg(onPrev, 0, 'f', 2).arg(wcagBadge(onPrev)));
+        wcagPrev_->setVisible(previous_.isValid());
+        if (previous_.isValid()) {
+            const double onPrev = contrastRatio(c, previous_);
+            wcagPrev_->setText(pt::tr("Проти попереднього (%1): %2:1  [%3]", "Against previous (%1): %2:1  [%3]")
+                                  .arg(previous_.name()).arg(onPrev, 0, 'f', 2).arg(wcagBadge(onPrev)));
+        }
 
         if (recordHistory) {
             history_.removeAll(hex);
@@ -337,11 +399,34 @@ public:
     }
 
 private:
+    void closeEvent(QCloseEvent *event) override {
+        if (!copyBusy_) return QWidget::closeEvent(event);
+        closePending_ = true;
+        event->ignore();
+    }
+
+    void copyText(const QString &text) {
+        if (copyBusy_) {
+            queuedCopy_ = text;
+            return;
+        }
+        copyBusy_ = true;
+        status_->setText(pt::tr("Копіювання…", "Copying…"));
+        pt::writeClipboardText(this, text, [this, text](bool copied) {
+            copyBusy_ = false;
+            if (!queuedCopy_.isEmpty()) return copyText(std::exchange(queuedCopy_, QString()));
+            status_->setText(copied ? pt::tr("Скопійовано: %1", "Copied: %1").arg(text) : pt::copyError());
+            if (closePending_) close();
+        });
+    }
+
     void loadHistory() {
         QSettings s("KDEPowerToys", "pt-color");
-        history_ = s.value("history").toStringList();
-        if (history_.isEmpty()) {
-            history_ = {"#3daee9", "#9b59b6", "#2ecc71", "#f39c12", "#e74c3c", "#232629"};
+        const auto saved = s.value("history").toStringList();
+        for (const auto &entry : saved) {
+            const QColor c(entry);
+            if (c.isValid() && !history_.contains(c.name())) history_.append(c.name());
+            if (history_.size() == 12) break;
         }
         rebuildHistoryBar();
     }
@@ -356,24 +441,32 @@ private:
             delete item->widget();
             delete item;
         }
-        for (const QString &hex : history_) {
+        histGroup_->setVisible(!history_.isEmpty());
+        int i = 0;
+        for (const QString &hex : std::as_const(history_)) {
             auto *btn = new QPushButton();
-            btn->setFixedSize(30, 30);
-            btn->setToolTip(hex);
+            btn->setMinimumSize(24, 30);
+            btn->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+            btn->setToolTip(pt::tr("Вибрати й скопіювати %1", "Select and copy %1").arg(hex));
+            btn->setAccessibleName(btn->toolTip());
             btn->setCursor(Qt::PointingHandCursor);
-            btn->setStyleSheet(QString("background-color: %1; border-radius: 6px; border: 1px solid rgba(128,128,128,0.45);").arg(hex));
+            btn->setStyleSheet(QString("QPushButton { background-color: %1; padding: 0; border-radius: 5px; border: 1px solid palette(mid); }"
+                                       "QPushButton:hover, QPushButton:focus { border: 3px solid %2; }")
+                               .arg(hex, relativeLuminance(QColor(hex)) > 0.18 ? "#000000" : "#ffffff"));
             connect(btn, &QPushButton::clicked, this, [this, hex] {
                 setColor(QColor(hex), false);
                 copyText(hex);
-                status_->setText(pt::tr("Скопійовано з історії: %1", "Copied from history: %1").arg(hex));
             });
-            histLay_->addWidget(btn);
+            histLay_->addWidget(btn, i / 6, i % 6);
+            ++i;
         }
-        histLay_->addStretch();
+        for (int column = 0; column < 6; ++column) histLay_->setColumnStretch(column, 1);
     }
 
     QColor current_;
-    QColor previous_{"#232629"};
+    QColor previous_;
+    QString queuedCopy_;
+    bool hasSelection_ = false, copyBusy_ = false, closePending_ = false;
     QStringList history_;
     QFrame *swatch_ = nullptr;
     QLabel *hexTitle_ = nullptr;
@@ -381,7 +474,8 @@ private:
     QLabel *wcagLight_ = nullptr;
     QLabel *wcagDark_ = nullptr;
     QLabel *wcagPrev_ = nullptr;
-    QHBoxLayout *histLay_ = nullptr;
+    QGroupBox *histGroup_ = nullptr;
+    QGridLayout *histLay_ = nullptr;
     QLabel *status_ = nullptr;
 };
 
@@ -407,24 +501,9 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    QColor initial("#3daee9");
-    bool pickedNow = false;
-    if (args.contains("--pick")) {
-        if (const auto c = pickViaKWin(); c.has_value() && c->isValid()) {
-            initial = *c;
-            copyText(initial.name(QColor::HexRgb));
-            pickedNow = true;
-        } else {
-            return 0;
-        }
-    }
-
-    ColorWindow w(initial);
-    if (pickedNow) {
-        w.setColor(initial, true);
-        w.showPickedStatus(initial);
-    }
-    w.show();
+    ColorWindow w;
+    if (args.contains("--pick")) w.pickNow(true);
+    else w.show();
     return app.exec();
 }
 

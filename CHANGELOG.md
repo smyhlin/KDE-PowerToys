@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.4.0] - 2026-12-26
+
+### Added
+- Customize Quick Launch, jump from session settings to the relevant controls and expand the active shortcuts list when needed. Search with Ctrl+F, locate with Enter, run the first enabled tool at the top of the results with Ctrl+Enter, or clear with Esc.
+- Review the recommended patch list before applying it. Older local installations without a manifest can use `--backup-existing` to back up the old files before upgrading.
+- Arch and Fedora release bundles include Qt PDF, multimedia and 3D preview support. The Arch package can also be built directly from a checkout.
+
+### Changed
+- Local installers now leave Plasma tweaks alone by default. Pass `--apply-recommended` to opt in. Local upgrades and `--uninstall` use an installation manifest to protect unrelated and edited files.
+- Arch package users can run `kde-powertoys-user --upgrade` after upgrading or `kde-powertoys-user --cleanup` before removal. Reverting tweaks is a separate choice.
+- Panel search takes you to the matching card. Shortcut displays reflect active assignments, and keyboard focus and narrow-window layouts are easier to use.
+- Clean Paste preserves meaningful spaces and script joiners. Shelf collects mixed files and links without requesting a move.
+
+### Fixed
+- Dolphin toggles protect custom overrides. Opening a local file by drag and drop no longer requests a move. OCR checks installed languages without blocking the panel.
+- Pinned snapshots now stay above ordinary windows on Plasma Wayland. Drag to move a snapshot or live crop, and hover to reveal its close button.
+- Quick Look loads large previews in the background. Search supports keyboard opening and cancellation; removing a folder keeps results covered by another root.
+- Patch reset respects saved settings and subsequent edits. Ghost restores managed windows rather than resetting unrelated windows. Layouts reports failed placements.
+- Clipboard file links survive closing the tool. Capture and color selection distinguish integration failures from cancellation.
+- Media batches report failed or cancelled jobs, and output creation avoids replacing existing files. Failed scans retain previously indexed content.
+- Archive and EPUB editors protect unsaved changes. Duplicate removal rechecks files, nested rename undo restores parent paths first, and Locksmith reports limits on process visibility.
+
 ## [0.3.2] - 2026-12-25
 
 ### Added

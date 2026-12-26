@@ -9,7 +9,10 @@
 #include <QMessageBox>
 #include <QProcess>
 #include <QPushButton>
+#include <QScreen>
+#include <QScrollArea>
 #include <QSettings>
+#include <QStandardPaths>
 #include <QVBoxLayout>
 #include "../ui_kit.h"
 
@@ -19,9 +22,17 @@ static bool launch(QString program, QStringList paths)
     auto env = QProcessEnvironment::systemEnvironment();
     const auto bin = QCoreApplication::applicationDirPath();
     auto plugins = QDir::cleanPath(bin + "/../lib/pt-dolphin");
-    if (!QFileInfo::exists(plugins + "/generic/libpt-dolphin-hooks.so")) {
+    const QFileInfo plugin(plugins + "/generic/libpt-dolphin-hooks.so");
+    if (!plugin.isFile() || !plugin.isReadable()) {
         QMessageBox::warning(nullptr, "KDE PowerToys",
-                             pt::tr("Модуль не встановлено: %1", "Hook plugin not installed: %1").arg(plugins));
+                             pt::tr("Модуль недоступний: %1. Перевстановіть KDE PowerToys.",
+                                    "Cannot read hook plugin: %1. Reinstall KDE PowerToys.").arg(plugin.filePath()));
+        return false;
+    }
+    const QString executable = QStandardPaths::findExecutable(program);
+    if (executable.isEmpty()) {
+        QMessageBox::warning(nullptr, "KDE PowerToys",
+                             pt::tr("Встановіть %1 і перевірте PATH.", "Install %1 and check PATH.").arg(program));
         return false;
     }
     const QString existingPluginPath = env.value("QT_PLUGIN_PATH");
@@ -29,7 +40,7 @@ static bool launch(QString program, QStringList paths)
     env.insert("QT_PLUGIN_PATH", plugins);
     env.insert("PT_DOLPHIN_BIN", bin);
     child.setProcessEnvironment(env);
-    child.setProgram(program);
+    child.setProgram(executable);
     QStringList args{"-plugin", "ptdolphinhooks"};
     if (program == "dolphin") args << "--new-window";
     if (!paths.isEmpty()) args << "--" << paths;
@@ -55,54 +66,56 @@ int main(int argc, char **argv)
     QWidget window;
     window.setWindowTitle(pt::tr("Розширення Dolphin і Gwenview · KDE PowerToys",
                                  "Dolphin & Gwenview Hooks · KDE PowerToys"));
-    window.resize(620, 490);
-    const bool dark = pt::isDark(window.palette());
-    const QColor border = dark ? QColor(255, 255, 255, 26) : QColor(0, 0, 0, 26);
-    const QColor pill = dark ? QColor(255, 255, 255, 22) : QColor(0, 0, 0, 14);
-    const QColor cardBg = dark ? window.palette().color(QPalette::Base).lighter(114) : QColor("#ffffff");
-    window.setStyleSheet(QString(R"(
-        QFrame#card { background: %1; border: 1px solid %2; border-radius: 10px; }
-        QLabel#keycap { background: %3; border: 1px solid %2; border-radius: 5px; padding: 2px 8px; font-family: monospace; font-size: 11px; font-weight: 600; }
-    )").arg(cardBg.name(QColor::HexArgb), border.name(QColor::HexArgb), pill.name(QColor::HexArgb)));
-
+    window.setProperty("ptRoot", true);
     auto *layout = new QVBoxLayout(&window);
-    layout->setContentsMargins(20, 18, 20, 16);
+    layout->setContentsMargins(18, 16, 18, 14);
     layout->setSpacing(12);
+    layout->addWidget(pt::makeHeader("system-file-manager",
+        pt::tr("Розширення Dolphin і Gwenview", "Dolphin & Gwenview Hooks"), {}));
 
-    auto *title = new QLabel(pt::tr("Розширення Dolphin і Gwenview", "Dolphin & Gwenview Hooks"));
-    auto tf = title->font();
-    tf.setPointSize(15);
-    tf.setBold(true);
-    title->setFont(tf);
-    layout->addWidget(title);
+    auto *scroll = new QScrollArea;
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidgetResizable(true);
+    layout->addWidget(scroll, 1);
+    auto *options = new QWidget;
+    auto *body = new QVBoxLayout(options);
+    body->setContentsMargins(0, 0, 0, 0);
+    body->setSpacing(layout->spacing());
 
     auto *help = new QLabel(pt::tr(
-        "Системні файли Dolphin та Gwenview не змінюються. Запускайте їх через кнопки нижче або пункти меню програм «Dolphin (PowerToys)» і «Gwenview (PowerToys)».",
-        "System Dolphin and Gwenview binaries stay untouched. Launch them using the buttons below or via “Dolphin (PowerToys)” / “Gwenview (PowerToys)” in your app menu."));
+        "Відкрийте програму кнопкою внизу або через пункт «Dolphin (PowerToys)» чи «Gwenview (PowerToys)» у меню програм. У звичайних вікнах розширення не діють.",
+        "Use the buttons below or choose “Dolphin (PowerToys)” or “Gwenview (PowerToys)” in the app menu. Regular windows are unaffected."));
     help->setWordWrap(true);
-    layout->addWidget(help);
+    body->addWidget(help);
 
     QSettings settings("KDEPowerToys", "kde-powertoys");
 
-    auto *masterCard = new QFrame;
-    masterCard->setObjectName("card");
+    const auto save = [&window](const QString &key, bool checked) {
+        QSettings prefs("KDEPowerToys", "kde-powertoys");
+        prefs.setValue(key, checked);
+        prefs.sync();
+        if (prefs.status() != QSettings::NoError)
+            QMessageBox::warning(&window, "KDE PowerToys",
+                pt::tr("Не вдалося зберегти налаштування у файлі %1.",
+                       "Could not save settings to %1.").arg(prefs.fileName()));
+    };
+
+    auto *masterCard = pt::makeCard();
     auto *ml = new QHBoxLayout(masterCard);
     ml->setContentsMargins(14, 10, 14, 10);
-    auto *master = new QCheckBox(pt::tr("Увімкнути всі активні розширення", "Enable all active hooks"));
+    auto *master = new QCheckBox(pt::tr("Увімкнути розширення", "Enable hooks"));
     auto mf = master->font();
     mf.setBold(true);
     master->setFont(mf);
     master->setChecked(settings.value("dolphin/enabled", true).toBool());
     ml->addWidget(master);
-    layout->addWidget(masterCard);
+    body->addWidget(masterCard);
 
-    auto *listCard = new QFrame;
-    listCard->setObjectName("card");
+    auto *listCard = pt::makeCard();
     auto *fl = new QVBoxLayout(listCard);
     fl->setContentsMargins(14, 12, 14, 12);
     fl->setSpacing(10);
 
-    QList<QCheckBox *> subBoxes;
     auto addOption = [&](const QString &key, const QString &keycap, const QString &label, const QString &desc) {
         auto *row = new QHBoxLayout;
         row->setSpacing(10);
@@ -111,8 +124,7 @@ int main(int argc, char **argv)
         bf.setBold(true);
         box->setFont(bf);
         box->setChecked(settings.value(key, true).toBool());
-        box->setToolTip(desc);
-        subBoxes << box;
+        box->setAccessibleDescription(keycap + ". " + desc);
         auto *col = new QVBoxLayout;
         col->setSpacing(2);
         col->addWidget(box);
@@ -120,53 +132,52 @@ int main(int argc, char **argv)
         sub->setWordWrap(true);
         col->addWidget(sub);
         row->addLayout(col, 1);
-        auto *cap = new QLabel(keycap);
-        cap->setObjectName("keycap");
-        row->addWidget(cap, 0, Qt::AlignTop);
+        row->addWidget(pt::makeBadge(keycap), 0, Qt::AlignTop);
         fl->addLayout(row);
-        QObject::connect(box, &QCheckBox::toggled, &window, [&, key](bool checked) {
-            settings.setValue(key, checked);
-            settings.sync();
+        QObject::connect(box, &QCheckBox::toggled, &window, [save, key](bool checked) {
+            save(key, checked);
         });
     };
 
-    addOption("dolphin/preview", "Space",
-              pt::tr("Швидкий перегляд файлу (Quick Look)", "Quick Look on selected file"),
-              pt::tr("Натисніть Пробіл над виділеним файлом у Dolphin для миттєвого перегляду.",
-                     "Press Space on a selected file in Dolphin for instant preview."));
-    addOption("dolphin/drag", "Drag + Space",
-              pt::tr("Перегляд під час перетягування", "Preview while dragging"),
-              pt::tr("Утримуйте файл мишею й натисніть Пробіл, щоб перевірити його перед скиданням.",
-                     "Hold a file during drag and press Space to inspect it before dropping."));
+    const auto space = pt::tr("Пробіл", "Space");
+    addOption("dolphin/preview", space,
+              pt::tr("Швидкий перегляд", "Quick Look"),
+              pt::tr("Переглядайте вибраний файл у Dolphin. Увімкніть швидкий перегляд у PowerToys.",
+                     "Preview the selected file in Dolphin. Requires Quick Look to be enabled in PowerToys."));
+    addOption("dolphin/drag", space,
+              pt::tr("Під час перетягування", "Drag preview"),
+              pt::tr("Переглядайте файл, не відпускаючи кнопку миші. Також потрібен швидкий перегляд.",
+                     "Preview a file while dragging it in Dolphin. Also requires Quick Look."));
     addOption("dolphin/paste", "Ctrl+V",
-              pt::tr("Автозбереження зображення як PNG", "Auto-save pasted clipboard image as PNG"),
-              pt::tr("Якщо в буфері є зображення (скриншот), Ctrl+V у теці Dolphin одразу створить PNG-файл.",
-                     "When your clipboard holds an image, Ctrl+V in Dolphin saves a unique PNG immediately."));
+              pt::tr("Вставити як PNG", "Paste as PNG"),
+              pt::tr("Зберігайте зображення з буфера обміну як новий PNG-файл у поточній теці Dolphin.",
+                     "Save the clipboard image as a new PNG in the current Dolphin folder."));
     addOption("dolphin/scrub", pt::tr("Наведення", "Hover"),
-              pt::tr("Перемотування відео на мініатюрі", "Video thumbnail hover scrubbing"),
-              pt::tr("Проведіть курсором по відеофайлу в Dolphin — кадри попереднього перегляду змінюватимуться слідом за мишею.",
-                     "Move the cursor horizontally over a video in Dolphin to scrub preview frames via FFmpeg."));
+              pt::tr("Кадри відео", "Video frames"),
+              pt::tr("Проведіть курсором по відео в Dolphin. Для перегляду потрібні ffprobe та ffmpeg.",
+                     "Move across a video in Dolphin to preview frames. Requires ffprobe and ffmpeg."));
     addOption("dolphin/ocr", "Ctrl+Shift+O",
-              pt::tr("Gwenview: розпізнати текст (OCR)", "Gwenview: Region OCR"),
-              pt::tr("У Gwenview запускає виділення ділянки для миттєвого копіювання тексту з картинки.",
-                     "Starts region OCR inside Gwenview to copy text straight from images."));
+              pt::tr("OCR у Gwenview", "Gwenview OCR"),
+              pt::tr("Копіює текст із ділянки в Gwenview. Увімкніть OCR та встановіть Spectacle і Tesseract.",
+                     "Copy text from a region in Gwenview. Enable OCR and install Spectacle and Tesseract."));
 
-    layout->addWidget(listCard, 1);
+    body->addWidget(listCard);
+    body->addStretch();
+    scroll->setWidget(options);
+    options->setAutoFillBackground(false);
 
-    auto syncMaster = [&, subBoxes](bool on) {
-        settings.setValue("dolphin/enabled", on);
-        settings.sync();
-        for (auto *b : subBoxes) b->setEnabled(on);
-    };
-    QObject::connect(master, &QCheckBox::toggled, &window, syncMaster);
-    syncMaster(master->isChecked());
+    listCard->setEnabled(master->isChecked());
+    QObject::connect(master, &QCheckBox::toggled, &window, [save, listCard](bool on) {
+        listCard->setEnabled(on);
+        save("dolphin/enabled", on);
+    });
 
     auto *btnRow = new QHBoxLayout;
     btnRow->setSpacing(10);
     auto *dBtn = new QPushButton(QIcon::fromTheme("system-file-manager"),
-                                 pt::tr("Відкрити Dolphin (PowerToys)", "Launch Dolphin (PowerToys)"));
+                                 pt::tr("Відкрити Dolphin", "Launch Dolphin"));
     auto *gBtn = new QPushButton(QIcon::fromTheme("gwenview"),
-                                 pt::tr("Відкрити Gwenview (PowerToys)", "Launch Gwenview (PowerToys)"));
+                                 pt::tr("Відкрити Gwenview", "Launch Gwenview"));
     for (auto *b : {dBtn, gBtn}) {
         b->setMinimumHeight(38);
         b->setCursor(Qt::PointingHandCursor);
@@ -176,6 +187,15 @@ int main(int argc, char **argv)
     QObject::connect(gBtn, &QPushButton::clicked, &window, [&] { launch("gwenview", paths); });
     layout->addLayout(btnRow);
 
+    // Measure wrapped descriptions at the actual card width, not the scroll area's capped size hint.
+    window.ensurePolished();
+    const auto margins = layout->contentsMargins();
+    const int sides = margins.left() + margins.right();
+    const auto available = window.screen()->availableGeometry();
+    const int width = qMin(available.width(), qMax(620, options->minimumSizeHint().width() + sides));
+    const int fixedHeight = layout->sizeHint().height() - scroll->sizeHint().height();
+    const int height = fixedHeight + options->heightForWidth(width - sides);
+    window.resize(width, qMin(height, available.height() * 9 / 10));
     window.show();
     return app.exec();
 }

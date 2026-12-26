@@ -4,8 +4,12 @@
 #include <QRegularExpression>
 #include <QUuid>
 #include <KZip>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <stdio.h>
 #include <sys/stat.h>
-#include <algorithm>
+#include <utility>
 #include "../ui_kit.h"
 
 namespace {
@@ -100,12 +104,16 @@ QString sanitizeFilenamePart(QString s) {
     return s.simplified();
 }
 
-bool isSameFilesystemEntry(const QString &a, const QString &b) {
-    struct stat sa{}, sb{};
-    if (::lstat(QFile::encodeName(a).constData(), &sa) != 0) return false;
-    if (::lstat(QFile::encodeName(b).constData(), &sb) != 0) return false;
-    return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
-}
+struct EntryIdentity {
+    dev_t device;
+    ino_t inode;
+
+    bool matches(const QString &path) const {
+        struct stat st{};
+        return ::lstat(QFile::encodeName(path).constData(), &st) == 0
+            && device == st.st_dev && inode == st.st_ino;
+    }
+};
 
 bool entryExistsOrSymlink(const QString &path) {
     struct stat st{};
@@ -113,6 +121,7 @@ bool entryExistsOrSymlink(const QString &path) {
 }
 
 struct FileMeta {
+    EntryIdentity identity;
     QString path;
     QString dir;
     QString parentName;
@@ -137,17 +146,12 @@ void readEpubMeta(const QString &path, QString &title, QString &author) {
     QDomDocument contDoc;
     if (!contDoc.setContent(static_cast<const KArchiveFile *>(contEntry)->data(),
                             QDomDocument::ParseOption::UseNamespaceProcessing)) return;
-    QString opfPath;
-    const auto allCont = contDoc.elementsByTagName("*");
-    for (int i = 0; i < allCont.size(); ++i) {
-        const auto el = allCont.at(i).toElement();
-        if (el.localName() == "rootfile") {
-            opfPath = QDir::cleanPath(el.attribute("full-path"));
-            while (opfPath.startsWith("./")) opfPath.remove(0, 2);
-            while (opfPath.startsWith('/')) opfPath.remove(0, 1);
-            break;
-        }
-    }
+    auto rootFiles = contDoc.elementsByTagNameNS("urn:oasis:names:tc:opendocument:xmlns:container", "rootfile");
+    if (rootFiles.isEmpty()) rootFiles = contDoc.elementsByTagName("rootfile");
+    if (rootFiles.isEmpty()) return;
+    QString opfPath = QDir::cleanPath(rootFiles.at(0).toElement().attribute("full-path"));
+    while (opfPath.startsWith("./")) opfPath.remove(0, 2);
+    while (opfPath.startsWith('/')) opfPath.remove(0, 1);
     if (opfPath.isEmpty()) return;
     const auto *opfEntry = root->entry(opfPath);
     if (!opfEntry || !opfEntry->isFile()) return;
@@ -155,13 +159,11 @@ void readEpubMeta(const QString &path, QString &title, QString &author) {
     if (!opfDoc.setContent(static_cast<const KArchiveFile *>(opfEntry)->data(),
                            QDomDocument::ParseOption::UseNamespaceProcessing)) return;
     auto findText = [&](const QString &localName) -> QString {
-        const auto all = opfDoc.elementsByTagName("*");
-        for (int i = 0; i < all.size(); ++i) {
-            const auto el = all.at(i).toElement();
-            if (el.localName() == localName) {
-                const QString txt = el.text().simplified();
-                if (!txt.isEmpty()) return txt;
-            }
+        auto nodes = opfDoc.elementsByTagNameNS("http://purl.org/dc/elements/1.1/", localName);
+        if (nodes.isEmpty()) nodes = opfDoc.elementsByTagName(localName);
+        for (int i = 0; i < nodes.size(); ++i) {
+            const QString txt = nodes.at(i).toElement().text().simplified();
+            if (!txt.isEmpty()) return txt;
         }
         return {};
     };
@@ -169,11 +171,11 @@ void readEpubMeta(const QString &path, QString &title, QString &author) {
     author = sanitizeFilenamePart(findText("creator"));
 }
 
-FileMeta inspectFile(const QString &rawPath) {
-    const QString clean = QDir::cleanPath(QFileInfo(rawPath).absoluteFilePath());
-    QFileInfo fi(clean);
+FileMeta inspectFile(const QString &path, EntryIdentity identity) {
+    QFileInfo fi(path);
     FileMeta m;
-    m.path = clean;
+    m.identity = identity;
+    m.path = path;
     m.dir = QDir::cleanPath(fi.absolutePath());
     m.parentName = QFileInfo(m.dir).fileName();
     m.name = fi.fileName();
@@ -191,11 +193,12 @@ FileMeta inspectFile(const QString &rawPath) {
     }
     m.date = fi.lastModified().date().toString("yyyy-MM-dd");
     const QString lowExt = m.ext.toLower();
-    if (!fi.isSymLink() && QStringList({".png", ".jpg", ".jpeg", ".webp", ".avif", ".bmp", ".gif", ".tif", ".tiff"}).contains(lowExt)) {
+    if (!fi.isFile() || fi.isSymLink()) return m;
+    if (QStringList({".png", ".jpg", ".jpeg", ".webp", ".avif", ".bmp", ".gif", ".tif", ".tiff"}).contains(lowExt)) {
         QImageReader reader(m.path);
         const QSize sz = reader.size();
         if (sz.isValid()) m.dims = QString("%1x%2").arg(sz.width()).arg(sz.height());
-    } else if (!fi.isSymLink() && lowExt == ".epub") {
+    } else if (lowExt == ".epub") {
         readEpubMeta(m.path, m.title, m.author);
     }
     return m;
@@ -310,62 +313,132 @@ QString computeNewName(const FileMeta &m, const RenameRule &rule, int seqIndex, 
     return finalName;
 }
 
-bool executeBatchRename(const QList<QPair<QString, QString>> &pairs,
-                        QList<QPair<QString, QString>> &executed,
-                        QString &errOut) {
-    struct Step { QString src, tmp, dst; int depth; };
-    QList<Step> allSteps;
-    const QString tag = QUuid::createUuid().toString(QUuid::Id128).left(8);
-    int idx = 0;
+using RenamePairs = QList<QPair<QString, QString>>;
+using ChangedNames = QHash<QString, QString>;
+
+// Keys are paths before the batch. Replace components from the leaf up so
+// each lookup still sees the original prefix, even when siblings swap names.
+QString renamedPath(QString path, const ChangedNames &names, bool includeLeaf = true) {
+    if (names.isEmpty()) return path;
+    qsizetype end = includeLeaf ? path.size() : path.lastIndexOf('/');
+    while (end > 0) {
+        const qsizetype slash = path.lastIndexOf('/', end - 1);
+        const auto it = names.constFind(path.left(end));
+        if (it != names.cend()) path.replace(slash + 1, end - slash - 1, it.value());
+        end = slash;
+    }
+    return path;
+}
+
+// Never substitute a check followed by an overwriting rename, including
+// during rollback: another process may have just occupied the destination.
+int renameNoReplace(const QString &from, const QString &to) {
+    const QByteArray source = QFile::encodeName(from);
+    const QByteArray target = QFile::encodeName(to);
+    return ::renameat2(AT_FDCWD, source.constData(), AT_FDCWD, target.constData(), RENAME_NOREPLACE) == 0
+        ? 0 : errno;
+}
+
+struct RenameResult {
+    ChangedNames changed;
+    RenamePairs undo; // actual current path -> original absolute path
+    QString error;
+};
+
+enum class RenameDirection { Apply, Undo };
+
+RenameResult executeBatchRename(const RenamePairs &pairs, RenameDirection direction,
+                                int (*moveEntry)(const QString &, const QString &) = renameNoReplace) {
+    // All on-disk moves are between siblings in the original parent.
+    // Apply reaches it before its ancestors move; undo restores them first.
+    struct Step {
+        QString before, original, start, tmp, dst, current;
+    };
+    const bool undoing = direction == RenameDirection::Undo;
+    QMap<qsizetype, QList<Step>> groups;
+    const QString tag = QUuid::createUuid().toString(QUuid::Id128);
+    qsizetype index = 0;
     for (const auto &[src, dst] : pairs) {
         if (src == dst) continue;
-        QFileInfo fi(src);
-        const int depth = src.count('/');
-        allSteps.append({src, fi.absolutePath() + QString("/.pt-rename-%1-%2.tmp").arg(tag).arg(idx++), dst, depth});
+        const QString &original = undoing ? dst : src;
+        const QDir parent = QFileInfo(original).dir();
+        const QString start = undoing ? parent.filePath(QFileInfo(src).fileName()) : src;
+        if (start == dst) continue;
+        const QString tmp = parent.filePath(QString(".pt-rename-%1-%2.tmp").arg(tag).arg(index++));
+        const qsizetype depth = original.count('/');
+        groups[undoing ? depth : -depth].append({src, original, start, tmp, dst, start});
     }
-    if (allSteps.isEmpty()) return true;
 
-    // Group by descending directory depth so children inside a renamed folder move before the folder itself
-    std::stable_sort(allSteps.begin(), allSteps.end(), [](const Step &a, const Step &b) {
-        return a.depth > b.depth;
-    });
-
-    QDir dirOp;
-    QList<QPair<QString, QString>> doneSoFar; // {src, dst} in execution order
-    int pos = 0;
-    while (pos < allSteps.size()) {
-        const int curDepth = allSteps[pos].depth;
-        QList<Step> batch;
-        while (pos < allSteps.size() && allSteps[pos].depth == curDepth) {
-            batch.append(allSteps[pos++]);
+    RenameResult result;
+    ChangedNames displaced;
+    auto move = [&](Step &step, const QString &to) {
+        const QString fromPath = renamedPath(step.current, displaced, false);
+        const QString toPath = renamedPath(to, displaced, false);
+        const int error = moveEntry(fromPath, toPath);
+        if (error) {
+            if (result.error.isEmpty())
+                result.error = pt::tr("Не вдалося перейменувати %1 на %2: %3",
+                                      "Failed to rename %1 to %2: %3")
+                                   .arg(fromPath, toPath, QString::fromLocal8Bit(std::strerror(error)));
+            return false;
         }
+        step.current = to;
+        return true;
+    };
 
-        QList<Step> movedToTmp;
-        for (const auto &st : batch) {
-            if (!dirOp.rename(st.src, st.tmp)) {
-                errOut = pt::tr("Не вдалося перейменувати %1", "Failed to rename %1").arg(st.src);
-                for (int j = movedToTmp.size() - 1; j >= 0; --j) dirOp.rename(movedToTmp[j].tmp, movedToTmp[j].src);
-                for (int j = doneSoFar.size() - 1; j >= 0; --j) dirOp.rename(doneSoFar[j].second, doneSoFar[j].first);
-                return false;
+    for (auto it = groups.begin(); it != groups.end(); ++it) {
+        auto runPhase = [&](bool stage) {
+            for (Step &step : it.value())
+                if (!move(step, stage ? step.tmp : step.dst)) return false;
+            return true;
+        };
+        if (runPhase(true) && runPhase(false)) continue;
+
+        // Reverse both phases for every touched depth, not just the failing
+        // one. Direct destination -> source moves would collide on cycles.
+        for (;;) {
+            auto &group = it.value();
+            for (Step &step : group)
+                if (step.current == step.dst) move(step, step.tmp);
+            for (Step &step : group) {
+                if (step.current == step.tmp) move(step, step.start);
+                // A failed reversal leaves current untouched. While reversing
+                // apply, subsequent child moves must follow this displaced parent.
+                if (!undoing && step.current != step.start)
+                    displaced.insert(step.original, QFileInfo(step.current).fileName());
             }
-            movedToTmp.append(st);
+            if (it == groups.begin()) break;
+            --it;
         }
-
-        QList<Step> movedToDst;
-        for (const auto &st : movedToTmp) {
-            if (!dirOp.rename(st.tmp, st.dst)) {
-                errOut = pt::tr("Не вдалося завершити перейменування у %1", "Failed to finalize rename to %1").arg(st.dst);
-                for (int j = movedToDst.size() - 1; j >= 0; --j) dirOp.rename(movedToDst[j].dst, movedToDst[j].tmp);
-                for (int j = movedToTmp.size() - 1; j >= 0; --j) dirOp.rename(movedToTmp[j].tmp, movedToTmp[j].src);
-                for (int j = doneSoFar.size() - 1; j >= 0; --j) dirOp.rename(doneSoFar[j].second, doneSoFar[j].first);
-                return false;
-            }
-            movedToDst.append(st);
-            doneSoFar.append({st.src, st.dst});
-            executed.append({st.src, st.dst});
-        }
+        break;
     }
-    return true;
+
+    for (const auto &group : std::as_const(groups)) {
+        for (const Step &step : group)
+            if (step.current != step.start)
+                result.changed.insert(step.before, QFileInfo(step.current).fileName());
+    }
+    if (!result.error.isEmpty() && result.changed.isEmpty()) return result;
+    for (const auto &group : std::as_const(groups)) {
+        for (const Step &step : group)
+            if (step.current != step.original)
+                result.undo.append({renamedPath(step.before, result.changed), step.original});
+    }
+    return result;
+}
+
+QString saveRecoveryRecord(const RenamePairs &undo) {
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    if (dir.isEmpty() || !QDir().mkpath(dir)) return {};
+    QTemporaryFile file(QDir(dir).filePath("rename-recovery-XXXXXX.json"));
+    if (!file.open()) return {};
+    QJsonArray entries;
+    for (const auto &[current, original] : undo)
+        entries.append(QJsonObject{{"current", current}, {"original", original}});
+    const QByteArray data = QJsonDocument(entries).toJson();
+    if (file.write(data) != data.size() || !file.flush()) return {};
+    file.setAutoRemove(false);
+    return file.fileName();
 }
 
 class RenameWindow final : public QWidget {
@@ -384,24 +457,24 @@ public:
 
         auto *addFilesBtn = new QPushButton(QIcon::fromTheme("document-open"), pt::tr("Файли…", "Add Files…"));
         auto *addDirBtn = new QPushButton(QIcon::fromTheme("folder-open"), pt::tr("Тека…", "Add Folder…"));
-        auto *clearBtn = new QPushButton(QIcon::fromTheme("edit-clear"), pt::tr("Очистити", "Clear"));
+        addFilesBtn->setShortcut(QKeySequence::Open);
+        clearBtn_ = new QPushButton(QIcon::fromTheme("edit-clear"), pt::tr("Очистити", "Clear"));
         root->addWidget(pt::makeHeader(
             "edit-rename",
             "PowerRename Studio",
-            pt::tr("Перетягніть файли чи теки сюди · живий перегляд Було → Стане · RegEx, токени, транслітерація UA → Latin і Undo в 1 клік",
-                   "Drop files or folders anywhere · live Before → After preview · RegEx, metadata tokens, UA → Latin transliteration & 1-click Undo"),
-            {addFilesBtn, addDirBtn, clearBtn}));
+            pt::tr("Перевірте нові назви. Буде перейменовано лише позначені елементи.",
+                   "Review the new names. Only checked items will be renamed."),
+            {addFilesBtn, addDirBtn, clearBtn_}));
 
-        auto *presetRow = new QHBoxLayout;
-        presetRow->setSpacing(6);
-        auto *pLbl = new QLabel(pt::tr("Швидкі пресети:", "Quick Presets:"));
-        pLbl->setProperty("ptMuted", true);
-        presetRow->addWidget(pLbl);
+        auto *presets = new QGridLayout;
+        presets->setSpacing(6);
+        int presetIndex = 0;
         auto addPreset = [&](const QString &lbl, std::function<void()> fn) {
             auto *b = new QPushButton(lbl);
             b->setProperty("ptChip", true);
             connect(b, &QPushButton::clicked, this, std::move(fn));
-            presetRow->addWidget(b);
+            presets->addWidget(b, presetIndex / 3, presetIndex % 3);
+            ++presetIndex;
         };
         addPreset(pt::tr("URL Slug", "URL Slugs"), [this] {
             resetRules(); transformBox_->setCurrentIndex(6);
@@ -419,25 +492,29 @@ public:
             resetRules(); transformBox_->setCurrentIndex(7);
         });
         addPreset(pt::tr("Скинути правила", "Reset Rules"), [this] { resetRules(); });
-        presetRow->addStretch();
+        presets->setColumnStretch(3, 1);
 
-        expandFoldersCb_ = new QCheckBox(pt::tr("Розгортати теки", "Expand dropped folders"));
+        expandFoldersCb_ = new QCheckBox(pt::tr("Додавати вміст тек", "Add folder contents"));
         expandFoldersCb_->setChecked(true);
-        recursiveCb_ = new QCheckBox(pt::tr("Підтеки", "Subfolders"));
-        presetRow->addWidget(expandFoldersCb_);
-        presetRow->addWidget(recursiveCb_);
-        root->addLayout(presetRow);
+        recursiveCb_ = new QCheckBox(pt::tr("Включати підтеки", "Include subfolders"));
+        connect(expandFoldersCb_, &QCheckBox::toggled, recursiveCb_, &QCheckBox::setEnabled);
+        presets->addWidget(expandFoldersCb_, 0, 4);
+        presets->addWidget(recursiveCb_, 1, 4);
+        root->addLayout(presets);
 
         auto *splitter = new QSplitter(Qt::Horizontal);
         splitter->setChildrenCollapsible(false);
 
         auto *rulesScroll = new QScrollArea;
+        rulesScroll->setAccessibleName(pt::tr("Правила перейменування", "Rename rules"));
+        rulesScroll->setFrameShape(QFrame::NoFrame);
         rulesScroll->setWidgetResizable(true);
-        rulesScroll->setMinimumWidth(330);
-        rulesScroll->setMaximumWidth(400);
+        rulesScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+        rulesScroll->setMinimumWidth(240);
         auto *rulesWrap = new QWidget;
         auto *rl = new QVBoxLayout(rulesWrap);
-        rl->setContentsMargins(0, 0, 6, 0);
+        rl->setSizeConstraint(QLayout::SetMinimumSize);
+        rl->setContentsMargins(0, 0, 6, 6);
         rl->setSpacing(10);
 
         auto *c1 = pt::makeCard();
@@ -449,8 +526,10 @@ public:
         c1l->addWidget(c1t);
 
         findEdit_ = new QLineEdit;
+        findEdit_->setAccessibleName(pt::tr("Знайти", "Find"));
         findEdit_->setPlaceholderText(pt::tr("Знайти текст або RegEx (напр. ^IMG_(\\d+))", "Find text or RegEx (e.g. ^IMG_(\\d+))"));
         replaceEdit_ = new QLineEdit;
+        replaceEdit_->setAccessibleName(pt::tr("Замінити на", "Replace with"));
         replaceEdit_->setPlaceholderText(pt::tr("Замінити на (\\1, {00n}, {date}…)", "Replace with (\\1, {00n}, {date}…)"));
         c1l->addWidget(findEdit_);
         c1l->addWidget(replaceEdit_);
@@ -490,9 +569,13 @@ public:
         auto *numRow = new QHBoxLayout;
         startSpin_ = new QSpinBox; startSpin_->setRange(0, 999999); startSpin_->setValue(1);
         stepSpin_ = new QSpinBox; stepSpin_->setRange(1, 1000); stepSpin_->setValue(1);
-        numRow->addWidget(new QLabel(pt::tr("Початок:", "Start:")));
+        auto *startLabel = new QLabel(pt::tr("Початок:", "Start:"));
+        startLabel->setBuddy(startSpin_);
+        auto *stepLabel = new QLabel(pt::tr("Крок:", "Step:"));
+        stepLabel->setBuddy(stepSpin_);
+        numRow->addWidget(startLabel);
         numRow->addWidget(startSpin_);
-        numRow->addWidget(new QLabel(pt::tr("Крок:", "Step:")));
+        numRow->addWidget(stepLabel);
         numRow->addWidget(stepSpin_);
         numRow->addStretch();
         c2l->addLayout(numRow);
@@ -526,6 +609,7 @@ public:
         c3l->addWidget(c3t);
 
         transformBox_ = new QComboBox;
+        transformBox_->setAccessibleName(c3t->text());
         transformBox_->addItem(pt::tr("Без змін", "Keep original"), 0);
         transformBox_->addItem(pt::tr("усі малі (lowercase)", "lowercase"), 1);
         transformBox_->addItem(pt::tr("УСІ ВЕЛИКІ (UPPERCASE)", "UPPERCASE"), 2);
@@ -546,14 +630,17 @@ public:
         rightLay->setContentsMargins(12, 12, 12, 12);
         rightLay->setSpacing(8);
 
-        auto *selBar = new QHBoxLayout;
+        selectionBar_ = new QWidget;
+        auto *selBar = new QHBoxLayout(selectionBar_);
+        selBar->setContentsMargins(0, 0, 0, 0);
         countBadge_ = pt::makeBadge(pt::tr("0 файлів", "0 files"));
         changedBadge_ = pt::makeBadge(pt::tr("0 змін", "0 changes"), "ptBadgeAccent");
         auto *selAllBtn = new QPushButton(pt::tr("Усі", "All"));
         selAllBtn->setProperty("ptChip", true);
         auto *selNoneBtn = new QPushButton(pt::tr("Жодного", "None"));
         selNoneBtn->setProperty("ptChip", true);
-        auto *openDirBtn = new QPushButton(QIcon::fromTheme("folder-open"), pt::tr("Показати в Dolphin", "Reveal"));
+        auto *openDirBtn = new QPushButton(QIcon::fromTheme("folder-open"), pt::tr("Показати", "Reveal"));
+        openDirBtn->setToolTip(pt::tr("Показати поточний елемент у Dolphin", "Reveal the current item in Dolphin"));
         openDirBtn->setProperty("ptChip", true);
         selBar->addWidget(countBadge_);
         selBar->addWidget(changedBadge_);
@@ -561,7 +648,7 @@ public:
         selBar->addWidget(selAllBtn);
         selBar->addWidget(selNoneBtn);
         selBar->addWidget(openDirBtn);
-        rightLay->addLayout(selBar);
+        rightLay->addWidget(selectionBar_);
 
         viewStack_ = new QStackedWidget;
         auto *drop = new pt::DropArea(
@@ -576,6 +663,9 @@ public:
 
         table_ = new QTableWidget(0, 4);
         table_->setAlternatingRowColors(true);
+        table_->setAccessibleName(pt::tr("Перегляд перейменувань", "Rename preview"));
+        table_->setTextElideMode(Qt::ElideMiddle);
+        table_->setTabKeyNavigation(false);
         table_->setHorizontalHeaderLabels({
             "", pt::tr("Було", "Original"), pt::tr("Стане", "New Name"), pt::tr("Стан", "Status")
         });
@@ -583,7 +673,7 @@ public:
         table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
         table_->setSelectionBehavior(QAbstractItemView::SelectRows);
         table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
-        table_->setColumnWidth(0, 34);
+        table_->setColumnWidth(0, table_->style()->pixelMetric(QStyle::PM_IndicatorWidth) + 24);
         table_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
         table_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
         table_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
@@ -595,12 +685,14 @@ public:
         splitter->addWidget(rightCard);
         splitter->setStretchFactor(0, 0);
         splitter->setStretchFactor(1, 1);
+        splitter->setSizes({360, 720});
         root->addWidget(splitter, 1);
 
         auto *footer = new QHBoxLayout;
-        status_ = new QLabel(pt::tr("Готово · додайте файли, щоб побачити попередній перегляд.",
-                                    "Ready · drop or add files to preview changes live."));
+        status_ = new QLabel;
         status_->setProperty("ptMuted", true);
+        status_->setTextFormat(Qt::PlainText);
+        status_->setWordWrap(true);
         undoBtn_ = new QPushButton(QIcon::fromTheme("edit-undo"), pt::tr("Скасувати останнє", "Undo Last Rename"));
         undoBtn_->setEnabled(false);
         applyBtn_ = new QPushButton(QIcon::fromTheme("dialog-ok-apply"), pt::tr("Перейменувати", "Apply Rename"));
@@ -635,7 +727,7 @@ public:
             const QString dir = QFileDialog::getExistingDirectory(this, pt::tr("Вибрати теку", "Select Folder"));
             if (!dir.isEmpty()) addPaths({dir});
         });
-        connect(clearBtn, &QPushButton::clicked, this, [this] {
+        connect(clearBtn_, &QPushButton::clicked, this, [this] {
             files_.clear();
             updatePreview();
         });
@@ -648,7 +740,24 @@ public:
             updatePreview();
         });
         connect(openDirBtn, &QPushButton::clicked, this, [this] {
-            if (!files_.isEmpty()) pt::revealInDolphin(files_.first().path);
+            const int row = table_->currentRow();
+            if (row >= 0) pt::revealInDolphin(files_.at(row).path);
+        });
+        connect(table_, &QTableWidget::itemChanged, this, [this](QTableWidgetItem *item) {
+            if (item->column() != 0) return;
+            files_[item->row()].included = item->checkState() == Qt::Checked;
+            updatePreview();
+        });
+        auto *toggle = new QShortcut(QKeySequence(Qt::Key_Space), table_);
+        toggle->setContext(Qt::WidgetShortcut);
+        connect(toggle, &QShortcut::activated, this, [this] {
+            const int row = table_->currentRow();
+            if (row < 0) return;
+            const bool include = !files_.at(row).included;
+            const auto rows = table_->selectionModel()->selectedRows();
+            if (rows.isEmpty()) files_[row].included = include;
+            else for (const auto &index : rows) files_[index.row()].included = include;
+            updatePreview();
         });
         connect(applyBtn_, &QPushButton::clicked, this, &RenameWindow::applyNow);
         connect(undoBtn_, &QPushButton::clicked, this, &RenameWindow::undoLast);
@@ -692,15 +801,18 @@ private:
     }
 
     void addPaths(const QStringList &paths) {
+        const qsizetype before = files_.size();
         QSet<QString> seen;
         for (const auto &f : files_) seen.insert(f.path);
 
         auto addOne = [&](const QString &p) {
             const QString clean = QDir::cleanPath(QFileInfo(p).absoluteFilePath());
-            if (!entryExistsOrSymlink(clean)) return;
-            if (seen.contains(clean)) return;
+            if (seen.contains(clean) || clean == "/") return;
+            struct stat st{};
+            if (::lstat(QFile::encodeName(clean).constData(), &st) != 0) return;
+            if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) return;
             seen.insert(clean);
-            files_.append(inspectFile(clean));
+            files_.append(inspectFile(clean, {st.st_dev, st.st_ino}));
         };
 
         for (const QString &p : paths) {
@@ -721,6 +833,9 @@ private:
             }
         }
         updatePreview();
+        if (!paths.isEmpty() && before == files_.size())
+            status_->setText(pt::tr("Немає нових елементів. Щоб перейменувати саму теку, вимкніть «Додавати вміст тек».",
+                                    "No new items. To rename a folder itself, turn off Add folder contents."));
     }
 
     RenameRule currentRule() const {
@@ -741,22 +856,27 @@ private:
 
     void updatePreview() {
         planned_.clear();
+        const QSignalBlocker blockTable(table_);
+        table_->setRowCount(files_.size());
         viewStack_->setCurrentIndex(files_.isEmpty() ? 0 : 1);
-        countBadge_->setText(pt::tr("%1 файлів", "%1 files").arg(files_.size()));
+        clearBtn_->setEnabled(!files_.isEmpty());
+        selectionBar_->setVisible(!files_.isEmpty());
         if (files_.isEmpty()) {
-            changedBadge_->setText(pt::tr("0 змін", "0 changes"));
+            applyBtn_->setText(pt::tr("Перейменувати", "Apply Rename"));
             applyBtn_->setEnabled(false);
+            status_->clear();
             return;
         }
-
-        table_->setRowCount(files_.size());
         const RenameRule rule = currentRule();
         QString regexErr;
 
         QSet<QString> includedSources;
         for (const auto &f : files_) if (f.included) includedSources.insert(f.path);
 
+        countBadge_->setText(pt::tr("Вибрано: %1 / %2", "Checked: %1 / %2").arg(includedSources.size()).arg(files_.size()));
+
         QHash<QString, int> targetCount;
+        ChangedNames previewNames;
         QStringList newNames(files_.size());
         int seq = 0;
         for (int i = 0; i < files_.size(); ++i) {
@@ -765,7 +885,8 @@ private:
                 continue;
             }
             newNames[i] = computeNewName(files_[i], rule, seq++, &regexErr);
-            targetCount[files_[i].dir + "/" + newNames[i]] += 1;
+            targetCount[QDir(files_[i].dir).filePath(newNames[i])] += 1;
+            if (files_[i].name != newNames[i]) previewNames.insert(files_[i].path, newNames[i]);
         }
 
         QFileIconProvider iconProv;
@@ -773,57 +894,57 @@ private:
         for (int i = 0; i < files_.size(); ++i) {
             const auto &f = files_[i];
             const QString nn = newNames[i];
-            const QString dst = f.dir + "/" + nn;
+            const QString dst = QDir(f.dir).filePath(nn);
 
-            auto *cb = new QCheckBox;
-            cb->setChecked(f.included);
-            auto *cbWrap = new QWidget;
-            auto *cbLay = new QHBoxLayout(cbWrap);
-            cbLay->setContentsMargins(0, 0, 0, 0);
-            cbLay->setAlignment(Qt::AlignCenter);
-            cbLay->addWidget(cb);
-            connect(cb, &QCheckBox::toggled, this, [this, i](bool on) {
-                if (i < files_.size()) { files_[i].included = on; updatePreview(); }
-            });
-            table_->setCellWidget(i, 0, cbWrap);
-
-            auto *oldItem = new QTableWidgetItem(iconProv.icon(QFileInfo(f.path)), f.name);
-            oldItem->setToolTip(f.path);
-            auto *newItem = new QTableWidgetItem(nn);
+            auto *check = table_->item(i, 0);
+            if (!check) {
+                check = new QTableWidgetItem;
+                table_->setItem(i, 0, check);
+                table_->setItem(i, 1, new QTableWidgetItem);
+                table_->setItem(i, 2, new QTableWidgetItem);
+                table_->setItem(i, 3, new QTableWidgetItem);
+            }
+            check->setCheckState(f.included ? Qt::Checked : Qt::Unchecked);
+            auto *oldItem = table_->item(i, 1);
+            if (oldItem->data(Qt::UserRole).toString() != f.path) {
+                check->setData(Qt::AccessibleTextRole, pt::tr("Перейменувати %1", "Rename %1").arg(f.name));
+                oldItem->setData(Qt::UserRole, f.path);
+                oldItem->setText(f.name);
+                oldItem->setIcon(iconProv.icon(QFileInfo(f.path)));
+                oldItem->setToolTip(f.path.toHtmlEscaped());
+            }
+            auto *newItem = table_->item(i, 2);
+            newItem->setText(nn);
+            newItem->setToolTip(renamedPath(f.path, previewNames).toHtmlEscaped());
             QString stText;
-            QColor stColor;
+            QIcon statusIcon;
 
             if (!f.included) {
                 stText = pt::tr("Пропущено", "Skipped");
-                stColor = palette().color(QPalette::PlaceholderText);
             } else {
-                const bool isInvalid = nn.trimmed().isEmpty() || nn == "." || nn == "..";
+                const bool isInvalid = nn.trimmed().isEmpty() || nn == "." || nn == ".." || nn.contains(QChar::Null);
                 const bool dupTarget = targetCount.value(dst) > 1;
                 const bool existsOutside = (dst != f.path) && !includedSources.contains(dst) &&
-                                           entryExistsOrSymlink(dst) && !isSameFilesystemEntry(f.path, dst);
+                                           entryExistsOrSymlink(dst) && !f.identity.matches(dst);
                 if (isInvalid || dupTarget || existsOutside) {
                     ++collisions;
                     stText = isInvalid ? pt::tr("Порожнє ім'я", "Invalid name") : pt::tr("Конфлікт!", "Collision!");
-                    stColor = QColor("#e74c3c");
+                    statusIcon = QIcon::fromTheme("dialog-error");
                 } else if (nn != f.name) {
                     ++changed;
                     stText = pt::tr("Зміниться", "Will rename");
-                    stColor = QColor("#2ecc71");
-                    QFont bf = newItem->font(); bf.setBold(true); newItem->setFont(bf);
-                    newItem->setForeground(palette().color(QPalette::Highlight));
+                    statusIcon = QIcon::fromTheme("edit-rename");
                     planned_.append({f.path, dst});
                 } else {
                     stText = pt::tr("Без змін", "Unchanged");
-                    stColor = palette().color(QPalette::PlaceholderText);
                 }
             }
 
-            auto *stItem = new QTableWidgetItem(stText);
-            stItem->setForeground(stColor);
-            table_->setItem(i, 1, oldItem);
-            table_->setItem(i, 2, newItem);
-            table_->setItem(i, 3, stItem);
+            auto *stItem = table_->item(i, 3);
+            stItem->setText(stText);
+            stItem->setIcon(statusIcon);
         }
+        if (table_->currentRow() < 0) table_->setCurrentCell(0, 0);
 
         changedBadge_->setText(pt::tr("%1 змін", "%1 changes").arg(changed));
         applyBtn_->setText(changed > 0
@@ -838,65 +959,93 @@ private:
                                     "%1 name collision(s) — fix rule before applying.").arg(collisions));
             applyBtn_->setEnabled(false);
         } else {
-            status_->setText(pt::tr("Готово · файлів: %1 · буде перейменовано: %2",
-                                    "Ready · files: %1 · will rename: %2").arg(files_.size()).arg(changed));
+            status_->setText(includedSources.isEmpty()
+                ? pt::tr("Позначте елементи для перейменування.", "Check items to rename.")
+                : pt::tr("Пробіл — змінити позначки вибраних рядків.", "Space toggles the selected rows."));
             applyBtn_->setEnabled(changed > 0);
         }
     }
 
-    void applyNow() {
-        if (planned_.isEmpty()) return;
-        QList<QPair<QString, QString>> executed;
-        QString err;
-        if (!executeBatchRename(planned_, executed, err)) {
-            QMessageBox::warning(this, pt::tr("Помилка перейменування", "Rename Failed"), err);
+    void applyNow() { runRename(RenameDirection::Apply); }
+    void undoLast() { runRename(RenameDirection::Undo); }
+
+    void runRename(RenameDirection direction) {
+        const bool undoing = direction == RenameDirection::Undo;
+        const auto &pairs = undoing ? lastUndo_ : planned_;
+        if (pairs.isEmpty()) return;
+        auto showError = [&](const QString &message, const QString &details = {}) {
+            const QString title = undoing ? pt::tr("Помилка скасування", "Undo Failed")
+                                          : pt::tr("Помилка перейменування", "Rename Failed");
+            auto *warning = new QMessageBox(details.isEmpty() ? QMessageBox::Warning : QMessageBox::Critical,
+                                            title, {}, QMessageBox::Ok, this);
+            warning->setAttribute(Qt::WA_DeleteOnClose);
+            warning->setTextFormat(Qt::PlainText);
+            warning->setText(message);
+            if (!details.isEmpty()) warning->setDetailedText(details);
+            warning->open();
+        };
+        // Keep the undo identity even if the user clears the preview and adds other files.
+        QHash<QString, EntryIdentity> sources;
+        if (undoing) sources = undoSources_;
+        else for (const auto &file : std::as_const(files_))
+            if (file.included) sources.insert(file.path, file.identity);
+        for (const auto &[src, dst] : pairs) {
+            const auto id = sources.constFind(src);
+            if (id == sources.cend() || !id->matches(src)) {
+                showError(pt::tr("Елемент замінено або він недоступний. Імена не змінено: %1",
+                                 "Item replaced or unavailable. No names were changed: %1").arg(src));
+                return;
+            }
+        }
+        RenameResult result = executeBatchRename(pairs, direction);
+        if (!result.error.isEmpty() && result.changed.isEmpty()) {
+            updatePreview();
+            showError(result.error);
             return;
         }
-        lastUndo_.clear();
-        QHash<QString, QString> renamedMap;
-        // Store undo pairs in reverse order so parent folders restore before children
-        for (int i = executed.size() - 1; i >= 0; --i) {
-            lastUndo_.append({executed[i].second, executed[i].first});
-            renamedMap.insert(executed[i].first, executed[i].second);
+
+        undoSources_.clear();
+        if (!result.undo.isEmpty()) {
+            for (const auto &pair : pairs)
+                undoSources_.insert(renamedPath(pair.first, result.changed), sources.value(pair.first));
         }
+        lastUndo_ = std::move(result.undo);
         undoBtn_->setEnabled(!lastUndo_.isEmpty());
         for (auto &f : files_) {
-            if (renamedMap.contains(f.path)) {
-                const bool inc = f.included;
-                f = inspectFile(renamedMap.value(f.path));
-                f.included = inc;
-            }
+            const QString path = renamedPath(f.path, result.changed);
+            if (path == f.path) continue;
+            const bool included = f.included;
+            f = inspectFile(path, f.identity);
+            f.included = included;
         }
         updatePreview();
-        status_->setText(pt::tr("Успішно перейменовано: %1", "Successfully renamed %1 item(s).").arg(executed.size()));
-    }
-
-    void undoLast() {
-        if (lastUndo_.isEmpty()) return;
-        QList<QPair<QString, QString>> executed;
-        QString err;
-        if (!executeBatchRename(lastUndo_, executed, err)) {
-            QMessageBox::warning(this, pt::tr("Помилка скасування", "Undo Failed"), err);
+        if (!result.error.isEmpty()) {
+            const QString record = saveRecoveryRecord(lastUndo_);
+            QString message = result.error + "\n\n" +
+                pt::tr("Відкат не завершено. Скористайтеся скасуванням, щоб відновити початкові назви. Перелік шляхів — у подробицях.",
+                       "Rollback incomplete. Use Undo to restore the original names. See Details for unrecovered paths.");
+            QString details = pt::tr("Невідновлені шляхи (поточний → початковий):",
+                                     "Unrecovered paths (current → original):");
+            for (const auto &[current, original] : std::as_const(lastUndo_))
+                details += "\n" + current + " → " + original;
+            message += "\n\n" + (record.isEmpty()
+                ? pt::tr("Не вдалося зберегти запис відновлення. Скопіюйте ці шляхи перед закриттям.",
+                         "Could not save a recovery record. Copy these paths before closing.")
+                : pt::tr("Запис відновлення: %1", "Recovery record: %1").arg(record));
+            showError(message, details);
             return;
         }
-        QHash<QString, QString> restoredMap;
-        for (const auto &[src, dst] : executed) restoredMap.insert(src, dst);
-        for (auto &f : files_) {
-            if (restoredMap.contains(f.path)) {
-                const bool inc = f.included;
-                f = inspectFile(restoredMap.value(f.path));
-                f.included = inc;
-            }
-        }
-        lastUndo_.clear();
-        undoBtn_->setEnabled(false);
-        updatePreview();
-        status_->setText(pt::tr("Скасовано перейменування: %1", "Undid rename for %1 item(s).").arg(executed.size()));
+        status_->setText((undoing ? pt::tr("Скасовано перейменування: %1", "Undid rename for %1 item(s).")
+                                  : pt::tr("Успішно перейменовано: %1", "Successfully renamed %1 item(s)."))
+                             .arg(result.changed.size()));
     }
 
     QList<FileMeta> files_;
-    QList<QPair<QString, QString>> planned_;
-    QList<QPair<QString, QString>> lastUndo_;
+    RenamePairs planned_;
+    RenamePairs lastUndo_;
+    QHash<QString, EntryIdentity> undoSources_;
+    QWidget *selectionBar_ = nullptr;
+    QPushButton *clearBtn_ = nullptr;
     QLineEdit *findEdit_ = nullptr, *replaceEdit_ = nullptr, *prefixEdit_ = nullptr, *suffixEdit_ = nullptr, *customExtEdit_ = nullptr;
     QLineEdit *lastFocused_ = nullptr;
     QCheckBox *regexCb_ = nullptr, *caseCb_ = nullptr, *extCb_ = nullptr, *expandFoldersCb_ = nullptr, *recursiveCb_ = nullptr;
@@ -910,6 +1059,7 @@ private:
 
 } // namespace
 
+#ifndef PT_RENAME_TEST
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setApplicationName("pt-rename");
@@ -934,3 +1084,4 @@ int main(int argc, char **argv) {
     w.show();
     return app.exec();
 }
+#endif

@@ -5,48 +5,61 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build-and-validate:
     runs-on: ubuntu-latest
     container:
       image: archlinux:latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Install build and validation dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            base-devel cmake ninja git pkgconf desktop-file-utils \
-            qt6-base layer-shell-qt kglobalaccel kdbusaddons \
+            base-devel cmake ninja git desktop-file-utils rsync jq ark \
+            qt6-base qt6-webengine qt6-multimedia qt6-declarative \
+            layer-shell-qt kglobalaccel kdbusaddons kconfig \
             kstatusnotifieritem kwindowsystem karchive kio \
             syntax-highlighting gstreamer gst-plugins-base
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Configure and build all C++20 targets
+      - name: Check installer syntax and release source matching
         run: |
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_INSTALL_PREFIX=/usr/local \
-            -DLOCAL_AUTODEPLOY=OFF
-          cmake --build build --parallel
-          DESTDIR=/tmp/stage cmake --install build
-
-      - name: Validate installed ELF binaries, desktop entries, and shell scripts
-        run: |
-          root=/tmp/stage/usr/local
-          for id in shelf paste look dolphin archive layouts search images video books files live patches typos ghost color rename locksmith; do
-            test -x "$root/bin/pt-$id"
-            file "$root/bin/pt-$id" | grep -q "ELF"
+          for script in deploy.sh install.sh packaging/*.sh packaging/*.install packaging/PKGBUILD packaging/tests/*.sh; do
+            bash -n "$script"
           done
-          test -x "$root/bin/kde-powertoys"
-          test -f "$root/lib/pt-dolphin/generic/libpt-dolphin-hooks.so"
-          test -f "$root/lib/pt-patches/libpt-ark-dnd.so"
-          test -f "$root/share/icons/hicolor/scalable/apps/powertoys.svg"
-          test -f "$root/lib/systemd/user/powertoys-panel.service"
-          test -x "$root/share/kio/servicemenus/pt-rename.desktop"
-          test -x "$root/share/kio/servicemenus/pt-locksmith.desktop"
-          locale_count=$(find "$root/share/kde-powertoys/locales" -maxdepth 1 -name '*.json' | wc -l)
-          test "$locale_count" -eq 28
-          test -z "$(find . -name '*.py')"
-          desktop-file-validate "$root"/share/applications/*.desktop
-          bash -n deploy.sh install.sh packaging/install-prebuilt.sh
+          test -z "$(find . -name '*.py' -print -quit)"
+          bash packaging/tests/release-source.sh
+
+      - name: Build without deployment and exercise system, custom and user installs
+        run: |
+          cmake --preset dev
+          cmake --build --preset dev
+          bash packaging/tests/lifecycle.sh source build/dev
+
+      - name: Exercise nested rename, undo and rollback
+        run: |
+          cmake -S rename/tests -B build/rename-tests -G Ninja
+          cmake --build build/rename-tests
+          ctest --test-dir build/rename-tests --output-on-failure --no-tests=error
+
+      - name: Exercise patch application and rollback without root privileges
+        run: runuser -u nobody -- bash patches/tests/test_patches.sh "$PWD/build/dev/patches/pt-patches"
+
+      - name: Exercise prebuilt install, upgrade and removal in isolation
+        run: |
+          cmake --preset dev -DPOWERTOYS_PREBUILT=ON -DCMAKE_INSTALL_PREFIX=/payload
+          cmake --build --preset dev
+          work=$(mktemp -d)
+          mkdir "$work/bundle"
+          DESTDIR="$work/bundle" cmake --install build/dev
+          install -m755 packaging/install-prebuilt.sh deploy.sh "$work/bundle/"
+          tar -C "$work" -czf "$work/prebuilt.tar.gz" bundle
+          bash packaging/tests/lifecycle.sh prebuilt "$work/prebuilt.tar.gz"

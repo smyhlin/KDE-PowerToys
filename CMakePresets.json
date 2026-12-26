@@ -2,16 +2,28 @@
   "version": 3,
   "configurePresets": [
     {
-      "name": "desktop",
+      "name": "dev",
       "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build",
+      "binaryDir": "${sourceDir}/build/dev",
       "cacheVariables": {
         "CMAKE_INSTALL_PREFIX": "$env{HOME}/.local",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "POWERTOYS_PREBUILT": "OFF",
+        "LOCAL_AUTODEPLOY": "OFF"
+      }
+    },
+    {
+      "name": "desktop",
+      "inherits": "dev",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
         "LOCAL_AUTODEPLOY": "ON"
       }
     }
   ],
-  "buildPresets": [{"name": "desktop", "configurePreset": "desktop", "jobs": 4}]
+  "buildPresets": [
+    {"name": "dev", "configurePreset": "dev", "jobs": 4},
+    {"name": "desktop", "configurePreset": "desktop", "jobs": 4}
+  ]
 }

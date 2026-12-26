@@ -6,57 +6,193 @@
 #include <KGlobalAccel>
 #include <KStatusNotifierItem>
 #include <KWindowSystem>
+#include "clipboard.h"
+#include "pinned_surface.h"
 #include "theme_i18n.h"
+#include "ui_kit.h"
 #include "tools.h"
 #include <algorithm>
-#include <functional>
 #include <memory>
+#include <optional>
+#include <utility>
 
 namespace {
 
 class FitScrollArea final : public QScrollArea {
+    std::optional<QPoint> pendingPosition;
+
+    void applyPosition() {
+        // Hidden stack pages do not have their final scroll ranges yet.
+        QTimer::singleShot(0, this, [this] {
+            if (!pendingPosition || !isVisible()) return;
+            horizontalScrollBar()->setValue(pendingPosition->x());
+            verticalScrollBar()->setValue(pendingPosition->y());
+            pendingPosition.reset();
+        });
+    }
+
+protected:
+    void showEvent(QShowEvent *event) override {
+        QScrollArea::showEvent(event);
+        if (pendingPosition) applyPosition();
+    }
+
 public:
     explicit FitScrollArea(QWidget *parent = nullptr) : QScrollArea(parent) {
         setWidgetResizable(true);
-        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         setFrameShape(QFrame::NoFrame);
     }
-protected:
-    bool viewportEvent(QEvent *e) override {
-        const bool res = QScrollArea::viewportEvent(e);
-        if (e->type() == QEvent::Resize) {
-            if (auto *w = widget()) w->setMaximumWidth(viewport()->width());
-        }
-        return res;
+
+    QPoint position() const {
+        if (pendingPosition) return *pendingPosition;
+        return {horizontalScrollBar()->value(), verticalScrollBar()->value()};
+    }
+
+    void restorePosition(QPoint pos) {
+        pendingPosition = pos;
+        if (isVisible()) applyPosition();
     }
 };
 
+// Don't let a wide row force its page to be wide. Reflow at the larger of
+// the controls' actual minimum widths and the text's readable line length.
+class AdaptiveRow final : public QBoxLayout {
+    int lineHeights;
+public:
+    explicit AdaptiveRow(int minimumLineHeights = 0)
+        : QBoxLayout(LeftToRight), lineHeights(minimumLineHeights) {}
+
+    QSize minimumSize() const override {
+        QSize size = QBoxLayout::minimumSize();
+        int widest = 0;
+        for (int i = 0; i < count(); ++i)
+            widest = qMax(widest, itemAt(i)->minimumSize().width());
+        size.setWidth(widest + contentsMargins().left() + contentsMargins().right());
+        return size;
+    }
+
+    void setGeometry(const QRect &rect) override {
+        int width = qMax(0, count() - 1) * spacing();
+        for (int i = 0; i < count(); ++i) width += itemAt(i)->minimumSize().width();
+        const int readable = parentWidget()->fontMetrics().height() * lineHeights;
+        const auto next = rect.marginsRemoved(contentsMargins()).width() < qMax(width, readable)
+            ? TopToBottom : LeftToRight;
+        if (direction() != next) setDirection(next);
+        QBoxLayout::setGeometry(rect);
+    }
+};
+
+class AdaptivePairs final : public QVBoxLayout {
+    AdaptiveRow *row = nullptr;
+public:
+    void addCell(QWidget *widget) {
+        if (!row || row->count() == 2) {
+            row = new AdaptiveRow(36);
+            row->setSpacing(spacing());
+            addLayout(row);
+        }
+        row->addWidget(widget, 1);
+    }
+};
+
+// QPushButton normally sizes itself from its own text, not its child labels.
+class QuickTile final : public QPushButton {
+public:
+    QSize sizeHint() const override { return layout() ? layout()->totalSizeHint() : QPushButton::sizeHint(); }
+    QSize minimumSizeHint() const override { return layout() ? layout()->totalMinimumSize() : QPushButton::minimumSizeHint(); }
+};
+
+void clearLayout(QLayout *layout) {
+    while (auto *item = layout->takeAt(0)) {
+        if (auto *widget = item->widget()) {
+            widget->hide();
+            widget->deleteLater();
+        } else if (auto *child = item->layout()) {
+            clearLayout(child);
+        }
+        delete item;
+    }
+}
+
+QString focusKey(QWidget *widget) {
+    while (widget) {
+        const auto key = widget->property("focusKey").toString();
+        if (!key.isEmpty()) return key;
+        widget = widget->parentWidget();
+    }
+    return {};
+}
+
+void restoreFocus(QWidget *root, const QString &key) {
+    if (key.isEmpty()) return;
+    for (auto *widget : root->findChildren<QWidget *>()) {
+        if (widget->property("focusKey").toString() == key && widget->isEnabled() && widget->isVisibleTo(root)) {
+            widget->setFocus(Qt::OtherFocusReason);
+            return;
+        }
+    }
+}
+
 QLabel *wrapLabel(const QString &text, const QString &objName = {}) {
     auto *l = new QLabel(text);
+    l->setTextFormat(Qt::PlainText);
     l->setWordWrap(true);
-    l->setMinimumWidth(0);
-    l->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    if (!objName.isEmpty()) l->setObjectName(objName);
+    auto policy = l->sizePolicy();
+    policy.setHorizontalPolicy(QSizePolicy::Ignored);
+    policy.setHeightForWidth(true);
+    l->setSizePolicy(policy);
+    if (objName == "mutedText") l->setProperty("ptMuted", true);
+    else if (objName == "badgePill") l->setProperty("ptBadge", true);
+    else if (!objName.isEmpty()) l->setObjectName(objName);
     return l;
 }
 
-class ToggleSwitch final : public QAbstractButton {
+QLabel *addIcon(QBoxLayout *row, const QIcon &icon, int size, Qt::Alignment alignment = {}) {
+    const auto pixmap = icon.pixmap(size, size);
+    if (pixmap.isNull()) return nullptr;
+    auto *label = new QLabel;
+    label->setPixmap(pixmap);
+    row->addWidget(label, 0, alignment);
+    return label;
+}
+
+QLabel *addCardIcon(QBoxLayout *row, const QIcon &icon) {
+    auto *label = addIcon(row, icon, 24, Qt::AlignTop);
+    if (label) {
+        label->setProperty("ptIconHolder", true);
+        label->setFixedSize(40, 40);
+        label->setAlignment(Qt::AlignCenter);
+    }
+    return label;
+}
+
+class ToggleSwitch final : public QCheckBox {
 public:
-    explicit ToggleSwitch(QWidget *parent = nullptr) : QAbstractButton(parent) {
-        setCheckable(true);
+    ToggleSwitch(const QString &name, const QString &description) {
+        setFocusPolicy(Qt::StrongFocus);
         setCursor(Qt::PointingHandCursor);
         setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-        setToolTip(pt::tr("Увімкнути або вимкнути модуль", "Enable or disable module"));
+        setAccessibleName(name);
+        setAccessibleDescription(description);
+        setToolTip(description);
     }
 
-    QSize sizeHint() const override { return {42, 24}; }
+    QSize sizeHint() const override {
+        const int h = qMax(28, fontMetrics().height() + 10);
+        return {h * 7 / 4, h};
+    }
 
 protected:
+    bool hitButton(const QPoint &pos) const override { return rect().contains(pos); }
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing, true);
         const auto pal = palette();
-        const QRectF r = rect().adjusted(1, 1, -1, -1);
+        const QRectF r = rect().adjusted(4, 4, -4, -4);
+        if (hasFocus()) {
+            p.setPen(QPen(pal.color(QPalette::WindowText), 2));
+            p.drawRoundedRect(rect().adjusted(1, 1, -1, -1), 6, 6);
+        }
         const qreal radius = r.height() / 2.0;
 
         QColor track = isChecked() ? pal.color(QPalette::Highlight)
@@ -72,124 +208,65 @@ protected:
         const qreal d = r.height() - 2.0 * pad;
         const qreal x = isChecked() ? (r.right() - pad - d) : (r.left() + pad);
         QColor knob = isChecked() ? pal.color(QPalette::HighlightedText)
-                                  : QColor(pt::isDark(pal) ? "#eff0f1" : "#ffffff");
+                                  : pal.color(QPalette::WindowText);
         p.setBrush(knob);
         p.drawEllipse(QRectF(x, r.top() + pad, d, d));
     }
 };
 
 QString appStyleSheet(const QPalette &pal) {
-    const bool dark = pt::isDark(pal);
-    const QColor winBg = pal.color(QPalette::Window);
-    const QColor cardBg = dark ? pal.color(QPalette::Base).lighter(118) : QColor("#ffffff");
-    const QColor cardBorder = dark ? QColor(255, 255, 255, 26) : QColor(0, 0, 0, 26);
-    const QColor sidebarBg = dark ? winBg.darker(114) : QColor("#e6e9ec");
-    const QColor pillBg = dark ? QColor(255, 255, 255, 22) : QColor(0, 0, 0, 12);
-    const QColor accent = pal.color(QPalette::Highlight);
-    const QString bannerRgba = QString("rgba(%1,%2,%3,%4)")
-                                   .arg(accent.red()).arg(accent.green()).arg(accent.blue())
-                                   .arg(dark ? "0.15" : "0.10");
-    const QString bannerBorder = QString("rgba(%1,%2,%3,%4)")
-                                     .arg(accent.red()).arg(accent.green()).arg(accent.blue())
-                                     .arg(dark ? "0.42" : "0.35");
-    const QColor muted = dark ? QColor("#9ca5ae") : QColor("#5d6770");
-
-    return QString(R"(
-        QWidget#mainWindow {
-            background: %8;
-        }
-        QWidget#sidebar {
+    const pt::StyleColors colors(pal);
+    return pt::modernStyleSheet(pal) + QStringLiteral(R"(
+        QWidget#sidebar, QFrame#statusBar {
             background: %1;
-            border-right: 1px solid %2;
         }
         QListWidget#navList {
             background: transparent;
-            border: none;
-            outline: none;
+            border: 2px solid transparent;
         }
         QListWidget#navList::item {
             padding: 8px 11px;
             margin: 2px 4px;
             border-radius: 7px;
         }
-        QListWidget#navList::item:hover {
-            background: %3;
+        QListWidget#navList::item:hover:!selected {
+            background: palette(base);
         }
         QListWidget#navList::item:selected {
-            background: palette(highlight);
-            color: palette(highlighted-text);
+            background: %4;
+            color: %5;
             font-weight: 600;
         }
-        QFrame#moduleCard, QFrame#statCard {
-            background: %4;
-            border: 1px solid %2;
-            border-radius: 10px;
+        QListWidget#navList:focus, QFrame#moduleCard:focus {
+            border: 2px solid %2;
         }
         QFrame#moduleCard[disabledCard="true"] {
-            border: 1px dashed %2;
-        }
-        QFrame#infoBanner {
-            background: %5;
-            border: 1px solid %6;
-            border-radius: 9px;
-        }
-        QFrame#statusBar {
-            background: %1;
-            border-top: 1px solid %2;
-        }
-        QLabel#badgePill {
-            background: %3;
-            border: 1px solid %2;
-            border-radius: 9px;
-            padding: 2px 8px;
-            font-size: 11px;
+            border-style: dashed;
         }
         QLabel#keycap {
-            background: %3;
-            border: 1px solid %2;
+            background: %1;
+            color: palette(window-text);
+            border: 1px solid %3;
             border-radius: 5px;
             padding: 2px 7px;
             font-family: monospace;
-            font-size: 11px;
             font-weight: 600;
         }
-        QLabel#mutedText {
-            color: %7;
-            font-size: 12px;
-        }
-        QLabel#iconHolder {
-            background: %3;
-            border-radius: 8px;
-        }
         QPushButton#quickTile {
-            background: %4;
-            border: 1px solid %2;
-            border-radius: 10px;
-            padding: 12px;
+            padding: 0;
+            border: 1px solid %3;
+            border-radius: 7px;
             text-align: left;
         }
         QPushButton#quickTile:hover {
-            border: 1px solid palette(highlight);
-            background: %5;
-        }
-        QLineEdit#searchBox {
-            padding: 7px 10px;
-            border-radius: 7px;
-            border: 1px solid %2;
+            border-color: palette(highlight);
             background: %4;
         }
-        QLineEdit#searchBox:focus {
-            border: 1px solid palette(highlight);
+        QPushButton#quickTile:focus {
+            border: 2px solid %2;
         }
-    )")
-        .arg(sidebarBg.name(QColor::HexArgb),
-             cardBorder.name(QColor::HexArgb),
-             pillBg.name(QColor::HexArgb),
-             cardBg.name(QColor::HexArgb),
-             bannerRgba,
-             bannerBorder,
-             muted.name(QColor::HexArgb),
-             winBg.name(QColor::HexArgb));
+    )").arg(colors.subtle.name(), colors.focus.name(), colors.border.name(),
+            colors.tint.name(), colors.accentInk.name());
 }
 
 } // namespace
@@ -203,6 +280,8 @@ class Panel : public QWidget {
         ToggleSwitch *toggle = nullptr;
         QFrame *card = nullptr;
         QKeySequenceEdit *shortcut = nullptr;
+        QToolButton *resetKey = nullptr;
+        QToolButton *clearKey = nullptr;
         QString searchText;
     };
 
@@ -213,17 +292,37 @@ class Panel : public QWidget {
     QLabel *statusIcon = nullptr;
     QLabel *statusText = nullptr;
     QLabel *sidebarSummary = nullptr;
+    QWidget *uiRoot = nullptr;
+    FitScrollArea *sidebarScroll = nullptr;
+    QToolButton *showNavigation = nullptr;
     QListWidget *navList = nullptr;
     QLineEdit *searchBox = nullptr;
     QStackedWidget *stack = nullptr;
-    QWidget *searchPage = nullptr;
+    FitScrollArea *searchPage = nullptr;
     QVBoxLayout *searchResults = nullptr;
+    QPointer<QPushButton> firstSearchResult;
+    QPointer<QPushButton> firstSearchAction;
     QLabel *searchHeading = nullptr;
-    QWidget *overviewContainer = nullptr;
     QVBoxLayout *overviewLayout = nullptr;
-    QWidget *patchesContainer = nullptr;
+    bool shortcutsExpanded = false;
+    FitScrollArea *patchesPage = nullptr;
     QVBoxLayout *patchesLayout = nullptr;
+    QLabel *patchStatus = nullptr;
+    QLabel *patchCount = nullptr;
+    QProgressBar *patchProgress = nullptr;
+    QPushButton *patchRetry = nullptr;
+    QWidget *patchControls = nullptr;
+    QHash<QString, QFrame *> patchCards;
     QList<QJsonObject> cachedPatches;
+    QProcess patchProcess;
+    QTimer patchTimeout;
+    bool patchBusy = false;
+    bool patchTimedOut = false;
+    QString patchSuccess;
+    QString patchReadError;
+    QString patchActionError;
+    QString pendingPatchFocus;
+    QStringList startupWarnings;
     QList<Entry> entries;
     int lastNonSearchRow = 0;
     bool ready = false;
@@ -233,6 +332,16 @@ class Panel : public QWidget {
     QSettings settings;
     QProcess process;
     QProcess primaryGuard;
+    QProcess guardQuery;
+    bool guardQueryPending = false;
+    QTimer guardTimeout;
+    QTimer guardStop;
+    QTimer languageTimeout;
+    QString ocrInput;
+    bool copying = false;
+    QString guardWarning;
+    bool guardWanted = false;
+    bool guardStopping = false;
     QString capturePath;
     bool recognize = false;
     bool capturing = false;
@@ -245,11 +354,19 @@ class Panel : public QWidget {
         return QIcon::fromTheme("powertoys", QIcon::fromTheme("applications-utilities"));
     }
 
+    void updateStatusIcon(bool warning) {
+        const auto pixmap = QIcon::fromTheme(warning ? "dialog-warning" : "dialog-information").pixmap(16, 16);
+        statusIcon->setPixmap(pixmap);
+        statusIcon->setVisible(!pixmap.isNull());
+    }
+
     void report(const QString &message, bool warning = false) {
-        if (statusIcon)
-            statusIcon->setPixmap(QIcon::fromTheme(warning ? "dialog-warning" : "dialog-information").pixmap(16, 16));
-        if (statusText)
+        if (statusIcon) updateStatusIcon(warning);
+        if (statusText) {
             statusText->setText(message);
+            statusText->setToolTip(message.toHtmlEscaped().replace('\n', "<br>"));
+            statusText->setAccessibleDescription({});
+        }
         if (!isVisible() && tray)
             tray->showMessage(windowTitle(), message, warning ? "dialog-warning" : "powertoys");
     }
@@ -267,13 +384,8 @@ class Panel : public QWidget {
         update();
     }
 
-    QString ocrLangs() const {
-        QProcess p;
-        p.start("tesseract", {"--list-langs"});
-        if (!p.waitForFinished(2000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
-            return QStringLiteral("eng");
-        }
-        const QStringList avail = QString::fromUtf8(p.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
+    QString ocrLangs(const QByteArray &output) const {
+        const QStringList avail = QString::fromUtf8(output).split('\n', Qt::SkipEmptyParts);
         QStringList chosen;
         for (const QString &want : {QStringLiteral("ukr"), QStringLiteral("eng"), QStringLiteral("rus")}) {
             if (avail.contains(want)) chosen << want;
@@ -289,19 +401,22 @@ class Panel : public QWidget {
         const QString absPath = fi.absoluteFilePath();
         if (recognize) {
             report(pt::tr("Розпізнаю текст…", "Recognizing text…"));
-            process.start("tesseract", {absPath, "stdout", "-l", ocrLangs()});
+            ocrInput = absPath;
+            languageTimeout.start(2000);
+            process.start("tesseract", {"--list-langs"});
             return;
         }
         QPixmap pix(absPath);
         if (pix.isNull()) return report(pt::tr("Не вдалося відкрити зображення", "Failed to open image"), true);
-        auto *pin = new QLabel;
+        auto *pin = new pt::PinnedSurface("pt-snapshot", pt::tr("Закрити", "Close"));
         pin->setAttribute(Qt::WA_DeleteOnClose);
-        pin->setWindowFlag(Qt::WindowStaysOnTopHint);
+        pin->setAlignment(Qt::AlignCenter);
+        pin->setToolTip(pt::tr("Перетягніть, щоб перемістити. Ctrl+C — копіювати, Esc — закрити.",
+                              "Drag to move. Ctrl+C to copy, Esc to close."));
         pin->setWindowTitle(pt::tr("Знімок · KDE PowerToys", "Snapshot · KDE PowerToys"));
         pin->setPixmap(pix.scaled(pix.size().boundedTo(safeAvailableSize() * 0.8),
                                   Qt::KeepAspectRatio, Qt::SmoothTransformation));
-        pin->setFixedSize(pin->pixmap().size());
-        pin->addAction(pt::tr("Закрити", "Close"), QKeySequence(Qt::Key_Escape), pin, &QWidget::close);
+        pin->resizePin(pin->pixmap().size());
         pin->addAction(pt::tr("Копіювати", "Copy"), QKeySequence::Copy,
                        [pix] { QApplication::clipboard()->setPixmap(pix); });
         pin->setContextMenuPolicy(Qt::ActionsContextMenu);
@@ -311,7 +426,7 @@ class Panel : public QWidget {
     }
 
     void start(bool ocr, const QString &file = {}) {
-        if (process.state() != QProcess::NotRunning)
+        if (copying || process.state() != QProcess::NotRunning)
             return report(pt::tr("Дочекайтеся завершення поточної операції",
                                  "Wait for the current operation to finish"), true);
         recognize = ocr;
@@ -335,6 +450,12 @@ class Panel : public QWidget {
                 return report(pt::tr("Знімок скасовано або не створено", "Capture cancelled"));
             return image(capturePath);
         }
+        if (!ocrInput.isEmpty()) {
+            languageTimeout.stop();
+            const auto langs = ocrLangs(ok ? process.readAllStandardOutput() : QByteArray());
+            process.start("tesseract", {std::exchange(ocrInput, QString()), "stdout", "-l", langs});
+            return;
+        }
         if (!ok)
             return report(pt::tr("Помилка OCR: ", "OCR error: ") +
                               QString::fromUtf8(process.readAllStandardError()).left(180), true);
@@ -342,15 +463,22 @@ class Panel : public QWidget {
         if (text.isEmpty())
             return report(pt::tr("Тексту на зображенні не знайдено. Буфер обміну не змінено.",
                                  "No text found. Clipboard unchanged."), true);
-        QApplication::clipboard()->setText(text);
-        report(pt::tr("Текст розпізнано та скопійовано (%1 симв.).",
-                      "Text recognized and copied (%1 chars).").arg(text.size()));
+        copying = true;
+        pt::writeClipboardText(this, text, [this, length = text.size()](bool copied) {
+            copying = false;
+            if (!copied) return report(pt::copyError(), true);
+            report(pt::tr("Текст розпізнано та скопійовано (%1 симв.).",
+                          "Text recognized and copied (%1 chars).").arg(length));
+        });
     }
 
-    void launch(const QString &id, const QStringList &args = {}) {
+    bool launch(const QString &id, const QStringList &args = {}) {
         const QString path = QCoreApplication::applicationDirPath() + "/pt-" + id;
-        if (!QFileInfo(path).isExecutable() || !QProcess::startDetached(path, args))
-            report(pt::tr("Не вдалося запустити ", "Failed to launch ") + path, true);
+        if (QFileInfo(path).isExecutable() && QProcess::startDetached(path, args)) return true;
+        const auto message = pt::tr("Не вдалося запустити ", "Failed to launch ") + path;
+        if (ready) report(message, true);
+        else startupWarnings << message;
+        return false;
     }
 
     void triggerTool(const Tool &tool) {
@@ -358,41 +486,108 @@ class Panel : public QWidget {
         else launch(tool.executable, tool.args);
     }
 
-    void background(const QString &id, bool on) {
-        if (std::ranges::any_of(fileTools, [&](const Tool &tool) { return tool.id == id; })) {
-            const auto installed = QDir(QCoreApplication::applicationDirPath())
-                                       .absoluteFilePath("../share/kio/servicemenus/pt-" + id + ".desktop");
-            const auto userDir = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/kio/servicemenus";
-            const auto userFile = userDir + "/pt-" + id + ".desktop";
-            if (QFileInfo(QFileInfo(installed).absolutePath()).isWritable()) {
-                const auto hidden = installed + ".disabled";
-                if (QFile::exists(installed) && QFile::exists(hidden)) QFile::remove(hidden);
-                const auto source = on ? hidden : installed;
-                if (QFile::exists(source) && !QFile::rename(source, on ? installed : hidden))
-                    report(pt::tr("Не вдалося змінити меню Dolphin: ", "Failed to update Dolphin menu: ") + id, true);
-            } else {
-                // System-wide (/usr) install: override visibility cleanly in ~/.local/share/kio/servicemenus
-                if (on) {
-                    QFile::remove(userFile);
-                } else {
-                    QDir().mkpath(userDir);
-                    QFile f(userFile);
-                    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                        f.write("[Desktop Entry]\nType=Service\nHidden=true\n");
-                    }
-                }
-            }
+    bool updateMenu(const QString &id, bool on) {
+        const auto relative = "/kio/servicemenus/pt-" + id + ".desktop";
+        const auto installed = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("../share" + relative);
+        const auto hidden = installed + ".disabled";
+        if (QFileInfo(QFileInfo(installed).absolutePath()).isWritable()) {
+            const QFileInfo source(on ? hidden : installed), dest(on ? installed : hidden);
+            if (source.isSymLink() || dest.isSymLink()) return false;
+            if (!source.exists()) return dest.isFile();
+            return source.isFile() && !dest.exists() && QFile::rename(source.filePath(), dest.filePath());
         }
-        if (id == "paste") launch(id, {on ? "--background" : "--quit"});
-        if (id == "shelf") launch(id, {on ? "--watch" : "--stop-watch"});
+
+        // Only the exact override written by this panel belongs to PowerToys.
+        const auto path = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + relative;
+        const QFileInfo info(path);
+        if (!QFileInfo(installed).isFile() || info.isSymLink()) return false;
+        const QByteArray marker("[Desktop Entry]\nType=Service\nHidden=true\n");
+        QFile file(path);
+        if (info.exists()) {
+            if (!info.isFile() || info.size() != marker.size() ||
+                !file.open(QIODevice::ReadOnly) || file.readAll() != marker) return false;
+            file.close();
+            return !on || file.remove();
+        }
+        if (on) return true;
+        if (!QDir().mkpath(info.absolutePath()) || !file.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+            return false;
+        if (file.write(marker) == marker.size() && file.flush()) return true;
+        file.remove();
+        return false;
+    }
+
+    bool background(const QString &id, bool on) {
+        if (id == "paste") return launch(id, {on ? "--background" : "--quit"});
+        if (id == "shelf") return launch(id, {on ? "--watch" : "--stop-watch"});
+        if (!std::ranges::any_of(fileTools, [&](const Tool &tool) { return tool.id == id; })
+            || updateMenu(id, on)) return true;
+        const auto message = pt::tr("Не вдалося змінити меню Dolphin «%1». Перевірте власні файли меню й права доступу.",
+                                    "Could not change the Dolphin menu for %1. Check custom menu files and permissions.").arg(id);
+        if (ready) report(message, true);
+        else startupWarnings << message;
+        return false;
     }
 
     bool isEnabled(const QString &id) const {
         return settings.value(id + "/enabled", true).toBool();
     }
 
-    QString activeShortcut(const Tool &tool) const {
-        return settings.value(tool.id + "/key", tool.shortcut).toString();
+    QKeySequence activeShortcut(const Entry &entry) const {
+        if (!entry.shortcut || !entry.action->isEnabled()) return {};
+        return KGlobalAccel::self()->shortcut(entry.action).value(0);
+    }
+
+    QString shortcutText(const Entry &entry) const {
+        return activeShortcut(entry).toString(QKeySequence::NativeText);
+    }
+
+    void syncShortcut(const Entry &entry) {
+        const auto accepted = activeShortcut(entry);
+        entry.shortcut->setKeySequence(accepted);
+        entry.clearKey->setEnabled(!accepted.isEmpty());
+        settings.setValue(entry.tool.id + "/key", accepted.toString());
+        if (entry.resetKey)
+            entry.resetKey->setEnabled(entry.action->isEnabled() && accepted != QKeySequence(entry.tool.shortcut));
+    }
+
+    void refreshLaunchers() {
+        const auto key = focusKey(focusWidget());
+        refreshOverview();
+        if (key.startsWith("quick/"))
+            QTimer::singleShot(0, uiRoot, [this, key] { restoreFocus(uiRoot, key); });
+        if (!searchBox->text().trimmed().isEmpty()) refreshSearch();
+    }
+
+    bool bindShortcut(const Entry &entry, QKeySequence requested) {
+        auto *accel = KGlobalAccel::self();
+        const auto &tool = entry.tool;
+        const auto suspended = tool.id + "/suspendedKey";
+        if (!entry.action->isEnabled()) {
+            // A disabled module has no active key, but keep the user's choice for re-enabling.
+            if (!settings.contains(suspended)) settings.setValue(suspended, requested.toString());
+            requested = {};
+        } else {
+            settings.remove(suspended);
+        }
+        if (!tool.shortcut.isEmpty())
+            accel->setDefaultShortcut(entry.action, {QKeySequence(tool.shortcut)}, KGlobalAccel::NoAutoloading);
+        const auto previous = activeShortcut(entry);
+        if (requested.isEmpty()) {
+            accel->removeAllShortcuts(entry.action);
+        } else if (previous != requested) {
+            accel->setShortcut(entry.action, {requested}, KGlobalAccel::NoAutoloading);
+            if (activeShortcut(entry).isEmpty() && !previous.isEmpty())
+                accel->setShortcut(entry.action, {previous}, KGlobalAccel::NoAutoloading);
+        }
+        syncShortcut(entry);
+        if (requested == activeShortcut(entry)) return true;
+        const auto message = pt::tr("Не вдалося призначити %1 для «%2». Комбінація може бути зайнята.",
+                                    "Could not assign %1 to “%2”. The shortcut may already be in use.")
+                                 .arg(requested.toString(QKeySequence::NativeText), tool.name.get());
+        if (ready) report(message, true);
+        else startupWarnings << message;
+        return false;
     }
 
     QAction *actionForTool(QMenu *group, const Tool &tool) {
@@ -420,52 +615,40 @@ class Panel : public QWidget {
         const QString badgeStr = tool.badge.get();
         const QString actionStr = tool.actionLabel.isEmpty() ? pt::tr("Відкрити", "Open") : tool.actionLabel.get();
 
-        auto *card = new QFrame;
+        auto *card = pt::makeCard();
         card->setObjectName("moduleCard");
+        card->setAccessibleName(nameStr);
         auto *cardLayout = new QVBoxLayout(card);
         cardLayout->setContentsMargins(16, 14, 16, 14);
         cardLayout->setSpacing(8);
 
         // Top row: Icon + Title/Badge + ToggleSwitch
-        auto *topRow = new QHBoxLayout;
+        auto *topRow = new AdaptiveRow(20);
         topRow->setSpacing(12);
 
-        auto *iconHolder = new QLabel;
-        iconHolder->setObjectName("iconHolder");
-        iconHolder->setFixedSize(40, 40);
-        iconHolder->setAlignment(Qt::AlignCenter);
-        iconHolder->setPixmap(icon.pixmap(24, 24));
-        topRow->addWidget(iconHolder, 0, Qt::AlignTop);
+        auto *iconHolder = addCardIcon(topRow, icon);
 
         auto *headCol = new QVBoxLayout;
         headCol->setSpacing(4);
         auto *title = wrapLabel(nameStr);
-        auto titleFont = title->font();
-        titleFont.setPointSizeF(titleFont.pointSizeF() + 1.0);
-        titleFont.setBold(true);
-        title->setFont(titleFont);
+        title->setProperty("ptSection", true);
         headCol->addWidget(title);
 
         if (!badgeStr.isEmpty()) {
-            auto *badgeRow = new QHBoxLayout;
-            badgeRow->setSpacing(6);
-            auto *badge = new QLabel(badgeStr);
-            badge->setObjectName("badgePill");
-            badgeRow->addWidget(badge);
-            badgeRow->addStretch();
-            headCol->addLayout(badgeRow);
+            headCol->addWidget(wrapLabel(badgeStr, "badgePill"));
         }
         topRow->addLayout(headCol, 1);
 
         auto *rightCol = new QVBoxLayout;
         rightCol->setAlignment(Qt::AlignTop | Qt::AlignRight);
         rightCol->setSpacing(3);
-        auto *sw = new ToggleSwitch;
-        sw->setChecked(settings.value(id + "/enabled", true).toBool());
+        auto *sw = new ToggleSwitch(nameStr, pt::tr("Увімкнути або вимкнути модуль «%1»",
+                                                   "Enable or disable module “%1”").arg(nameStr));
+        sw->setProperty("focusKey", "module/" + id);
+        sw->setChecked(isEnabled(id));
         auto *stateLabel = new QLabel;
-        stateLabel->setObjectName("mutedText");
+        stateLabel->setProperty("ptMuted", true);
         stateLabel->setAlignment(Qt::AlignRight);
-        stateLabel->setMinimumWidth(68);
         rightCol->addWidget(sw, 0, Qt::AlignRight);
         rightCol->addWidget(stateLabel, 0, Qt::AlignRight);
         topRow->addLayout(rightCol);
@@ -477,12 +660,14 @@ class Panel : public QWidget {
             cardLayout->addWidget(wrapLabel(hintStr, "mutedText"));
         }
 
-        auto *controls = new QHBoxLayout;
+        auto *controls = new AdaptiveRow(32);
         controls->setContentsMargins(0, 4, 0, 0);
         controls->setSpacing(8);
 
         auto *action = actionForTool(group, tool);
         auto *run = new QPushButton(icon, actionStr);
+        run->setProperty("focusKey", "run/" + id);
+        run->setAccessibleName(actionStr + " · " + nameStr);
         run->setCursor(Qt::PointingHandCursor);
         connect(run, &QPushButton::clicked, action, &QAction::trigger);
         controls->addWidget(run);
@@ -491,6 +676,8 @@ class Panel : public QWidget {
         if (tool.executable.isEmpty()) {
             openFile = new QPushButton(QIcon::fromTheme("document-open"), pt::tr("З файлу…", "From File…"));
             openFile->setCursor(Qt::PointingHandCursor);
+            openFile->setProperty("focusKey", "file/" + id);
+            openFile->setAccessibleName(openFile->text() + " · " + nameStr);
             connect(openFile, &QPushButton::clicked, this, [this, id] {
                 auto path = QFileDialog::getOpenFileName(
                     this, pt::tr("Виберіть зображення", "Select Image"), {},
@@ -501,121 +688,125 @@ class Panel : public QWidget {
             controls->addWidget(openFile);
         }
 
-        controls->addStretch();
-
         QKeySequenceEdit *shortcut = nullptr;
         QToolButton *resetKey = nullptr;
         QLabel *keyLabel = nullptr;
+        QToolButton *clearKey = nullptr;
 
         if (tool.allowShortcut) {
             keyLabel = new QLabel(pt::tr("Клавіші:", "Shortcut:"));
-            keyLabel->setObjectName("mutedText");
-            controls->addWidget(keyLabel);
-
+            keyLabel->setProperty("ptMuted", true);
+            auto *keyControls = new AdaptiveRow;
+            keyControls->addWidget(keyLabel);
+            auto *keyRow = new QHBoxLayout;
+            keyControls->addLayout(keyRow, 1);
             shortcut = new QKeySequenceEdit;
+            keyLabel->setBuddy(shortcut);
+            shortcut->setProperty("focusKey", "shortcut/" + id);
+            shortcut->setAccessibleName(pt::tr("Комбінація для «%1»", "Shortcut for “%1”").arg(nameStr));
             shortcut->setMaximumSequenceLength(1);
-            shortcut->setClearButtonEnabled(true);
-            shortcut->setFixedWidth(135);
+            shortcut->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            shortcut->setMinimumWidth(shortcut->fontMetrics().horizontalAdvance("Meta+Shift+W") + 32);
             shortcut->setToolTip(pt::tr("Натисніть і введіть нову глобальну комбінацію клавіш",
                                         "Click and press a new global key combination"));
-            shortcut->setKeySequence(QKeySequence(settings.value(id + "/key", tool.shortcut).toString()));
-            controls->addWidget(shortcut);
+            keyRow->addWidget(shortcut, 1);
+            controls->addLayout(keyControls, 1);
+            clearKey = new QToolButton;
+            clearKey->setIcon(QIcon::fromTheme("edit-clear"));
+            if (clearKey->icon().isNull()) clearKey->setIcon(style()->standardIcon(QStyle::SP_LineEditClearButton));
+            clearKey->setAccessibleName(pt::tr("Прибрати комбінацію для «%1»", "Clear shortcut for “%1”").arg(nameStr));
+            clearKey->setToolTip(clearKey->accessibleName());
+            clearKey->setProperty("focusKey", "clear/" + id);
+            clearKey->setAutoRaise(true);
+            clearKey->setCursor(Qt::PointingHandCursor);
+            keyRow->addWidget(clearKey);
 
             if (!tool.shortcut.isEmpty()) {
                 resetKey = new QToolButton;
                 resetKey->setIcon(QIcon::fromTheme("edit-undo"));
+                if (resetKey->icon().isNull()) resetKey->setIcon(style()->standardIcon(QStyle::SP_DialogResetButton));
                 resetKey->setToolTip(pt::tr("Скинути до стандартної: ", "Reset to default: ") + tool.shortcut);
+                resetKey->setAccessibleName(pt::tr("Скинути комбінацію для «%1»", "Reset shortcut for “%1”").arg(nameStr));
+                resetKey->setAccessibleDescription(resetKey->toolTip());
+                resetKey->setProperty("focusKey", "reset/" + id);
                 resetKey->setAutoRaise(true);
                 resetKey->setCursor(Qt::PointingHandCursor);
-                controls->addWidget(resetKey);
+                keyRow->addWidget(resetKey);
             }
         }
 
         cardLayout->addLayout(controls);
 
-        const auto bind = [this, action, shortcut, resetKey, tool, id, nameStr] {
-            if (!shortcut) return;
-            auto *accel = KGlobalAccel::self();
-            if (!tool.shortcut.isEmpty()) {
-                accel->setDefaultShortcut(action, {QKeySequence(tool.shortcut)}, KGlobalAccel::NoAutoloading);
-            }
-            const auto seq = shortcut->keySequence();
-            if (seq.isEmpty() || !action->isEnabled()) {
-                accel->removeAllShortcuts(action);
-            } else {
-                const auto current = accel->shortcut(action);
-                if (!current.contains(seq) &&
-                    (!accel->setShortcut(action, {seq}, KGlobalAccel::NoAutoloading) ||
-                     !accel->shortcut(action).contains(seq))) {
-                    shortcut->setKeySequence(current.value(0));
-                    return report(pt::tr("Комбінація зайнята іншою програмою: ",
-                                         "Shortcut already in use: ") +
-                                      seq.toString(QKeySequence::NativeText) + " (" + nameStr + ")",
-                                  true);
-                }
-            }
-            settings.setValue(id + "/key", seq.toString());
-            if (resetKey) resetKey->setEnabled(seq.toString() != tool.shortcut && action->isEnabled());
-            if (ready) refreshOverview();
-        };
+        const auto index = entries.size();
+        entries.append({
+            tool, categoryName, pageIndex, action, sw, card, shortcut, resetKey, clearKey,
+            (nameStr + " " + detailStr + " " + hintStr + " " + badgeStr + " " +
+             tool.name.uk + " " + tool.name.en + " " + tool.detail.uk + " " + tool.detail.en + " " +
+             tool.hint.uk + " " + tool.hint.en + " " + tool.badge.uk + " " + tool.badge.en + " " +
+             id + " " + categoryName).toLower()
+        });
 
-        if (resetKey && shortcut) {
-            connect(resetKey, &QToolButton::clicked, this, [shortcut, tool, bind] {
-                shortcut->setKeySequence(QKeySequence(tool.shortcut));
-                bind();
+        if (shortcut) {
+            const auto edit = [this, index](const QKeySequence &seq) {
+                if (!ready || seq == activeShortcut(entries.at(index))) return;
+                bindShortcut(entries.at(index), seq);
+                refreshLaunchers();
+            };
+            // Recording starts with a temporary clear. Keep the previous binding
+            // until editing finishes so a conflict can roll back to it.
+            connect(shortcut, &QKeySequenceEdit::editingFinished, this, [shortcut, edit] {
+                if (shortcut->isEnabled()) edit(shortcut->keySequence());
+            });
+            connect(clearKey, &QToolButton::clicked, this, [edit] { edit({}); });
+            if (resetKey) connect(resetKey, &QToolButton::clicked, this, [edit, key = tool.shortcut] {
+                edit(QKeySequence(key));
             });
         }
 
-        const auto applyState = [=, this](bool on, bool announce, bool triggerBg) {
+        const auto applyState = [=, this](bool on, bool changed) {
+            if ((changed || !initialBootDone) && !background(id, on) && changed) {
+                const QSignalBlocker blocker(sw);
+                sw->setChecked(!on);
+                return;
+            }
             action->setEnabled(on);
             run->setEnabled(on);
             if (openFile) openFile->setEnabled(on);
             detail->setEnabled(on);
             title->setEnabled(on);
-            iconHolder->setEnabled(on);
+            if (iconHolder) iconHolder->setEnabled(on);
             if (shortcut) shortcut->setEnabled(on);
             if (keyLabel) keyLabel->setEnabled(on);
-            if (resetKey) resetKey->setEnabled(on && shortcut && shortcut->keySequence().toString() != tool.shortcut);
             stateLabel->setText(on ? pt::tr("Увімкнено", "Enabled") : pt::tr("Вимкнено", "Disabled"));
             card->setProperty("disabledCard", !on);
             card->style()->unpolish(card);
             card->style()->polish(card);
 
-            if (triggerBg) {
-                settings.setValue(id + "/enabled", on);
-                settings.sync();
-                bind();
-                background(id, on);
-            } else if (!initialBootDone) {
-                bind();
-                background(id, on);
+            bool bound = true;
+            if (changed) settings.setValue(id + "/enabled", on);
+            if (shortcut) {
+                const auto &entry = entries.at(index);
+                if (changed || !initialBootDone) {
+                    const auto key = settings.value(id + "/suspendedKey", settings.value(id + "/key", tool.shortcut));
+                    bound = bindShortcut(entry, QKeySequence(key.toString()));
+                } else {
+                    syncShortcut(entry);
+                }
             }
-            if (ready) {
-                refreshSummary();
-                refreshOverview();
-            }
-            if (announce) {
+            if (!changed) return;
+            settings.sync();
+            refreshLaunchers();
+            if (bound)
                 report(pt::tr("«%1» %2.", "“%1” %2.")
                            .arg(nameStr, on ? pt::tr("увімкнено", "enabled") : pt::tr("вимкнено", "disabled")));
-            }
         };
 
-        connect(sw, &QAbstractButton::toggled, this, [applyState](bool on) { applyState(on, true, true); });
-        if (shortcut) connect(shortcut, &QKeySequenceEdit::editingFinished, this, bind);
-
-        entries.append({
-            tool, categoryName, pageIndex, action, sw, card, shortcut,
-            (nameStr + " " + detailStr + " " + hintStr + " " + badgeStr + " " +
-             tool.name.uk + " " + tool.name.en + " " + tool.detail.uk + " " + tool.detail.en + " " +
-             tool.hint.uk + " " + tool.hint.en + " " + tool.badge.uk + " " + tool.badge.en + " " +
-             tool.shortcut + " " + activeShortcut(tool) + " " + categoryName).toLower()
-        });
-
-        applyState(sw->isChecked(), false, false);
+        connect(sw, &QAbstractButton::toggled, this, [applyState](bool on) { applyState(on, true); });
+        applyState(sw->isChecked(), false);
         return card;
     }
 
-    QWidget *buildCategoryPage(int pageIndex, const QString &title, const QString &subtitle,
+    FitScrollArea *buildCategoryPage(const QString &title, const QString &subtitle,
                                const QString &bannerText, const QList<Tool> &tools) {
         auto *page = new QWidget;
         auto *outer = new QVBoxLayout(page);
@@ -623,30 +814,25 @@ class Panel : public QWidget {
         outer->setSpacing(14);
 
         auto *heading = wrapLabel(title);
-        auto hf = heading->font();
-        hf.setPointSize(16);
-        hf.setBold(true);
-        heading->setFont(hf);
+        heading->setProperty("ptTitle", true);
         outer->addWidget(heading);
 
         outer->addWidget(wrapLabel(subtitle, "mutedText"));
 
         if (!bannerText.isEmpty()) {
             auto *banner = new QFrame;
-            banner->setObjectName("infoBanner");
+            banner->setProperty("ptBanner", true);
             auto *bl = new QHBoxLayout(banner);
             bl->setContentsMargins(12, 10, 12, 10);
             bl->setSpacing(10);
-            auto *bi = new QLabel;
-            bi->setPixmap(QIcon::fromTheme("dialog-information").pixmap(18, 18));
-            bl->addWidget(bi, 0, Qt::AlignTop);
+            addIcon(bl, QIcon::fromTheme("dialog-information"), 18, Qt::AlignTop);
             bl->addWidget(wrapLabel(bannerText), 1);
             outer->addWidget(banner);
         }
 
         auto *group = menu ? menu->addMenu(title) : nullptr;
         for (const auto &tool : tools) {
-            outer->addWidget(buildCard(group, title, pageIndex, tool));
+            outer->addWidget(buildCard(group, title, stack->count(), tool));
         }
         outer->addStretch();
 
@@ -655,129 +841,202 @@ class Panel : public QWidget {
         return scroll;
     }
 
-    void refreshSummary() {
-        if (!sidebarSummary) return;
-        int enabledCount = 0;
-        for (const auto &e : entries) {
-            if (e.toggle && e.toggle->isChecked()) ++enabledCount;
-        }
-        sidebarSummary->setText(pt::tr("Активних модулів: %1 з %2", "Active modules: %1 of %2")
-                                    .arg(enabledCount).arg(entries.size()));
-    }
-
     QString patchesBin() const {
         return QCoreApplication::applicationDirPath() + "/pt-patches";
     }
 
-    QList<QJsonObject> fetchPatches() {
-        QList<QJsonObject> out;
-        QProcess p;
-        p.start(patchesBin(), {"--lang", pt::resolvedLang(), "--status"});
-        if (!p.waitForFinished(5000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) return out;
-        const auto doc = QJsonDocument::fromJson(p.readAllStandardOutput());
-        if (!doc.isArray()) return out;
-        for (const auto &v : doc.array()) {
-            if (v.isObject()) out.append(v.toObject());
-        }
-        return out;
-    }
+    void updatePatchStatus() {
+        const bool loading = patchBusy && patchSuccess.isEmpty();
+        const QString progress = loading ? pt::tr("Перевіряю стан патчів…", "Checking patch status…")
+                                         : pt::tr("Змінюю налаштування…", "Updating settings…");
+        QStringList messages;
+        if (!patchActionError.isEmpty()) messages << patchActionError;
+        if (!patchReadError.isEmpty()) messages << patchReadError;
+        if (!guardWarning.isEmpty()) messages << guardWarning;
+        if (patchBusy) messages << progress;
+        patchProgress->setVisible(patchBusy);
+        patchProgress->setAccessibleName(progress);
+        patchProgress->setToolTip(progress);
+        patchStatus->setText(messages.join('\n'));
+        patchStatus->setVisible(!messages.isEmpty());
+        patchRetry->setVisible(!patchReadError.isEmpty() || !guardWarning.isEmpty());
+        patchRetry->setEnabled(!patchBusy);
+        patchControls->setEnabled(!patchBusy && patchReadError.isEmpty() && !cachedPatches.isEmpty());
 
-    bool runPatchesCli(const QStringList &args, QString *errOut = nullptr) {
-        QProcess p;
-        p.start(patchesBin(), args);
-        if (!p.waitForFinished(15000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
-            if (errOut) {
-                const QString se = QString::fromUtf8(p.readAllStandardError()).trimmed();
-                *errOut = se.isEmpty() ? p.errorString() : se;
+        if (patchBusy) {
+            patchCount->setText(progress);
+        } else if (!patchReadError.isEmpty()) {
+            patchCount->setText(pt::tr("Стан недоступний", "Status unavailable"));
+        } else {
+            int applied = 0, partial = 0, unknown = 0;
+            for (const auto &obj : std::as_const(cachedPatches)) {
+                if (!obj.value("error").toString().isEmpty()) ++unknown;
+                else if (obj.value("partial").toBool()) ++partial;
+                else if (obj.value("applied").toBool()) ++applied;
             }
-            return false;
+            auto text = pt::tr("%1 з %2 застосовано", "%1 of %2 applied").arg(applied).arg(cachedPatches.size());
+            if (partial) text += pt::tr(" · частково: %1", " · partial: %1").arg(partial);
+            if (unknown) {
+                text += pt::tr(" · невідомо: %1", " · unknown: %1").arg(unknown);
+                patchRetry->show();
+            }
+            patchCount->setText(text);
         }
-        syncPrimaryGuard();
-        return true;
     }
 
-    void refreshPatchesPage() {
-        if (!patchesLayout) return;
-        cachedPatches = fetchPatches();
-        while (QLayoutItem *item = patchesLayout->takeAt(0)) {
-            if (auto *w = item->widget()) w->deleteLater();
-            delete item;
+    void startPatchJob(QStringList args = {}, const QString &success = {}) {
+        if (patchBusy) return;
+        if (auto *focused = focusWidget(); focused && patchControls->isAncestorOf(focused))
+            pendingPatchFocus = focusKey(focused);
+        patchBusy = true;
+        patchTimedOut = false;
+        patchReadError.clear();
+        patchSuccess = success;
+        if (args.isEmpty()) args << "--status";
+        else patchActionError.clear();
+        updatePatchStatus();
+        patchTimeout.start(success.isEmpty() ? 10000 : 60000);
+        patchProcess.start(patchesBin(), QStringList{"--lang", pt::resolvedLang()} + args);
+    }
+
+    void finishPatchJob(int code, QProcess::ExitStatus exitStatus) {
+        patchTimeout.stop();
+        patchBusy = false;
+        const auto data = patchProcess.readAllStandardOutput();
+        QString error;
+        if (patchTimedOut) {
+            error = pt::tr("Перевищено час очікування pt-patches.", "pt-patches timed out.");
+        } else if (code || exitStatus != QProcess::NormalExit) {
+            error = QString::fromUtf8(patchProcess.readAllStandardError()).trimmed();
+            if (error.isEmpty()) {
+                if (exitStatus == QProcess::CrashExit) error = patchProcess.errorString();
+                else if (code == 3 && !patchSuccess.isEmpty())
+                    error = pt::tr("Зміни збережено, але не вдалося оновити сеанс.",
+                                   "Changes saved, but the session could not be reloaded.");
+                else error = pt::tr("pt-patches завершився з кодом %1.", "pt-patches exited with code %1.").arg(code);
+            }
         }
-
-        auto *heading = wrapLabel(pt::tr("Системні патчі та твіки Plasma 6",
-                                         "Plasma 6 System Patches & Tweaks"));
-        auto hf = heading->font();
-        hf.setPointSize(16);
-        hf.setBold(true);
-        heading->setFont(hf);
-        patchesLayout->addWidget(heading);
-
-        patchesLayout->addWidget(wrapLabel(
-            pt::tr("Корисні виправлення для свіжовстановленої KDE Plasma 6 (Ark Drag & Drop, Klipper, Spectacle, Dolphin, KWin, Wayland). Усі зміни зберігаються локально в ~/.local та ~/.config і легко вимикаються.",
-                   "Useful fixes and quality-of-life tweaks for fresh KDE Plasma 6 installs (Ark Drag & Drop, Klipper, Spectacle, Dolphin, KWin, Wayland). All changes stay user-scoped in ~/.local and ~/.config and can be toggled anytime."),
-            "mutedText"));
-
-        auto *banner = new QFrame;
-        banner->setObjectName("infoBanner");
-        auto *bOuter = new QVBoxLayout(banner);
-        bOuter->setContentsMargins(12, 10, 12, 10);
-        bOuter->setSpacing(10);
-        auto *bTop = new QHBoxLayout;
-        bTop->setSpacing(10);
-        auto *bi = new QLabel;
-        bi->setPixmap(QIcon::fromTheme("favorites").pixmap(20, 20));
-        bTop->addWidget(bi, 0, Qt::AlignTop);
-        bTop->addWidget(wrapLabel(pt::tr(
-            "<b>Перше налаштування системи?</b> Натисніть «Застосувати рекомендовані», щоб одразу активувати найкорисніші патчі (включно з Ark Drag & Drop).",
-            "<b>Setting up a fresh KDE system?</b> Click “Apply Recommended” to enable the most useful patches at once (including version-independent Ark Drag & Drop).")), 1);
-        bOuter->addLayout(bTop);
-
-        auto *bBtns = new QHBoxLayout;
-        bBtns->setSpacing(8);
-        auto *recBtn = new QPushButton(QIcon::fromTheme("dialog-ok-apply"),
-                                       pt::tr("Застосувати рекомендовані", "Apply Recommended"));
-        recBtn->setCursor(Qt::PointingHandCursor);
-        connect(recBtn, &QPushButton::clicked, this, [this] {
-            QString err;
-            if (runPatchesCli({"--apply-recommended"}, &err)) {
-                refreshPatchesPage();
-                refreshOverview();
-                report(pt::tr("Рекомендовані системні патчі та твіки застосовано.",
-                              "Recommended Plasma 6 patches and tweaks applied."));
+        if (!patchSuccess.isEmpty()) {
+            if (code == 3 && exitStatus == QProcess::NormalExit && !patchTimedOut) {
+                patchActionError = error;
+            } else if (!error.isEmpty()) {
+                patchActionError = pt::tr("Помилка зміни патчів: ", "Patch operation failed: ") + error;
             } else {
-                report(pt::tr("Не вдалося застосувати патчі: ", "Failed to apply patches: ") + err, true);
+                report(patchSuccess);
             }
+            syncPrimaryGuard();
+            // Even a failed batch or reload can have changed some settings.
+            startPatchJob();
+            return;
+        }
+        if (patchProcess.arguments().value(1) != pt::resolvedLang()) {
+            startPatchJob();
+            return;
+        }
+
+        QList<QJsonObject> result;
+        if (error.isEmpty()) {
+            const auto array = QJsonDocument::fromJson(data).array();
+            QSet<QString> ids;
+            for (const auto &value : array) {
+                const auto obj = value.toObject();
+                const auto id = obj.value("id").toString();
+                if (id.isEmpty() || ids.contains(id) || obj.value("name").toString().isEmpty()
+                    || !obj.value("applied").isBool()
+                    || (obj.contains("partial") && !obj.value("partial").isBool())
+                    || (obj.contains("managed") && !obj.value("managed").isBool())
+                    || (obj.contains("error") && !obj.value("error").isString())) {
+                    result.clear();
+                    break;
+                }
+                ids.insert(id);
+                result.append(obj);
+            }
+            if (result.isEmpty())
+                error = pt::tr("Некоректна відповідь pt-patches.", "Invalid status response from pt-patches.");
+        }
+        if (!error.isEmpty()) {
+            patchReadError = pt::tr("Не вдалося перевірити патчі: ", "Could not check patches: ") + error;
+        } else if (cachedPatches != result) {
+            cachedPatches = std::move(result);
+            renderPatches();
+            if (!searchBox->text().trimmed().isEmpty()) refreshSearch();
+        }
+        updatePatchStatus();
+        if (!patchActionError.isEmpty() || !patchReadError.isEmpty())
+            report(patchStatus->text().simplified().left(240), true);
+        if (!pendingPatchFocus.isEmpty()) {
+            const auto key = std::exchange(pendingPatchFocus, QString());
+            QTimer::singleShot(0, patchesPage, [this, key] {
+                if (!patchesPage->isVisible() || patchBusy) return;
+                if (!patchReadError.isEmpty()) patchRetry->setFocus();
+                else if (key.startsWith("patchCard/")) {
+                    if (auto *card = patchCards.value(key.section('/', 1))) revealCard(patchesPage, card, card);
+                } else {
+                    restoreFocus(patchesPage, key);
+                }
+            });
+        }
+    }
+
+    void renderPatches() {
+        const auto pos = patchesPage->position();
+        clearLayout(patchesLayout);
+        patchCards.clear();
+        patchesPage->restorePosition(pos);
+
+        auto *heading = wrapLabel(pt::tr("Патчі й твіки Plasma", "Plasma Patches & Tweaks"));
+        heading->setProperty("ptTitle", true);
+        patchesLayout->addWidget(heading);
+        patchesLayout->addWidget(wrapLabel(
+            pt::tr("Зміни діють у вашому обліковому записі. Перед застосуванням перегляньте список.",
+                   "Changes affect your account. Review the list before applying them."), "mutedText"));
+
+        auto *bBtns = new AdaptiveRow;
+        bBtns->setSpacing(8);
+        auto *recBtn = new QPushButton(QIcon::fromTheme("view-list-details"),
+                                       pt::tr("Рекомендовані патчі…", "Review recommended…"));
+        recBtn->setProperty("focusKey", "patch/recommended");
+        connect(recBtn, &QPushButton::clicked, this, [this] {
+            QStringList recommendations;
+            for (const auto &patch : std::as_const(cachedPatches))
+                if (patch.value("recommended").toBool())
+                    recommendations << patch.value("name").toString();
+            auto *question = new QMessageBox(QMessageBox::Question,
+                pt::tr("Рекомендовані патчі", "Recommended patches"),
+                pt::tr("Застосувати ці зміни до вашого сеансу Plasma?",
+                       "Apply these changes to your Plasma session?"),
+                QMessageBox::Apply | QMessageBox::Cancel, this);
+            question->setTextFormat(Qt::PlainText);
+            question->setInformativeText(recommendations.join('\n'));
+            question->setAttribute(Qt::WA_DeleteOnClose);
+            question->setDefaultButton(QMessageBox::Cancel);
+            connect(question, &QMessageBox::finished, this, [this](int answer) {
+                if (answer == QMessageBox::Apply && patchControls->isEnabled())
+                    startPatchJob({"--apply-recommended"}, pt::tr("Рекомендовані патчі застосовано.",
+                                                                 "Recommended patches applied."));
+            });
+            question->open();
         });
         bBtns->addWidget(recBtn);
         auto *resetBtn = new QPushButton(QIcon::fromTheme("edit-undo"), pt::tr("Скинути всі", "Reset All"));
         resetBtn->setCursor(Qt::PointingHandCursor);
+        resetBtn->setProperty("focusKey", "patch/reset");
         connect(resetBtn, &QPushButton::clicked, this, [this] {
-            if (QMessageBox::question(
-                    this, pt::tr("Скинути системні твіки", "Reset System Tweaks"),
-                    pt::tr("Повернути всі патчі й твіки до стандартних налаштувань KDE?",
-                           "Revert all patches and tweaks back to KDE defaults?")) != QMessageBox::Yes)
-                return;
-            QString err;
-            if (runPatchesCli({"--reset-all"}, &err)) {
-                refreshPatchesPage();
-                refreshOverview();
-                report(pt::tr("Усі системні твіки скинуто до стандартних.",
-                              "All system tweaks reverted to KDE defaults."));
-            } else {
-                report(pt::tr("Не вдалося скинути твіки: ", "Failed to reset tweaks: ") + err, true);
-            }
+            auto *question = new QMessageBox(QMessageBox::Question,
+                pt::tr("Скинути системні твіки", "Reset System Tweaks"),
+                pt::tr("Скасувати всі зміни, внесені PowerToys?", "Revert all changes made by PowerToys?"),
+                QMessageBox::Yes | QMessageBox::No, this);
+            question->setAttribute(Qt::WA_DeleteOnClose);
+            question->setDefaultButton(QMessageBox::No);
+            connect(question, &QMessageBox::finished, this, [this](int answer) {
+                if (answer == QMessageBox::Yes && patchControls->isEnabled())
+                    startPatchJob({"--reset-all"}, pt::tr("Зміни PowerToys скасовано.", "PowerToys changes reverted."));
+            });
+            question->open();
         });
         bBtns->addWidget(resetBtn);
-        bBtns->addStretch();
-        bOuter->addLayout(bBtns);
-        patchesLayout->addWidget(banner);
-
-        if (cachedPatches.isEmpty()) {
-            patchesLayout->addWidget(wrapLabel(pt::tr("Не вдалося завантажити список патчів із pt-patches.",
-                                                      "Could not load patch list from pt-patches."), "mutedText"));
-            patchesLayout->addStretch();
-            return;
-        }
+        patchesLayout->addLayout(bBtns);
 
         for (const auto &obj : cachedPatches) {
             const auto pid = obj.value("id").toString();
@@ -787,37 +1046,34 @@ class Panel : public QWidget {
             const auto summary = obj.value("summary").toString();
             const auto detail = obj.value("detail").toString();
             const bool rec = obj.value("recommended").toBool();
-            const bool applied = obj.value("applied").toBool();
+            const bool partial = obj.value("partial").toBool();
+            const bool applied = obj.value("applied").toBool() && !partial;
+            const bool managed = obj.value("managed").toBool(true);
+            const auto error = obj.value("error").toString();
 
-            auto *card = new QFrame;
+            auto *card = pt::makeCard();
+            patchCards.insert(pid, card);
             card->setObjectName("moduleCard");
-            card->setProperty("disabledCard", !applied);
+            card->setAccessibleName(name);
+            card->setProperty("focusKey", "patchCard/" + pid);
+            card->setFocusPolicy(Qt::ClickFocus);
             auto *cl = new QVBoxLayout(card);
             cl->setContentsMargins(16, 14, 16, 14);
             cl->setSpacing(8);
 
-            auto *top = new QHBoxLayout;
+            auto *top = new AdaptiveRow(20);
             top->setSpacing(12);
-            auto *ic = new QLabel;
-            ic->setObjectName("iconHolder");
-            ic->setFixedSize(40, 40);
-            ic->setAlignment(Qt::AlignCenter);
-            ic->setPixmap(QIcon::fromTheme(iconName, QIcon::fromTheme("configure")).pixmap(24, 24));
-            top->addWidget(ic, 0, Qt::AlignTop);
+            addCardIcon(top, QIcon::fromTheme(iconName, QIcon::fromTheme("configure")));
 
             auto *headCol = new QVBoxLayout;
             headCol->setSpacing(4);
             auto *t = wrapLabel(name);
-            auto tf = t->font();
-            tf.setPointSizeF(tf.pointSizeF() + 0.5);
-            tf.setBold(true);
-            t->setFont(tf);
+            t->setProperty("ptSection", true);
             const auto issueUrl = obj.value("url").toString();
             if (!issueUrl.isEmpty() && name.contains(QLatin1String("KDE #408233"))) {
                 QString rich = name.toHtmlEscaped();
                 rich.replace(QLatin1String("KDE #408233"),
-                             QStringLiteral("<a href=\"%1\" style=\"color:%2;\">KDE #408233</a>")
-                                 .arg(issueUrl.toHtmlEscaped(), palette().color(QPalette::Link).name()));
+                             QStringLiteral("<a href=\"%1\">KDE #408233</a>").arg(issueUrl.toHtmlEscaped()));
                 t->setTextFormat(Qt::RichText);
                 t->setOpenExternalLinks(true);
                 t->setTextInteractionFlags(Qt::TextBrowserInteraction);
@@ -825,33 +1081,31 @@ class Panel : public QWidget {
             }
             headCol->addWidget(t);
 
-            if (!badge.isEmpty() || rec) {
-                auto *brow = new QHBoxLayout;
-                brow->setSpacing(6);
-                if (!badge.isEmpty()) {
-                    auto *b = new QLabel(badge);
-                    b->setObjectName("badgePill");
-                    brow->addWidget(b);
-                }
-                if (rec) {
-                    auto *r = new QLabel(pt::tr("★ Рекомендовано", "★ Recommended"));
-                    r->setObjectName("badgePill");
-                    brow->addWidget(r);
-                }
-                brow->addStretch();
-                headCol->addLayout(brow);
-            }
+            QStringList labels;
+            if (!badge.isEmpty()) labels << badge;
+            if (rec) labels << pt::tr("Рекомендовано", "Recommended");
+            if (!labels.isEmpty()) headCol->addWidget(wrapLabel(labels.join(" · "), "mutedText"));
             top->addLayout(headCol, 1);
 
             auto *rightCol = new QVBoxLayout;
             rightCol->setAlignment(Qt::AlignTop | Qt::AlignRight);
             rightCol->setSpacing(3);
-            auto *sw = new ToggleSwitch;
+            const auto description = applied && !managed
+                ? pt::tr("Ці налаштування вже діяли. PowerToys не має змін для скасування.",
+                         "These settings were already active. PowerToys has no changes to revert.")
+                : pt::tr("Увімкнути або вимкнути патч «%1»", "Enable or disable patch “%1”").arg(name);
+            auto *sw = new ToggleSwitch(name, description);
+            sw->setProperty("focusKey", "patch/" + pid);
             sw->setChecked(applied);
-            auto *st = new QLabel(applied ? pt::tr("Активно", "Active") : pt::tr("Вимкнено", "Disabled"));
-            st->setObjectName("mutedText");
+            sw->setEnabled(error.isEmpty() && (!applied || managed));
+            if (!error.isEmpty()) sw->setAccessibleDescription(error);
+            else if (partial) sw->setAccessibleDescription(pt::tr("Застосовано частково. Увімкніть, щоб відновити патч.",
+                                                                  "Partially applied. Enable to repair this patch."));
+            auto *st = new QLabel(!error.isEmpty() ? pt::tr("Невідомо", "Unknown")
+                                          : partial ? pt::tr("Частково", "Partial")
+                                          : applied ? pt::tr("Активно", "Active") : pt::tr("Вимкнено", "Disabled"));
+            st->setProperty("ptMuted", true);
             st->setAlignment(Qt::AlignRight);
-            st->setMinimumWidth(68);
             rightCol->addWidget(sw, 0, Qt::AlignRight);
             rightCol->addWidget(st, 0, Qt::AlignRight);
             top->addLayout(rightCol);
@@ -860,293 +1114,438 @@ class Panel : public QWidget {
             cl->addWidget(wrapLabel(summary));
             cl->addWidget(wrapLabel(detail, "mutedText"));
 
-            connect(sw, &QAbstractButton::toggled, this, [this, pid, name, st, card, sw](bool on) {
-                QString err;
-                if (runPatchesCli({on ? "--apply" : "--revert", pid}, &err)) {
-                    st->setText(on ? pt::tr("Активно", "Active") : pt::tr("Вимкнено", "Disabled"));
-                    card->setProperty("disabledCard", !on);
-                    card->style()->unpolish(card);
-                    card->style()->polish(card);
-                    cachedPatches = fetchPatches();
-                    refreshOverview();
-                    report(pt::tr("Патч «%1» %2.", "Patch “%1” %2.")
-                               .arg(name, on ? pt::tr("застосовано", "applied") : pt::tr("вимкнено", "reverted")));
-                } else {
-                    sw->blockSignals(true);
-                    sw->setChecked(!on);
-                    sw->blockSignals(false);
-                    report(pt::tr("Помилка патчу «%1»: ", "Patch error “%1”: ").arg(name) + err, true);
-                }
+            if (applied && !managed) cl->addWidget(wrapLabel(description));
+            if (!error.isEmpty()) {
+                auto *warning = wrapLabel(error);
+                warning->setTextFormat(Qt::PlainText);
+                cl->addWidget(warning);
+            }
+            const auto change = [this, pid, name](bool on) {
+                startPatchJob({on ? "--apply" : "--revert", pid},
+                    on ? pt::tr("Патч «%1» застосовано.", "Patch “%1” applied.").arg(name)
+                       : pt::tr("Патч «%1» вимкнено.", "Patch “%1” reverted.").arg(name));
+            };
+            connect(sw, &QAbstractButton::clicked, this, [sw, applied, change](bool on) {
+                sw->setChecked(applied); // Only --status can confirm the resulting state.
+                change(on);
             });
+            if (!applied && obj.value("managed").toBool()) {
+                auto *revert = new QPushButton(pt::tr("Скасувати зміни", "Revert changes"));
+                revert->setAccessibleName(revert->text() + " · " + name);
+                revert->setProperty("focusKey", "revert/" + pid);
+                connect(revert, &QPushButton::clicked, this, [change] { change(false); });
+                cl->addWidget(revert);
+            }
 
             patchesLayout->addWidget(card);
         }
         patchesLayout->addStretch();
     }
 
+    bool inQuickLaunch(const Tool &tool) const {
+        return settings.value(tool.id + "/quickLaunch", tool.quickLaunch).toBool();
+    }
+
+    void customizeLaunchers() {
+        auto *dialog = new QDialog(this);
+        dialog->setWindowTitle(pt::tr("Швидкий запуск", "Quick Launch"));
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        auto *column = new QVBoxLayout(dialog);
+        auto *list = new QListWidget;
+        list->setAccessibleName(dialog->windowTitle());
+        list->setWordWrap(true);
+        list->setResizeMode(QListView::Adjust);
+        for (const auto &entry : std::as_const(entries)) {
+            auto *item = new QListWidgetItem(entry.action->icon(), entry.tool.name.get(), list);
+            item->setCheckState(inQuickLaunch(entry.tool) ? Qt::Checked : Qt::Unchecked);
+            item->setToolTip(entry.tool.detail.get());
+            if (!entry.action->isEnabled()) item->setFlags(item->flags() & ~Qt::ItemIsEnabled);
+        }
+        auto *hint = wrapLabel(pt::tr("Виберіть інструменти для огляду. Вимкнені модулі приховано.",
+                                      "Choose tools for the overview. Disabled modules stay hidden."), "mutedText");
+        column->addWidget(hint);
+        column->addWidget(list, 1);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel |
+                                              QDialogButtonBox::RestoreDefaults);
+        column->addWidget(buttons);
+        connect(buttons->button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked, dialog, [this, list] {
+            for (int i = 0; i < list->count(); ++i)
+                list->item(i)->setCheckState(entries.at(i).tool.quickLaunch ? Qt::Checked : Qt::Unchecked);
+        });
+        connect(buttons, &QDialogButtonBox::accepted, dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+        connect(dialog, &QDialog::accepted, this, [this, list] {
+            for (int i = 0; i < list->count(); ++i) {
+                const auto &tool = entries.at(i).tool;
+                const auto key = tool.id + "/quickLaunch";
+                const bool chosen = list->item(i)->checkState() == Qt::Checked;
+                if (chosen == tool.quickLaunch) settings.remove(key);
+                else settings.setValue(key, chosen);
+            }
+            settings.sync();
+            refreshOverview();
+            QTimer::singleShot(0, uiRoot, [this] { restoreFocus(uiRoot, "quick/customize"); });
+        });
+        dialog->resize(QSize(480, 540).boundedTo(safeAvailableSize() * 0.9));
+        dialog->open();
+    }
+
     void refreshOverview() {
         if (!overviewLayout) return;
-        while (QLayoutItem *item = overviewLayout->takeAt(0)) {
-            if (auto *w = item->widget()) w->deleteLater();
-            delete item;
-        }
+        clearLayout(overviewLayout);
+        const auto enabled = std::ranges::count_if(entries, [](const Entry &e) { return e.toggle->isChecked(); });
+        sidebarSummary->setText(pt::tr("Увімкнено модулів: %1 із %2", "%1 of %2 modules enabled")
+                                    .arg(enabled).arg(entries.size()));
 
-        auto *heading = wrapLabel(pt::tr("Огляд KDE PowerToys", "KDE PowerToys Overview"));
-        auto hf = heading->font();
-        hf.setPointSize(17);
-        hf.setBold(true);
-        heading->setFont(hf);
-        overviewLayout->addWidget(heading);
+        auto *heading = new AdaptiveRow(19);
+        auto *quickTitle = wrapLabel(pt::tr("Швидкий запуск", "Quick Launch"));
+        quickTitle->setProperty("ptTitle", true);
+        heading->addWidget(quickTitle, 1);
+        auto *edit = new QPushButton(QIcon::fromTheme("configure"), pt::tr("Налаштувати…", "Customize…"));
+        edit->setProperty("focusKey", "quick/customize");
+        connect(edit, &QPushButton::clicked, this, &Panel::customizeLaunchers);
+        heading->addWidget(edit);
+        overviewLayout->addLayout(heading);
 
-        overviewLayout->addWidget(wrapLabel(
-            pt::tr("Усі утиліти працюють локально у Plasma 6 Wayland. Ви можете запускати їх тут, глобальними гарячими клавішами, з трею або через праву кнопку миші в Dolphin.",
-                   "All utilities run locally on Plasma 6 Wayland. Launch them here, via global shortcuts, from the system tray, or through Dolphin’s right-click menu."),
-            "mutedText"));
-
-        int enabledTotal = 0, enabledFileMenus = 0;
-        for (const auto &e : entries) {
-            if (e.toggle && e.toggle->isChecked()) {
-                ++enabledTotal;
-                if (std::ranges::any_of(fileTools, [&](const Tool &t) { return t.id == e.tool.id; }))
-                    ++enabledFileMenus;
-            }
-        }
-
-        auto *statsGrid = new QGridLayout;
-        statsGrid->setContentsMargins(0, 0, 0, 0);
-        statsGrid->setSpacing(10);
-        int statIdx = 0;
-        auto addStat = [&](const QString &iconName, const QString &title, const QString &val) {
-            auto *box = new QFrame;
-            box->setObjectName("statCard");
-            auto *l = new QHBoxLayout(box);
-            l->setContentsMargins(12, 10, 12, 10);
-            l->setSpacing(10);
-            auto *ic = new QLabel;
-            ic->setPixmap(QIcon::fromTheme(iconName).pixmap(22, 22));
-            l->addWidget(ic);
-            auto *col = new QVBoxLayout;
-            col->setSpacing(2);
-            auto *t = new QLabel(title);
-            t->setObjectName("mutedText");
-            auto *v = new QLabel(val);
-            auto vf = v->font();
-            vf.setBold(true);
-            v->setFont(vf);
-            col->addWidget(t);
-            col->addWidget(v);
-            l->addLayout(col, 1);
-            statsGrid->addWidget(box, statIdx / 2, statIdx % 2);
-            ++statIdx;
-        };
-        addStat("checkmark", pt::tr("Модулі", "Modules"),
-                pt::tr("%1 / %2 активні", "%1 / %2 active").arg(enabledTotal).arg(entries.size()));
-        addStat("folder-open", pt::tr("Фонова кишеня", "Drag Shelf"),
-                isEnabled("shelf") ? pt::tr("Жест KWin активний", "KWin shake active")
-                                   : pt::tr("Вимкнено", "Disabled"));
-        addStat("edit-paste", pt::tr("Історія буфера", "Clipboard History"),
-                isEnabled("paste") ? pt::tr("Стеження активне", "Monitoring active")
-                                   : pt::tr("Вимкнено", "Disabled"));
-        int appliedPatches = 0;
-        for (const auto &p : cachedPatches) {
-            if (p.value("applied").toBool()) ++appliedPatches;
-        }
-        addStat("configure", pt::tr("Патчі й твіки Plasma", "Plasma Patches & Tweaks"),
-                cachedPatches.isEmpty()
-                    ? pt::tr("%1 з %2 ПКМ", "%1 of %2 menus").arg(enabledFileMenus).arg(fileTools.size())
-                    : pt::tr("%1 з %2 застосовано", "%1 of %2 applied").arg(appliedPatches).arg(cachedPatches.size()));
-        statsGrid->setColumnStretch(0, 1);
-        statsGrid->setColumnStretch(1, 1);
-        auto *statsWrap = new QWidget;
-        statsWrap->setLayout(statsGrid);
-        overviewLayout->addWidget(statsWrap);
-
-        auto *quickTitle = new QLabel(pt::tr("Швидкий запуск", "Quick Launch"));
-        auto qf = quickTitle->font();
-        qf.setPointSize(12);
-        qf.setBold(true);
-        quickTitle->setFont(qf);
-        overviewLayout->addWidget(quickTitle);
-
-        auto *gridWrap = new QWidget;
-        auto *grid = new QGridLayout(gridWrap);
-        grid->setContentsMargins(0, 0, 0, 0);
+        auto *grid = new AdaptivePairs;
         grid->setSpacing(10);
-        int idx = 0;
+        overviewLayout->addLayout(grid);
         for (const auto &e : entries) {
-            if (!e.tool.quickLaunch) continue;
-            auto *tile = new QPushButton;
+            if (!e.action->isEnabled() || !inQuickLaunch(e.tool)) continue;
+            auto *tile = new QuickTile;
             tile->setObjectName("quickTile");
+            tile->setAccessibleName(e.tool.name.get());
+            tile->setProperty("focusKey", "quick/" + e.tool.id);
             tile->setCursor(Qt::PointingHandCursor);
-            tile->setEnabled(e.toggle && e.toggle->isChecked());
+            tile->setToolTip(e.tool.detail.get());
             auto *tl = new QHBoxLayout(tile);
-            tl->setContentsMargins(12, 10, 12, 10);
-            tl->setSpacing(10);
-            auto *ic = new QLabel;
-            ic->setPixmap(QIcon::fromTheme(e.tool.icon, QIcon::fromTheme("applications-utilities")).pixmap(24, 24));
-            tl->addWidget(ic);
-            auto *textCol = new QVBoxLayout;
-            textCol->setSpacing(2);
-            auto *name = new QLabel(e.tool.name.get());
-            name->setWordWrap(true);
-            auto nf = name->font();
-            nf.setBold(true);
-            name->setFont(nf);
-            textCol->addWidget(name);
-            const auto key = activeShortcut(e.tool);
-            auto *sub = new QLabel(key.isEmpty() ? e.tool.badge.get() : key);
-            sub->setObjectName(key.isEmpty() ? "mutedText" : "keycap");
-            textCol->addWidget(sub, 0, Qt::AlignLeft);
-            tl->addLayout(textCol, 1);
-            tile->setMinimumHeight(64);
+            tl->setContentsMargins(14, 12, 14, 12);
+            tl->setSpacing(12);
+            addIcon(tl, e.action->icon(), 24);
+            auto *text = new AdaptiveRow(18);
+            auto *name = wrapLabel(e.tool.name.get());
+            name->setProperty("ptSection", true);
+            text->addWidget(name, 1);
+            const auto key = shortcutText(e);
+            if (!key.isEmpty()) {
+                auto *sub = new QLabel(key);
+                sub->setObjectName("keycap");
+                text->addWidget(sub, 0, Qt::AlignLeft);
+            }
+            tile->setAccessibleDescription(key + " " + e.tool.detail.get());
+            tl->addLayout(text, 1);
+            QSizePolicy policy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+            policy.setHeightForWidth(true);
+            tile->setSizePolicy(policy);
+            connect(tile, &QPushButton::clicked, e.action, &QAction::trigger);
+            grid->addCell(tile);
+        }
+
+        if (!grid->count())
+            grid->addWidget(wrapLabel(pt::tr("Натисніть «Налаштувати», щоб додати інструменти.",
+                                             "Use Customize to add tools here."), "mutedText"));
+
+        auto *settingsTitle = wrapLabel(pt::tr("Налаштування сеансу", "Session settings"));
+        settingsTitle->setProperty("ptSection", true);
+        overviewLayout->addWidget(settingsTitle);
+        auto *links = new AdaptiveRow(36);
+        links->setSpacing(10);
+        overviewLayout->addLayout(links);
+        auto link = [&](const QString &id, const QString &icon, const QString &name) {
+            auto *tile = new QuickTile;
+            tile->setObjectName("quickTile");
+            tile->setProperty("focusKey", "quick/settings/" + id);
+            tile->setAccessibleName(name);
+            tile->setCursor(Qt::PointingHandCursor);
+            auto *row = new QHBoxLayout(tile);
+            row->setContentsMargins(12, 10, 12, 10);
+            addIcon(row, QIcon::fromTheme(icon), 20);
+            auto *col = new QVBoxLayout;
+            col->setSpacing(3);
+            col->addWidget(wrapLabel(name));
+            auto *value = wrapLabel({}, "mutedText");
+            col->addWidget(value);
+            row->addLayout(col, 1);
+            addIcon(row, QIcon::fromTheme("go-next"), 16);
             tile->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-            connect(tile, &QPushButton::clicked, this, [this, tool = e.tool] { triggerTool(tool); });
-            grid->addWidget(tile, idx / 2, idx % 2);
-            ++idx;
-        }
-        grid->setColumnStretch(0, 1);
-        grid->setColumnStretch(1, 1);
-        overviewLayout->addWidget(gridWrap);
+            links->addWidget(tile, 1);
+            connect(tile, &QPushButton::clicked, this, [this, id] {
+                if (id == "patches") selectPage(stack->indexOf(patchesPage));
+                else goToCard(id, false);
+            });
+            if (id != "patches") {
+                value->setText(isEnabled(id) ? pt::tr("Увімкнено", "Enabled") : pt::tr("Вимкнено", "Disabled"));
+                tile->setAccessibleDescription(value->text());
+            }
+            return value;
+        };
+        link("shelf", "folder-open", pt::tr("Жест для полиці", "Drag Shelf gesture"));
+        link("paste", "edit-paste", pt::tr("Історія буфера", "Clipboard history"));
+        patchCount = link("patches", "configure", pt::tr("Патчі Plasma", "Plasma patches"));
+        updatePatchStatus();
 
-        auto *sheetTitle = new QLabel(pt::tr("Активні гарячі клавіші", "Active Global Shortcuts"));
-        sheetTitle->setFont(qf);
-        overviewLayout->addWidget(sheetTitle);
+        auto *sheetTitle = new QToolButton;
+        sheetTitle->setText(pt::tr("Активні гарячі клавіші", "Active Global Shortcuts"));
+        sheetTitle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        sheetTitle->setAutoRaise(true);
+        sheetTitle->setCheckable(true);
+        sheetTitle->setChecked(shortcutsExpanded);
+        sheetTitle->setProperty("focusKey", "quick/shortcuts");
+        overviewLayout->addWidget(sheetTitle, 0, Qt::AlignLeft);
 
-        auto *sheetCard = new QFrame;
-        sheetCard->setObjectName("moduleCard");
-        auto *sheetGrid = new QGridLayout(sheetCard);
-        sheetGrid->setContentsMargins(14, 12, 14, 12);
-        sheetGrid->setHorizontalSpacing(18);
-        sheetGrid->setVerticalSpacing(8);
-
-        int sIdx = 0;
+        auto *sheetCard = pt::makeCard();
+        auto *sheet = new AdaptivePairs;
+        sheetCard->setLayout(sheet);
+        sheet->setContentsMargins(14, 12, 14, 12);
+        sheet->setSpacing(10);
         for (const auto &e : entries) {
-            if (!e.tool.allowShortcut || !e.toggle || !e.toggle->isChecked()) continue;
-            const auto key = activeShortcut(e.tool);
+            const auto key = shortcutText(e);
             if (key.isEmpty()) continue;
-            int col = (sIdx % 2) * 2;
-            int row = sIdx / 2;
-            auto *kLabel = new QLabel(key);
-            kLabel->setObjectName("keycap");
-            auto *nLabel = new QLabel(e.tool.name.get());
-            nLabel->setWordWrap(true);
-            sheetGrid->addWidget(kLabel, row, col, Qt::AlignLeft);
-            sheetGrid->addWidget(nLabel, row, col + 1);
-            ++sIdx;
+            auto *cell = new QWidget;
+            auto *line = new AdaptiveRow(15);
+            cell->setLayout(line);
+            line->setContentsMargins(0, 0, 0, 0);
+            auto *label = new QLabel(key);
+            label->setObjectName("keycap");
+            line->addWidget(label, 0, Qt::AlignLeft);
+            line->addWidget(wrapLabel(e.tool.name.get()), 1);
+            sheet->addCell(cell);
         }
-        sheetGrid->setColumnStretch(1, 1);
-        sheetGrid->setColumnStretch(3, 1);
-        if (sIdx == 0) {
-            auto *none = new QLabel(pt::tr("Немає призначених глобальних комбінацій.",
-                                           "No global shortcuts assigned."));
-            none->setObjectName("mutedText");
-            sheetGrid->addWidget(none, 0, 0);
+        if (!sheet->count()) {
+            sheet->addWidget(wrapLabel(pt::tr("Немає призначених глобальних комбінацій.",
+                                              "No global shortcuts assigned."), "mutedText"));
         }
         overviewLayout->addWidget(sheetCard);
+        const auto showSheet = [this, sheetTitle, sheetCard](bool open) {
+            shortcutsExpanded = open;
+            sheetTitle->setArrowType(open ? Qt::DownArrow : Qt::RightArrow);
+            sheetCard->setVisible(open);
+        };
+        connect(sheetTitle, &QToolButton::toggled, sheetCard, showSheet);
+        showSheet(shortcutsExpanded);
         overviewLayout->addStretch();
     }
 
+    void setPrimaryGuard(bool enabled) {
+        guardWanted = enabled;
+        if (!guardWarning.isEmpty()) {
+            guardWarning.clear();
+            updatePatchStatus();
+        }
+        if (!enabled) {
+            if (primaryGuard.state() != QProcess::NotRunning && !guardStopping) {
+                guardStopping = true;
+                guardStop.start(800);
+                primaryGuard.terminate();
+            }
+            return;
+        }
+        if (primaryGuard.state() != QProcess::NotRunning) return;
+        if (!QProcess::startDetached("wl-copy", {"--primary", "--clear"})) {
+            guardFailed();
+            return;
+        }
+        primaryGuard.start("wl-paste", {"--primary", "--watch", "sh", "-c",
+                                        "if [ \"$(head -c 1 | wc -c)\" -gt 0 ]; then wl-copy --primary --clear; fi"});
+    }
+
+    void guardFailed() {
+        guardWarning = pt::tr("Захист від вставлення середньою кнопкою не працює. Перевірте wl-clipboard і повторіть перевірку.",
+                              "The middle-click paste guard is not running. Check wl-clipboard and retry.");
+        updatePatchStatus();
+        report(guardWarning, true);
+    }
+
+    void connectPrimaryGuard() {
+        primaryGuard.setStandardOutputFile(QProcess::nullDevice());
+        primaryGuard.setStandardErrorFile(QProcess::nullDevice());
+        guardStop.setSingleShot(true);
+        connect(&guardStop, &QTimer::timeout, &primaryGuard, &QProcess::kill);
+        connect(&primaryGuard, &QProcess::finished, this, [this] {
+            guardStop.stop();
+            const bool stopping = std::exchange(guardStopping, false);
+            if (!guardWanted) return;
+            if (stopping) setPrimaryGuard(true);
+            else guardFailed();
+        });
+        connect(&primaryGuard, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart && guardWanted) guardFailed();
+        });
+
+        guardTimeout.setSingleShot(true);
+        connect(&guardTimeout, &QTimer::timeout, &guardQuery, &QProcess::kill);
+        auto complete = [this](int code, QProcess::ExitStatus status) {
+            guardTimeout.stop();
+            if (guardQueryPending) {
+                guardQueryPending = false;
+                syncPrimaryGuard();
+            } else if (!code && status == QProcess::NormalExit) {
+                const auto value = guardQuery.readAllStandardOutput().trimmed().toLower();
+                setPrimaryGuard(value == "false");
+            }
+        };
+        connect(&guardQuery, &QProcess::finished, this, complete);
+        connect(&guardQuery, &QProcess::errorOccurred, this, [complete](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) complete(-1, QProcess::CrashExit);
+        });
+    }
+
+    void connectPatchJobs() {
+        patchTimeout.setSingleShot(true);
+        connect(&patchTimeout, &QTimer::timeout, this, [this] {
+            patchTimedOut = true;
+            patchProcess.kill();
+        });
+        connect(&patchProcess, &QProcess::finished, this, &Panel::finishPatchJob);
+        connect(&patchProcess, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) finishPatchJob(-1, QProcess::CrashExit);
+        });
+    }
+
+    void updateNavigation() {
+        const int unit = fontMetrics().height();
+        const bool compact = width() < unit * 48;
+        const bool navigating = compact && showNavigation->isChecked();
+        showNavigation->setVisible(compact);
+        sidebarScroll->setMaximumWidth(compact ? QWIDGETSIZE_MAX : unit * 15);
+        sidebarScroll->setMinimumWidth(compact ? 0 : unit * 14);
+        sidebarScroll->setVisible(!compact || navigating);
+        stack->setVisible(!navigating);
+        statusText->setMaximumHeight(fontMetrics().lineSpacing() * 3);
+    }
+
+    void selectPage(int index) {
+        searchBox->clear();
+        navList->setCurrentRow(index);
+        stack->setCurrentIndex(index);
+        showNavigation->setChecked(false);
+    }
+
+    void revealCard(FitScrollArea *page, QFrame *card, QWidget *target) {
+        if (!card->isVisible()) return;
+        if (target->isEnabled()) target->setFocus(Qt::OtherFocusReason);
+        else if (page == patchesPage && !patchBusy) patchRetry->setFocus();
+        page->ensureWidgetVisible(card, 8, 12);
+        if (card->height() > page->viewport()->height())
+            page->verticalScrollBar()->setValue(card->mapTo(page->widget(), QPoint()).y() - 8);
+    }
+
+    void goToCard(const QString &id, bool patch) {
+        QFrame *card = nullptr;
+        QWidget *target = nullptr;
+        int index = -1;
+        if (patch) {
+            index = stack->indexOf(patchesPage);
+            card = patchCards.value(id);
+            target = card;
+            if (patchBusy) pendingPatchFocus = "patchCard/" + id;
+        } else {
+            for (const auto &entry : std::as_const(entries)) {
+                if (entry.tool.id != id) continue;
+                index = entry.pageIndex;
+                card = entry.card;
+                target = entry.toggle;
+                break;
+            }
+        }
+        if (!card) return;
+        selectPage(index);
+        auto *page = static_cast<FitScrollArea *>(stack->widget(index));
+        // Wait until the previously hidden page has its actual viewport width.
+        QTimer::singleShot(0, card, [this, page, card, target] {
+            revealCard(page, card, target);
+        });
+    }
+
+    void refreshSearch() {
+        const auto key = focusKey(focusWidget());
+        const auto pos = searchPage->position();
+        filterModules(searchBox->text());
+        if (key.startsWith("result/"))
+            QTimer::singleShot(0, searchPage, [this, key] {
+                if (searchPage->isVisible()) restoreFocus(searchPage, key);
+            });
+        searchPage->restorePosition(pos);
+    }
+
     void filterModules(const QString &query) {
+        firstSearchResult.clear();
+        firstSearchAction.clear();
         const auto q = query.trimmed().toLower();
         if (q.isEmpty()) {
             stack->setCurrentIndex(lastNonSearchRow);
             return;
         }
-        while (QLayoutItem *item = searchResults->takeAt(0)) {
-            if (auto *w = item->widget()) w->deleteLater();
-            delete item;
-        }
+        clearLayout(searchResults);
         int found = 0;
-        for (const auto &e : entries) {
-            if (!e.searchText.contains(q)) continue;
+        auto addResult = [&](const QString &id, const QString &name, const QString &category,
+                             const QString &description, const QString &icon, const Entry *entry) {
             ++found;
-            auto *rowCard = new QFrame;
-            rowCard->setObjectName("moduleCard");
-            auto *rl = new QHBoxLayout(rowCard);
-            rl->setContentsMargins(14, 10, 14, 10);
-            rl->setSpacing(12);
-
-            auto *ic = new QLabel;
-            ic->setPixmap(QIcon::fromTheme(e.tool.icon, QIcon::fromTheme("applications-utilities")).pixmap(24, 24));
-            rl->addWidget(ic);
-
+            auto *card = pt::makeCard();
+            auto *line = new AdaptiveRow(32);
+            card->setLayout(line);
+            line->setContentsMargins(14, 10, 14, 10);
+            line->setSpacing(12);
+            auto *summary = new QHBoxLayout;
+            addIcon(summary, QIcon::fromTheme(icon, QIcon::fromTheme(entry ? "applications-utilities" : "configure")),
+                    24, Qt::AlignTop);
             auto *col = new QVBoxLayout;
-            col->setSpacing(2);
-            auto *top = new QHBoxLayout;
-            auto *name = new QLabel(e.tool.name.get());
-            auto nf = name->font();
-            nf.setBold(true);
-            name->setFont(nf);
-            top->addWidget(name);
-            auto *catBadge = new QLabel(e.category);
-            catBadge->setObjectName("badgePill");
-            top->addWidget(catBadge);
-            const auto key = activeShortcut(e.tool);
-            if (!key.isEmpty()) {
-                auto *kb = new QLabel(key);
-                kb->setObjectName("keycap");
-                top->addWidget(kb);
+            col->setSpacing(4);
+            auto *title = wrapLabel(name);
+            title->setProperty("ptSection", true);
+            col->addWidget(title);
+            col->addWidget(wrapLabel(category, "badgePill"));
+            if (entry) {
+                const auto key = shortcutText(*entry);
+                if (!key.isEmpty()) {
+                    auto *keycap = new QLabel(key);
+                    keycap->setObjectName("keycap");
+                    col->addWidget(keycap, 0, Qt::AlignLeft);
+                }
             }
-            top->addStretch();
-            col->addLayout(top);
-            col->addWidget(wrapLabel(e.tool.detail.get(), "mutedText"));
-            rl->addLayout(col, 1);
+            col->addWidget(wrapLabel(description, "mutedText"));
+            summary->addLayout(col, 1);
+            line->addLayout(summary, 1);
 
+            auto *buttons = new AdaptiveRow;
             auto *go = new QPushButton(pt::tr("Перейти", "Go to"));
+            if (found == 1) firstSearchResult = go;
+            go->setAccessibleName(go->text() + " · " + name);
+            go->setProperty("focusKey", (entry ? "result/module/" : "result/patch/") + id);
             go->setCursor(Qt::PointingHandCursor);
-            connect(go, &QPushButton::clicked, this, [this, idx = e.pageIndex] {
-                searchBox->clear();
-                navList->setCurrentRow(idx);
-            });
-            rl->addWidget(go);
-
-            auto *run = new QPushButton(e.tool.actionLabel.isEmpty() ? pt::tr("Відкрити", "Open")
-                                                                     : e.tool.actionLabel.get());
-            run->setCursor(Qt::PointingHandCursor);
-            run->setEnabled(e.toggle && e.toggle->isChecked());
-            connect(run, &QPushButton::clicked, this, [this, tool = e.tool] { triggerTool(tool); });
-            rl->addWidget(run);
-
-            searchResults->addWidget(rowCard);
+            connect(go, &QPushButton::clicked, this, [this, id, patch = !entry] { goToCard(id, patch); });
+            buttons->addWidget(go);
+            if (entry) {
+                const auto &label = entry->tool.actionLabel;
+                auto *run = new QPushButton(label.isEmpty() ? pt::tr("Відкрити", "Open") : label.get());
+                run->setProperty("focusKey", "result/run/" + id);
+                run->setAccessibleName(run->text() + " · " + name);
+                run->setCursor(Qt::PointingHandCursor);
+                run->setEnabled(entry->action->isEnabled());
+                if (found == 1 && run->isEnabled()) firstSearchAction = run;
+                connect(run, &QPushButton::clicked, entry->action, &QAction::trigger);
+                buttons->addWidget(run);
+            }
+            line->addLayout(buttons);
+            searchResults->addWidget(card);
+        };
+        for (const auto &e : std::as_const(entries)) {
+            if (!e.searchText.contains(q)) {
+                const auto key = activeShortcut(e);
+                if (!key.toString().contains(q, Qt::CaseInsensitive)
+                    && !key.toString(QKeySequence::NativeText).contains(q, Qt::CaseInsensitive)) continue;
+            }
+            addResult(e.tool.id, e.tool.name.get(), e.category, e.tool.detail.get(), e.tool.icon, &e);
         }
-        for (const auto &obj : cachedPatches) {
-            const auto haystack = (obj.value("name").toString() + " " + obj.value("summary").toString() + " " +
-                                   obj.value("detail").toString() + " " + obj.value("badge").toString() +
-                                   " " + obj.value("id").toString() +
-                                   " патчі твіки patches tweaks").toLower();
-            if (!haystack.contains(q)) continue;
-            ++found;
-            auto *rowCard = new QFrame;
-            rowCard->setObjectName("moduleCard");
-            auto *rl = new QHBoxLayout(rowCard);
-            rl->setContentsMargins(14, 10, 14, 10);
-            rl->setSpacing(12);
-            auto *ic = new QLabel;
-            ic->setPixmap(QIcon::fromTheme(obj.value("icon").toString(), QIcon::fromTheme("configure")).pixmap(24, 24));
-            rl->addWidget(ic);
-            auto *col = new QVBoxLayout;
-            col->setSpacing(2);
-            auto *top = new QHBoxLayout;
-            auto *name = new QLabel(obj.value("name").toString());
-            auto nf = name->font();
-            nf.setBold(true);
-            name->setFont(nf);
-            top->addWidget(name);
-            auto *catBadge = new QLabel(pt::tr("Патчі й твіки", "Patches & Tweaks"));
-            catBadge->setObjectName("badgePill");
-            top->addWidget(catBadge);
-            top->addStretch();
-            col->addLayout(top);
-            col->addWidget(wrapLabel(obj.value("summary").toString(), "mutedText"));
-            rl->addLayout(col, 1);
-            auto *go = new QPushButton(pt::tr("Перейти", "Go to"));
-            go->setCursor(Qt::PointingHandCursor);
-            connect(go, &QPushButton::clicked, this, [this] {
-                searchBox->clear();
-                navList->setCurrentRow(5);
-            });
-            rl->addWidget(go);
-            searchResults->addWidget(rowCard);
+        const auto category = pt::tr("Патчі й твіки", "Patches & Tweaks");
+        for (const auto &obj : std::as_const(cachedPatches)) {
+            const auto id = obj.value("id").toString();
+            const auto name = obj.value("name").toString();
+            const auto summary = obj.value("summary").toString();
+            const auto haystack = name + " " + summary + " " + obj.value("detail").toString() + " "
+                + obj.value("badge").toString() + " " + id + " " + category + " патчі твіки patches tweaks";
+            if (haystack.contains(q, Qt::CaseInsensitive))
+                addResult(id, name, category, summary, obj.value("icon").toString(), nullptr);
         }
         searchHeading->setText(found ? pt::tr("Знайдено: %1", "Found: %1").arg(found)
                                      : pt::tr("За запитом «%1» нічого не знайдено",
@@ -1155,7 +1554,21 @@ class Panel : public QWidget {
         stack->setCurrentWidget(searchPage);
     }
 
-    void rebuildUi(int restorePage = 0) {
+    void rebuildUi() {
+        const auto query = searchBox ? searchBox->text() : QString();
+        const int cursor = searchBox ? searchBox->cursorPosition() : 0;
+        const int selection = searchBox ? searchBox->selectionStart() : -1;
+        const int selectionEnd = searchBox ? searchBox->selectionEnd() : -1;
+        const auto focused = focusKey(focusWidget());
+        const int restorePage = lastNonSearchRow;
+        const bool navigating = showNavigation && showNavigation->isChecked();
+        const auto sidebarPosition = sidebarScroll ? sidebarScroll->position() : QPoint();
+        const int navPosition = navList ? navList->verticalScrollBar()->value() : 0;
+        QList<QPoint> positions;
+        if (stack) {
+            for (int i = 0; i < stack->count(); ++i)
+                positions.append(static_cast<FitScrollArea *>(stack->widget(i))->position());
+        }
         ready = false;
         entries.clear();
         if (menu) {
@@ -1164,33 +1577,52 @@ class Panel : public QWidget {
                 delete sub;
             }
         }
-        if (auto *oldLayout = layout()) {
-            while (QLayoutItem *item = oldLayout->takeAt(0)) {
-                if (auto *w = item->widget()) w->deleteLater();
-                else if (auto *l = item->layout()) {
-                    while (QLayoutItem *c = l->takeAt(0)) {
-                        if (auto *cw = c->widget()) cw->deleteLater();
-                        delete c;
-                    }
-                }
-                delete item;
-            }
-            delete oldLayout;
+        if (!layout()) {
+            auto *outer = new QVBoxLayout(this);
+            outer->setContentsMargins(0, 0, 0, 0);
+        } else {
+            clearLayout(layout());
         }
-        statusIcon = nullptr;
-        statusText = nullptr;
-        sidebarSummary = nullptr;
-        navList = nullptr;
-        searchBox = nullptr;
-        stack = nullptr;
-        overviewContainer = nullptr;
-        overviewLayout = nullptr;
-        patchesContainer = nullptr;
-        patchesLayout = nullptr;
-
-        auto *root = new QVBoxLayout(this);
+        uiRoot = new QWidget;
+        layout()->addWidget(uiRoot);
+        auto *root = new QVBoxLayout(uiRoot);
         root->setContentsMargins(0, 0, 0, 0);
         root->setSpacing(0);
+
+        auto *toolbar = new AdaptiveRow(18);
+        toolbar->setContentsMargins(12, 8, 12, 8);
+        showNavigation = new QToolButton;
+        showNavigation->setCheckable(true);
+        showNavigation->setChecked(navigating);
+        showNavigation->setIcon(QIcon::fromTheme("application-menu", QIcon::fromTheme("view-list-details")));
+        showNavigation->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        showNavigation->setText(pt::tr("Розділи", "Categories"));
+        showNavigation->setAccessibleName(pt::tr("Розділи й налаштування", "Categories and settings"));
+        showNavigation->setToolTip(showNavigation->accessibleName());
+        showNavigation->setProperty("focusKey", "navigation");
+        toolbar->addWidget(showNavigation);
+        searchBox = new QLineEdit;
+        searchBox->setObjectName("searchBox");
+        searchBox->setPlaceholderText(pt::tr("Пошук модулів і патчів…", "Search modules and patches…"));
+        searchBox->setAccessibleName(searchBox->placeholderText());
+        searchBox->setToolTip(pt::tr("Ctrl+F — пошук · Enter — перейти · Ctrl+Enter — запустити · Esc — очистити",
+                                     "Ctrl+F to search · Enter to locate · Ctrl+Enter to run · Esc to clear"));
+        searchBox->setAccessibleDescription(searchBox->toolTip());
+        for (const auto key : {Qt::Key_Return, Qt::Key_Enter}) {
+            new QShortcut(QKeySequence(Qt::CTRL | key), searchBox, [this] {
+                if (firstSearchAction) firstSearchAction->click();
+            }, Qt::WidgetShortcut);
+        }
+        new QShortcut(QKeySequence(Qt::Key_Escape), searchBox, [this] {
+            searchBox->clear();
+            showNavigation->setChecked(false);
+        }, Qt::WidgetShortcut);
+        searchBox->setProperty("focusKey", "search");
+        searchBox->setClearButtonEnabled(true);
+        const auto searchIcon = QIcon::fromTheme("search");
+        if (!searchIcon.isNull()) searchBox->addAction(searchIcon, QLineEdit::LeadingPosition);
+        toolbar->addWidget(searchBox, 1);
+        root->addLayout(toolbar);
 
         auto *body = new QHBoxLayout;
         body->setContentsMargins(0, 0, 0, 0);
@@ -1200,55 +1632,48 @@ class Panel : public QWidget {
         // Sidebar
         auto *sidebar = new QWidget;
         sidebar->setObjectName("sidebar");
-        sidebar->setFixedWidth(220);
         auto *sideLayout = new QVBoxLayout(sidebar);
         sideLayout->setContentsMargins(12, 16, 12, 12);
         sideLayout->setSpacing(10);
 
         auto *brandRow = new QHBoxLayout;
         brandRow->setSpacing(10);
-        auto *brandIcon = new QLabel;
-        brandIcon->setPixmap(brandAppIcon().pixmap(36, 36));
-        brandRow->addWidget(brandIcon);
+        addIcon(brandRow, brandAppIcon(), 36);
         auto *brandText = new QVBoxLayout;
         brandText->setSpacing(1);
-        auto *brandTitle = new QLabel("KDE PowerToys");
-        auto bf = brandTitle->font();
-        bf.setPointSize(12);
-        bf.setBold(true);
-        brandTitle->setFont(bf);
-        auto *brandSub = new QLabel(pt::tr("Утиліти для Plasma 6", "Plasma 6 Utilities"));
-        brandSub->setObjectName("mutedText");
+        auto *brandTitle = wrapLabel("KDE PowerToys");
+        brandTitle->setProperty("ptSection", true);
+        auto *brandSub = wrapLabel(pt::tr("Утиліти для Plasma 6", "Plasma 6 Utilities"), "mutedText");
         brandText->addWidget(brandTitle);
         brandText->addWidget(brandSub);
         brandRow->addLayout(brandText, 1);
         sideLayout->addLayout(brandRow);
 
-        searchBox = new QLineEdit;
-        searchBox->setObjectName("searchBox");
-        searchBox->setPlaceholderText(pt::tr("Пошук модулів…", "Search modules…"));
-        searchBox->setClearButtonEnabled(true);
-        searchBox->addAction(QIcon::fromTheme("search"), QLineEdit::LeadingPosition);
-        sideLayout->addWidget(searchBox);
-
         navList = new QListWidget;
         navList->setObjectName("navList");
         navList->setIconSize({20, 20});
         navList->setSpacing(2);
-        navList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        navList->setAccessibleName(pt::tr("Розділи", "Categories"));
+        navList->setProperty("focusKey", "categories");
+        navList->setWordWrap(true);
+        navList->setTextElideMode(Qt::ElideNone);
+        navList->setResizeMode(QListView::Adjust);
+        navList->setMinimumHeight(fontMetrics().height() * 6);
         sideLayout->addWidget(navList, 1);
 
         // Theme + Language selectors
-        auto *prefBox = new QFrame;
-        prefBox->setObjectName("statCard");
+        auto *prefBox = pt::makeCard();
         auto *prefGrid = new QGridLayout(prefBox);
         prefGrid->setContentsMargins(8, 8, 8, 8);
         prefGrid->setHorizontalSpacing(6);
         prefGrid->setVerticalSpacing(6);
 
         auto *themeLbl = new QLabel(pt::tr("Тема", "Theme"));
-        themeLbl->setObjectName("mutedText");
+        themeLbl->setProperty("ptMuted", true);
         auto *themeCombo = new QComboBox;
+        themeLbl->setBuddy(themeCombo);
+        themeCombo->setAccessibleName(themeLbl->text());
+        themeCombo->setProperty("focusKey", "theme");
         themeCombo->addItem(QIcon::fromTheme("preferences-desktop-theme"), pt::tr("Авто", "Auto"), "auto");
         themeCombo->addItem(QIcon::fromTheme("weather-clear"), pt::tr("Світла", "Light"), "light");
         themeCombo->addItem(QIcon::fromTheme("weather-clear-night"), pt::tr("Темна", "Dark"), "dark");
@@ -1261,13 +1686,16 @@ class Panel : public QWidget {
             report(pt::tr("Тему змінено: ", "Theme updated: ") + themeCombo->currentText());
         });
 
-        auto *langLbl = new QLabel(pt::tr("Мова", "Lang"));
-        langLbl->setObjectName("mutedText");
+        auto *langLbl = new QLabel(pt::tr("Мова", "Language"));
+        langLbl->setProperty("ptMuted", true);
         auto *langCombo = new QComboBox;
-        langCombo->addItem(QStringLiteral("🌐 ") + pt::tr("Авто", "Auto"), "auto");
+        langLbl->setBuddy(langCombo);
+        langCombo->setAccessibleName(langLbl->text());
+        langCombo->setProperty("focusKey", "language");
+        langCombo->addItem(pt::tr("Авто", "Auto"), "auto");
+        const auto languageFont = langCombo->fontMetrics();
         for (const auto &l : pt::supportedLanguages()) {
-            langCombo->addItem(QString::fromUtf8(l.flag) + QLatin1Char(' ') + QString::fromUtf8(l.nativeName),
-                               QString::fromLatin1(l.code));
+            langCombo->addItem(pt::languageDisplayName(l, languageFont), QString::fromLatin1(l.code));
         }
         langCombo->setMaxVisibleItems(14);
         langCombo->setCurrentIndex(qMax(0, langCombo->findData(pt::langSetting())));
@@ -1276,23 +1704,31 @@ class Panel : public QWidget {
             settings.setValue("ui/lang", lang);
             settings.sync();
             pt::reloadLocale();
-            const int cur = lastNonSearchRow;
-            QTimer::singleShot(0, this, [this, cur] { rebuildUi(cur); });
+            QTimer::singleShot(0, uiRoot, [this] { rebuildUi(); });
         });
 
         prefGrid->addWidget(themeLbl, 0, 0);
-        prefGrid->addWidget(themeCombo, 0, 1);
-        prefGrid->addWidget(langLbl, 1, 0);
-        prefGrid->addWidget(langCombo, 1, 1);
-        prefGrid->setColumnStretch(1, 1);
+        prefGrid->addWidget(themeCombo, 1, 0);
+        prefGrid->addWidget(langLbl, 2, 0);
+        prefGrid->addWidget(langCombo, 3, 0);
+        const QString language = pt::resolvedLang();
+        if (!pt::localeAvailable(language)) {
+            auto *warning = wrapLabel(pt::tr("Переклад «%1» відсутній або пошкоджений. Використовується англійська.",
+                                             "The “%1” translation is missing or invalid. Using English.").arg(language));
+            startupWarnings.append(warning->text());
+            warning->setTextFormat(Qt::PlainText);
+            langCombo->setAccessibleDescription(warning->text());
+            prefGrid->addWidget(warning, 4, 0);
+        }
         sideLayout->addWidget(prefBox);
 
-        sidebarSummary = new QLabel;
-        sidebarSummary->setObjectName("mutedText");
+        sidebarSummary = wrapLabel({}, "mutedText");
         sidebarSummary->setAlignment(Qt::AlignCenter);
         sideLayout->addWidget(sidebarSummary);
 
-        body->addWidget(sidebar);
+        sidebarScroll = new FitScrollArea;
+        sidebarScroll->setWidget(sidebar);
+        body->addWidget(sidebarScroll);
 
         // Right content stack
         stack = new QStackedWidget;
@@ -1302,14 +1738,14 @@ class Panel : public QWidget {
         menu->addSeparator();
 
         // Page 0: Overview
-        overviewContainer = new QWidget;
+        auto *overviewContainer = new QWidget;
         overviewLayout = new QVBoxLayout(overviewContainer);
         overviewLayout->setContentsMargins(24, 20, 24, 20);
         overviewLayout->setSpacing(14);
         auto *overviewScroll = new FitScrollArea;
         overviewScroll->setWidget(overviewContainer);
 
-        auto addNav = [&](const QString &name, const QString &iconName, QWidget *widget) {
+        auto addNav = [&](const QString &name, const QString &iconName, FitScrollArea *widget) {
             navList->addItem(new QListWidgetItem(QIcon::fromTheme(iconName), name));
             stack->addWidget(widget);
         };
@@ -1317,19 +1753,19 @@ class Panel : public QWidget {
         addNav(pt::tr("Огляд", "Overview"), "go-home", overviewScroll);
         addNav(pt::tr("Екран і OCR", "Screen & OCR"), "video-display",
                buildCategoryPage(
-                   1, pt::tr("Екран і розпізнавання тексту", "Screen Capture & OCR"),
+                   pt::tr("Екран і розпізнавання тексту", "Screen Capture & OCR"),
                    pt::tr("Швидке зчитування тексту з будь-якої ділянки екрана та закріплення статичних чи живих фрагментів поверх усіх вікон.",
                           "Extract text from any screen region and pin static or live window crops floating above everything."),
                    {}, captureTools));
         addNav(pt::tr("Робочий стіл", "Desktop"), "user-desktop",
                buildCategoryPage(
-                   2, pt::tr("Інструменти робочого столу", "Desktop Utilities"),
+                   pt::tr("Інструменти робочого столу", "Desktop Utilities"),
                    pt::tr("Кишеня для перетягування файлів, розумний буфер обміну, Quick Look, пошук у KRunner та розширення Dolphin/Gwenview.",
                           "Universal Drag Shelf, smart clipboard history, Quick Look preview, KRunner content search, and Dolphin/Gwenview hooks."),
                    {}, desktopTools));
         addNav(pt::tr("Контекстне меню", "Context Menu"), "document-properties",
                buildCategoryPage(
-                   3, pt::tr("Контекстне меню Dolphin (ПКМ)", "Dolphin Right-Click Actions"),
+                   pt::tr("Контекстне меню Dolphin (ПКМ)", "Dolphin Right-Click Actions"),
                    pt::tr("Інструменти для зображень, відео, книг EPUB, архівів та будь-яких файлів.",
                           "Smart right-click tools for images, video, EPUB books, nested archives, and any file."),
                    pt::tr("Увімкнені модулі автоматично додаються у праву кнопку миші в Dolphin. Вимкнення тумблера миттєво приховує відповідне підменю без видалення інструмента.",
@@ -1337,39 +1773,52 @@ class Panel : public QWidget {
                    fileTools));
         addNav(pt::tr("Профілі вікон", "Window Layouts"), "preferences-desktop-virtual",
                buildCategoryPage(
-                   4, pt::tr("Просторові профілі вікон KWin", "Spatial KWin Window Layouts"),
+                   pt::tr("Просторові профілі вікон KWin", "Spatial KWin Window Layouts"),
                    pt::tr("Перемикайтеся між готовими робочими розкладками однією комбінацією або зберігайте власні профілі.",
                           "Switch between named desktop workspaces with a shortcut or save custom multi-window layouts."),
                    pt::tr("Якщо потрібні програми ще не запущені, менеджер профілів відкриє їх автоматично та масштабує координати під поточний екран.",
                           "Missing apps launch automatically and coordinates scale cleanly to your active monitor resolution."),
                    layoutTools));
 
-        // Page 5: System Patches & Plasma 6 Tweaks
-        patchesContainer = new QWidget;
-        patchesLayout = new QVBoxLayout(patchesContainer);
-        patchesLayout->setContentsMargins(24, 20, 24, 20);
+        // The status and retry button remain usable even when the controls are disabled.
+        auto *patchContent = new QWidget;
+        auto *patchOuter = new QVBoxLayout(patchContent);
+        patchOuter->setContentsMargins(24, 20, 24, 20);
+        patchStatus = wrapLabel({});
+        patchStatus->setTextFormat(Qt::PlainText);
+        patchStatus->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+        patchStatus->setProperty("focusKey", "patchStatus");
+        patchOuter->addWidget(patchStatus);
+        patchRetry = new QPushButton(QIcon::fromTheme("view-refresh"), pt::tr("Перевірити ще раз", "Retry status check"));
+        patchRetry->setProperty("focusKey", "patchRetry");
+        connect(patchRetry, &QPushButton::clicked, this, [this] {
+            syncPrimaryGuard();
+            startPatchJob();
+        });
+        patchOuter->addWidget(patchRetry);
+        patchControls = new QWidget;
+        patchesLayout = new QVBoxLayout(patchControls);
+        patchesLayout->setContentsMargins(0, 0, 0, 0);
         patchesLayout->setSpacing(12);
-        auto *patchesScroll = new FitScrollArea;
-        patchesScroll->setWidget(patchesContainer);
-        addNav(pt::tr("Патчі й твіки", "Patches & Tweaks"), "configure", patchesScroll);
+        patchOuter->addWidget(patchControls, 1);
+        patchesPage = new FitScrollArea;
+        patchesPage->setWidget(patchContent);
+        addNav(pt::tr("Патчі й твіки", "Patches & Tweaks"), "configure", patchesPage);
 
         // Search results page
         auto *searchContent = new QWidget;
         auto *searchOuter = new QVBoxLayout(searchContent);
         searchOuter->setContentsMargins(24, 20, 24, 20);
         searchOuter->setSpacing(12);
-        searchHeading = new QLabel;
-        auto shf = searchHeading->font();
-        shf.setPointSize(15);
-        shf.setBold(true);
-        searchHeading->setFont(shf);
+        searchHeading = wrapLabel({});
+        searchHeading->setTextFormat(Qt::PlainText);
+        searchHeading->setProperty("ptTitle", true);
         searchOuter->addWidget(searchHeading);
         searchResults = new QVBoxLayout;
         searchResults->setSpacing(10);
         searchOuter->addLayout(searchResults, 1);
-        auto *searchScroll = new FitScrollArea;
-        searchScroll->setWidget(searchContent);
-        searchPage = searchScroll;
+        searchPage = new FitScrollArea;
+        searchPage->setWidget(searchContent);
         stack->addWidget(searchPage);
 
         connect(navList, &QListWidget::currentRowChanged, this, [this](int row) {
@@ -1378,28 +1827,51 @@ class Panel : public QWidget {
             if (!searchBox->text().isEmpty()) searchBox->clear();
             stack->setCurrentIndex(row);
         });
-        connect(searchBox, &QLineEdit::textChanged, this, &Panel::filterModules);
+        const auto activateCategory = [this](QListWidgetItem *item) { selectPage(navList->row(item)); };
+        connect(navList, &QListWidget::itemClicked, this, activateCategory);
+        connect(navList, &QListWidget::itemActivated, this, activateCategory);
+        connect(showNavigation, &QToolButton::toggled, this, [this](bool open) {
+            updateNavigation();
+            if (open) navList->setFocus();
+        });
+        connect(searchBox, &QLineEdit::returnPressed, this, [this] {
+            if (firstSearchResult) firstSearchResult->click();
+        });
+        connect(searchBox, &QLineEdit::textChanged, this, [this](const QString &query) {
+            if (searchBox->hasFocus()) showNavigation->setChecked(false);
+            filterModules(query);
+            searchPage->restorePosition({});
+        });
 
         // Bottom status bar
         auto *statusBar = new QFrame;
         statusBar->setObjectName("statusBar");
-        auto *sLayout = new QHBoxLayout(statusBar);
+        auto *sLayout = new AdaptiveRow(20);
+        statusBar->setLayout(sLayout);
         sLayout->setContentsMargins(16, 8, 16, 8);
         sLayout->setSpacing(8);
+        auto *messageRow = new QHBoxLayout;
+        sLayout->addLayout(messageRow, 1);
         statusIcon = new QLabel;
-        statusIcon->setPixmap(QIcon::fromTheme("dialog-information").pixmap(16, 16));
-        sLayout->addWidget(statusIcon);
-        statusText = new QLabel(pt::tr("Готово · усі модулі керуються з цієї панелі або системного трею.",
-                                       "Ready · manage modules from this panel or the system tray."));
-        statusText->setWordWrap(true);
+        messageRow->addWidget(statusIcon);
+        updateStatusIcon(false);
+        statusText = wrapLabel(pt::tr("Ctrl+F — пошук інструментів, патчів і комбінацій клавіш",
+                                      "Ctrl+F to find a tool, patch or shortcut"));
         statusText->setTextFormat(Qt::PlainText);
-        sLayout->addWidget(statusText, 1);
-        auto *hideBtn = new QPushButton(QIcon::fromTheme("window-minimize"),
-                                        pt::tr("Згорнути в трей", "Hide to Tray"));
-        hideBtn->setFlat(true);
-        hideBtn->setCursor(Qt::PointingHandCursor);
-        connect(hideBtn, &QPushButton::clicked, this, &QWidget::hide);
-        sLayout->addWidget(hideBtn);
+        messageRow->addWidget(statusText, 1);
+        patchProgress = new QProgressBar;
+        patchProgress->setRange(0, 0);
+        patchProgress->setTextVisible(false);
+        patchProgress->setMaximumWidth(fontMetrics().height() * 4);
+        messageRow->addWidget(patchProgress);
+        auto *hideButton = new QPushButton(QIcon::fromTheme("window-minimize"), pt::tr("Згорнути в трей", "Hide to Tray"));
+        hideButton->setAccessibleName(hideButton->text());
+        hideButton->setToolTip(hideButton->text());
+        hideButton->setProperty("focusKey", "hide");
+        hideButton->setFlat(true);
+        hideButton->setCursor(Qt::PointingHandCursor);
+        connect(hideButton, &QPushButton::clicked, this, &QWidget::hide);
+        sLayout->addWidget(hideButton, 0, Qt::AlignRight);
         root->addWidget(statusBar);
 
         if (menu) {
@@ -1414,46 +1886,71 @@ class Panel : public QWidget {
         initialBootDone = true;
         ready = true;
         navList->setCurrentRow(qBound(0, restorePage, navList->count() - 1));
-        refreshSummary();
-        refreshPatchesPage();
+        renderPatches();
         refreshOverview();
+        updateNavigation();
+        if (!query.isEmpty()) {
+            const QSignalBlocker blocker(searchBox);
+            searchBox->setText(query);
+            filterModules(query);
+            if (selection >= 0) {
+                const int anchor = cursor == selection ? selectionEnd : selection;
+                searchBox->setSelection(anchor, cursor - anchor);
+            } else {
+                searchBox->setCursorPosition(cursor);
+            }
+        }
+        if (!startupWarnings.isEmpty()) {
+            report(startupWarnings.first(), true);
+            if (startupWarnings.size() > 1) {
+                const auto all = startupWarnings.join('\n');
+                statusText->setToolTip(all.toHtmlEscaped().replace('\n', "<br>"));
+                statusText->setAccessibleDescription(all);
+            }
+            startupWarnings.clear();
+        }
+        if (!positions.isEmpty()) {
+            QTimer::singleShot(0, uiRoot, [this, focused, sidebarPosition, navPosition, positions] {
+                restoreFocus(uiRoot, focused);
+                sidebarScroll->restorePosition(sidebarPosition);
+                navList->verticalScrollBar()->setValue(navPosition);
+                for (int i = 0; i < stack->count(); ++i)
+                    static_cast<FitScrollArea *>(stack->widget(i))->restorePosition(positions.at(i));
+            });
+        }
+        startPatchJob();
     }
 
 protected:
+    void resizeEvent(QResizeEvent *event) override {
+        QWidget::resizeEvent(event);
+        if (ready) updateNavigation();
+    }
+
     bool event(QEvent *e) override {
         if (e->type() == QEvent::ApplicationPaletteChange && pt::themeSetting() == QLatin1String("auto")) {
             setStyleSheet(appStyleSheet(qApp->palette()));
+        } else if (e->type() == QEvent::ApplicationFontChange && ready) {
+            setStyleSheet(appStyleSheet(palette()));
+            updateNavigation();
         }
         return QWidget::event(e);
     }
 
 public:
     void syncPrimaryGuard() {
-        QProcess p;
-        p.start("kreadconfig6", {"--file", "kwinrc", "--group", "Wayland", "--key", "EnablePrimarySelection", "--default", "true"});
-        p.waitForFinished(2000);
-        const bool disabled = QString::fromUtf8(p.readAllStandardOutput()).trimmed().compare("false", Qt::CaseInsensitive) == 0;
-        if (disabled) {
-            if (primaryGuard.state() == QProcess::NotRunning && !QStandardPaths::findExecutable("wl-paste").isEmpty()) {
-                QProcess::execute("wl-copy", {"--primary", "--clear"});
-                primaryGuard.setStandardOutputFile(QProcess::nullDevice());
-                primaryGuard.setStandardErrorFile(QProcess::nullDevice());
-                primaryGuard.start("wl-paste", {"--primary", "--watch", "sh", "-c",
-                                                "if [ \"$(head -c 1 | wc -c)\" -gt 0 ]; then wl-copy --primary --clear; fi"});
-            }
-        } else {
-            if (primaryGuard.state() != QProcess::NotRunning) {
-                primaryGuard.terminate();
-                if (!primaryGuard.waitForFinished(800)) {
-                    primaryGuard.kill();
-                    primaryGuard.waitForFinished(500);
-                }
-            }
+        if (guardQuery.state() != QProcess::NotRunning) {
+            guardQueryPending = true;
+            return;
         }
+        guardTimeout.start(2000);
+        guardQuery.start("kreadconfig6", {"--file", "kwinrc", "--group", "Wayland",
+                                         "--key", "EnablePrimarySelection", "--default", "true"});
     }
 
     Panel() {
         setObjectName("mainWindow");
+        setProperty("ptRoot", true);
         setWindowTitle("KDE PowerToys");
         applyCurrentTheme();
 
@@ -1470,27 +1967,41 @@ public:
             present(tray->providedToken());
         });
 
-        rebuildUi(0);
-        syncPrimaryGuard();
-
-        setMinimumSize(720, 520);
+        connectPrimaryGuard();
+        connectPatchJobs();
         resize(QSize(1020, 740).boundedTo(safeAvailableSize() * 0.92));
+        rebuildUi();
+        syncPrimaryGuard();
+        connect(KGlobalAccel::self(), &KGlobalAccel::globalShortcutChanged, this, [this](QAction *action) {
+            for (const auto &entry : std::as_const(entries)) {
+                if (entry.action != action || !entry.shortcut) continue;
+                if (entry.shortcut->keySequence() != activeShortcut(entry)) {
+                    syncShortcut(entry);
+                    refreshLaunchers();
+                }
+                break;
+            }
+        }, Qt::QueuedConnection);
+        new QShortcut(QKeySequence::Find, this, [this] {
+            showNavigation->setChecked(false);
+            searchBox->setFocus();
+            searchBox->selectAll();
+        });
 
         connect(qApp, &QApplication::aboutToQuit, this, [this] {
             background("paste", false);
             background("shelf", false);
-            if (primaryGuard.state() != QProcess::NotRunning) {
-                primaryGuard.terminate();
-                if (!primaryGuard.waitForFinished(800)) {
-                    primaryGuard.kill();
-                    primaryGuard.waitForFinished(500);
-                }
-            }
+            guardWanted = false;
+            primaryGuard.terminate();
         });
 
+        languageTimeout.setSingleShot(true);
+        connect(&languageTimeout, &QTimer::timeout, &process, &QProcess::kill);
         connect(&process, &QProcess::finished, this, &Panel::finish);
         connect(&process, &QProcess::errorOccurred, this, [this](auto error) {
             if (error == QProcess::FailedToStart) {
+                languageTimeout.stop();
+                ocrInput.clear();
                 if (capturing && reopen) show();
                 capturing = false;
                 report(pt::tr("Не вдалося запустити ", "Failed to launch ") + process.program(), true);
@@ -1498,11 +2009,15 @@ public:
         });
     }
 
+    ~Panel() override {
+        // QProcess destruction can emit finished after sibling members are gone.
+        for (auto *worker : {&patchProcess, &guardQuery, &primaryGuard, &process})
+            worker->disconnect(this);
+    }
+
     void present(const QString &xdgToken = {}) {
-        if (isVisible() && !isActiveWindow()) hide();
-        setWindowState((windowState() & ~Qt::WindowMinimized) | Qt::WindowActive);
-        if (isMinimized()) showNormal();
-        else show();
+        if (isMinimized()) setWindowState(windowState() & ~Qt::WindowMinimized);
+        show();
         winId();
         if (auto *wh = windowHandle()) {
             if (!xdgToken.isEmpty()) {
@@ -1514,10 +2029,7 @@ public:
         }
         raise();
         activateWindow();
-        QTimer::singleShot(0, this, [this] {
-            refreshPatchesPage();
-            refreshOverview();
-        });
+        startPatchJob();
     }
 
     void run(const QStringList &args, const QString &cwd = {}) {
@@ -1536,7 +2048,7 @@ public:
         }
         if (args.size() == 3 && args[1] == "--page") {
             const int idx = args[2].toInt();
-            if (navList && idx >= 0 && idx < navList->count()) navList->setCurrentRow(idx);
+            if (idx >= 0 && idx < navList->count()) selectPage(idx);
             present();
             return;
         }

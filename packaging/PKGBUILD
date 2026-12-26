@@ -1,16 +1,34 @@
 pkgname=kde-powertoys
-pkgver=0.3.2
+pkgver=0.4.0
 pkgrel=1
 pkgdesc='Pure C++20 / Qt6 / KDE Frameworks 6 PowerToys suite and Plasma 6 Wayland system patches'
 arch=('x86_64')
 url='https://github.com/smyhlin/KDE-PowerToys'
 license=('MIT')
 depends=(
-  'qt6-base'
+  'bash'
+  'coreutils'
+  'diffutils'
+  'util-linux'
+  'systemd'
+  'dbus'
+  'dconf'
+  'glib2'
+  'gsettings-desktop-schemas'
+  'qt6-base'  # Includes the QSQLITE driver and depends on SQLite with FTS5.
   'qt6-tools'
-  'layer-shell-qt'
+  'qt6-svg'
+  'qt6-imageformats'
+  'qt6-webengine'  # Qt PDF Widgets
+  'qt6-multimedia'
+  'qt6-declarative'
+  'qt6-quick3d'
+  'assimp'  # Quick 3D model importer
+  'layer-shell-qt>=6.6'
   'kglobalaccel'
   'kdbusaddons'
+  'kconfig'
+  'kservice'
   'kstatusnotifieritem'
   'kwindowsystem'
   'karchive'
@@ -19,24 +37,23 @@ depends=(
   'syntax-highlighting'
   'gstreamer'
   'gst-plugins-base'
-  'gst-plugins-good'
   'gst-plugin-pipewire'
   'wl-clipboard'
   'libnotify'
   'spectacle'
   'tesseract'
+  'tesseract-data-eng'
   'ffmpeg'
   'libarchive'
   'qrencode'
 )
 optdepends=(
-  'tesseract-data-eng: English OCR language pack'
   'tesseract-data-ukr: Ukrainian OCR language pack'
-  'poppler: Quick Look PDF preview fallback (pdftoppm)'
-  'qt6-multimedia: Quick Look video preview'
-  'qt6-quick3d: Quick Look 3D model preview'
+  'tesseract-data-rus: Russian OCR language pack'
+  'poppler: Shelf PDF thumbnails (pdftoppm)'
   'kimageformats: Quick Look PSD / AVIF / HEIF / KRA support'
-  'ark: Ark Universal Drag & Drop hook and nested archive editing'
+  'ark: Ark Universal Drag & Drop hook, recommended patches and nested archive editing'
+  'baloo: refresh indexing after applying recommended Baloo exclusions'
   'dolphin: Dolphin smart right-click menus and opt-in hooks'
   'gwenview: Gwenview OCR hook'
   'telegram-desktop: Telegram document sending actions'
@@ -47,15 +64,34 @@ makedepends=('cmake' 'ninja' 'gcc' 'pkgconf')
 options=('!debug')
 install='kde-powertoys.install'
 
+# Run makepkg -Csi in the checkout's packaging/ directory. Release builds
+# instead provide the pinned tag's tree in src/ and use makepkg --noextract.
+_project_dir() {
+  if [[ -f "$startdir/../CMakeLists.txt" ]]; then
+    printf '%s\n' "$startdir/.."
+  else
+    printf '%s\n' "$srcdir/KDE-PowerToys"
+  fi
+}
+
 build() {
-  cmake -S "${srcdir}/KDE-PowerToys" -B "${srcdir}/build" -G Ninja \
+  cmake -S "$(_project_dir)" -B "${srcdir}/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DCMAKE_INSTALL_PREFIX=/usr \
-    -DLOCAL_AUTODEPLOY=OFF
+    -DPOWERTOYS_PREBUILT=OFF -DLOCAL_AUTODEPLOY=OFF
   cmake --build "${srcdir}/build"
 }
 
+check() {
+  cmake -S "$(_project_dir)/rename/tests" -B "$srcdir/rename-tests" -G Ninja
+  cmake --build "$srcdir/rename-tests"
+  ctest --test-dir "$srcdir/rename-tests" --output-on-failure --no-tests=error
+}
+
 package() {
+  local project
+  project=$(_project_dir)
   DESTDIR="${pkgdir}" cmake --install "${srcdir}/build"
-  install -Dm644 "${srcdir}/KDE-PowerToys/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm755 "$project/deploy.sh" "${pkgdir}/usr/bin/kde-powertoys-user"
+  install -Dm644 "$project/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

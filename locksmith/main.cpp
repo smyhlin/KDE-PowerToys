@@ -6,11 +6,46 @@
 #include <cstring>
 #include <dirent.h>
 #include <pwd.h>
+#include <poll.h>
+#include <sys/syscall.h>
 #include <signal.h>
 #include <unistd.h>
+#include <utility>
 #include "../ui_kit.h"
 
 namespace {
+
+// Acquire the pidfd before inspecting /proc and keep it across refreshes and
+// confirmation dialogs. A recycled numeric PID can never retarget this handle.
+class ProcessHandle final {
+    Q_DISABLE_COPY(ProcessHandle)
+    int fd_ = -1;
+public:
+    explicit ProcessHandle(pid_t pid) {
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
+        fd_ = int(::syscall(SYS_pidfd_open, pid, 0u));
+#else
+        Q_UNUSED(pid);
+#endif
+    }
+    ProcessHandle(ProcessHandle &&other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
+    ~ProcessHandle() { if (fd_ >= 0) ::close(fd_); }
+
+    bool valid() const { return fd_ >= 0; }
+    bool running() const {
+        pollfd pfd{fd_, POLLIN, 0};
+        return valid() && ::poll(&pfd, 1, 0) == 0;
+    }
+    int send(int sig) const {
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_send_signal)
+        if (::syscall(SYS_pidfd_send_signal, fd_, sig, nullptr, 0u) == 0) return 0;
+        return errno;
+#else
+        Q_UNUSED(sig);
+        return ENOSYS;
+#endif
+    }
+};
 
 struct LockEntry {
     pid_t pid = 0;
@@ -22,7 +57,31 @@ struct LockEntry {
     QString cwd;
     QString exe;
     QString vram;
+    QSharedPointer<ProcessHandle> process;
 };
+
+struct LockScan {
+    QList<LockEntry> hits;
+    bool incomplete = false;
+    bool readOnlyHits = false;
+};
+
+QString incompleteWarning() {
+    return pt::tr("Сканування неповне: частина /proc недоступна. Через обмеження доступу деякі блокування можуть не відображатися.",
+                  "Incomplete scan: parts of /proc are inaccessible. Permission restrictions may hide locks.");
+}
+
+void noteProcError(bool &incomplete, int error) {
+    // Processes and their descriptors routinely disappear during enumeration.
+    if (error != ENOENT && error != ESRCH) incomplete = true;
+}
+
+dirent *nextEntry(DIR *dir, bool &incomplete) {
+    errno = 0;
+    auto *entry = ::readdir(dir);
+    if (!entry && errno) noteProcError(incomplete, errno);
+    return entry;
+}
 
 QString readSmallFile(const QString &p) {
     QFile f(p);
@@ -30,10 +89,14 @@ QString readSmallFile(const QString &p) {
     return QString::fromUtf8(f.readAll());
 }
 
-QString readLinkPath(const QByteArray &p) {
+QString readLinkPath(const QByteArray &p, bool &incomplete) {
     char buf[4096];
     const ssize_t len = ::readlink(p.constData(), buf, sizeof(buf) - 1);
-    if (len <= 0) return {};
+    if (len < 0) {
+        noteProcError(incomplete, errno);
+        return {};
+    }
+    if (len == sizeof(buf) - 1) incomplete = true;
     buf[len] = '\0';
     QString out = QString::fromUtf8(buf, int(len));
     if (out.endsWith(" (deleted)")) out.chop(10);
@@ -75,7 +138,13 @@ bool isCriticalSessionProcess(pid_t pid, const QString &comm) {
         "kde-powertoys", "xdg-desktop-portal", "xdg-desktop-portal-kde",
         "startplasma-wayland", "ksmserver", "kded6"
     };
-    return critical.contains(comm);
+    // Linux truncates /proc/<pid>/comm to 15 bytes on older kernels.
+    if (critical.contains(comm)) return true;
+    if (comm.size() == 15) {
+        for (const auto &name : critical)
+            if (name.startsWith(comm)) return true;
+    }
+    return false;
 }
 
 QHash<pid_t, QString> queryNvidiaVram() {
@@ -85,6 +154,7 @@ QHash<pid_t, QString> queryNvidiaVram() {
     for (const QString &queryArg : {
              QStringLiteral("--query-compute-apps=pid,used_memory"),
              QStringLiteral("--query-graphics-apps=pid,used_memory")}) {
+        if (QThread::currentThread()->isInterruptionRequested()) break;
         QProcess p;
         p.start("nvidia-smi", {queryArg, "--format=csv,noheader,nounits"});
         if (p.waitForFinished(1500) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0) {
@@ -124,8 +194,10 @@ bool isGpuDevice(const QString &p) {
            p.startsWith("/dev/dri/card") || p == "/dev/kfd";
 }
 
-QList<LockEntry> scanLocks(const QStringList &rawTargets, bool gpuMode) {
-    QList<LockEntry> results;
+LockScan scanLocks(const QStringList &rawTargets, bool gpuMode) {
+    LockScan scan;
+    auto &results = scan.hits;
+    auto &incomplete = scan.incomplete;
     QStringList targets;
     QList<bool> isDirs;
     if (!gpuMode) {
@@ -137,49 +209,71 @@ QList<LockEntry> scanLocks(const QStringList &rawTargets, bool gpuMode) {
             targets << canon;
             isDirs << fi.isDir();
         }
-        if (targets.isEmpty()) return results;
+        if (targets.isEmpty()) return scan;
     }
 
     const QHash<pid_t, QString> vramMap = gpuMode ? queryNvidiaVram() : QHash<pid_t, QString>{};
     const pid_t selfPid = ::getpid();
     DIR *procDir = ::opendir("/proc");
-    if (!procDir) return results;
+    if (!procDir) {
+        incomplete = true;
+        return scan;
+    }
+    // hidepid can suppress entire directory entries without an access error.
+    for (const auto &line : readSmallFile("/proc/self/mounts").split('\n')) {
+        const auto fields = line.split(' ');
+        if (fields.size() < 4 || fields[1] != "/proc" || fields[2] != "proc") continue;
+        for (const auto &option : fields[3].split(',')) {
+            if (option.startsWith("hidepid=") && option != "hidepid=0" && option != "hidepid=off")
+                incomplete = true;
+        }
+    }
 
-    while (auto *ent = ::readdir(procDir)) {
+    while (auto *ent = nextEntry(procDir, incomplete)) {
+        if (QThread::currentThread()->isInterruptionRequested()) break;
         const char *name = ent->d_name;
         if (name[0] < '0' || name[0] > '9') continue;
         bool ok = false;
         const pid_t pid = QString::fromLatin1(name).toInt(&ok);
         if (!ok || pid <= 0 || pid == selfPid) continue;
 
+        ProcessHandle candidate(pid);
+        QSharedPointer<ProcessHandle> process;
+        const auto firstHit = results.size();
         QSet<QString> dedupPerPid;
         QString comm, user, cmd, cwd, exe;
+        if (!gpuMode) {
+            cwd = readLinkPath(QString("/proc/%1/cwd").arg(pid).toUtf8(), incomplete);
+            exe = readLinkPath(QString("/proc/%1/exe").arg(pid).toUtf8(), incomplete);
+        }
         auto addHit = [&](const QString &kind, const QString &matchedPath) {
             const QString key = kind + "|" + matchedPath;
             if (dedupPerPid.contains(key)) return;
             dedupPerPid.insert(key);
-            if (comm.isEmpty()) {
+            if (results.size() == firstHit) {
+                process = QSharedPointer<ProcessHandle>::create(std::move(candidate));
                 comm = readSmallFile(QString("/proc/%1/comm").arg(pid)).trimmed();
                 user = readProcUser(pid);
                 cmd = readProcCmdline(pid);
-                cwd = readLinkPath(QString("/proc/%1/cwd").arg(pid).toUtf8());
-                exe = readLinkPath(QString("/proc/%1/exe").arg(pid).toUtf8());
+                if (gpuMode) {
+                    cwd = readLinkPath(QString("/proc/%1/cwd").arg(pid).toUtf8(), incomplete);
+                    exe = readLinkPath(QString("/proc/%1/exe").arg(pid).toUtf8(), incomplete);
+                }
             }
-            results.append({pid, comm, user, kind, matchedPath, cmd, cwd, exe, vramMap.value(pid)});
+            results.append({pid, comm, user, kind, matchedPath, cmd, cwd, exe, vramMap.value(pid), process});
         };
 
         if (!gpuMode) {
-            const QString procCwd = readLinkPath(QString("/proc/%1/cwd").arg(pid).toUtf8());
-            if (pathMatches(procCwd, targets, isDirs)) addHit("CWD", procCwd);
-            const QString procExe = readLinkPath(QString("/proc/%1/exe").arg(pid).toUtf8());
-            if (pathMatches(procExe, targets, isDirs)) addHit("EXE", procExe);
+            if (pathMatches(cwd, targets, isDirs)) addHit("CWD", cwd);
+            if (pathMatches(exe, targets, isDirs)) addHit("EXE", exe);
         }
 
         const QByteArray fdDirPath = QString("/proc/%1/fd").arg(pid).toUtf8();
         if (DIR *fdDir = ::opendir(fdDirPath.constData())) {
-            while (auto *fdEnt = ::readdir(fdDir)) {
+            while (auto *fdEnt = nextEntry(fdDir, incomplete)) {
+                if (QThread::currentThread()->isInterruptionRequested()) break;
                 if (fdEnt->d_name[0] == '.') continue;
-                const QString lp = readLinkPath(fdDirPath + "/" + fdEnt->d_name);
+                const QString lp = readLinkPath(fdDirPath + "/" + fdEnt->d_name, incomplete);
                 if (gpuMode) {
                     if (isGpuDevice(lp)) addHit("GPU", lp);
                 } else {
@@ -187,6 +281,8 @@ QList<LockEntry> scanLocks(const QStringList &rawTargets, bool gpuMode) {
                 }
             }
             ::closedir(fdDir);
+        } else {
+            noteProcError(incomplete, errno);
         }
 
         if (!gpuMode) {
@@ -194,7 +290,9 @@ QList<LockEntry> scanLocks(const QStringList &rawTargets, bool gpuMode) {
             QFile maps(QString("/proc/%1/maps").arg(pid));
             if (maps.open(QIODevice::ReadOnly)) {
                 const QByteArray raw = maps.readAll();
+                if (maps.error() != QFileDevice::NoError) incomplete = true;
                 for (const QByteArray &rawLine : raw.split('\n')) {
+                    if (QThread::currentThread()->isInterruptionRequested()) break;
                     const QByteArray line = rawLine.trimmed();
                     const int slash = line.indexOf('/');
                     if (slash < 0) continue;
@@ -202,6 +300,16 @@ QList<LockEntry> scanLocks(const QStringList &rawTargets, bool gpuMode) {
                     if (mp.endsWith(" (deleted)")) mp.chop(10);
                     if (pathMatches(mp, targets, isDirs)) addHit("MAP", mp);
                 }
+            } else if (maps.error() == QFileDevice::PermissionsError || QFileInfo::exists(QString("/proc/%1").arg(pid))) {
+                incomplete = true;
+            }
+        }
+        if (results.size() != firstHit) {
+            if (process->valid() && !process->running()) {
+                // The PID may now belong to a different process than the one inspected.
+                results.resize(firstHit);
+            } else if (!process->valid() || comm.isEmpty()) {
+                scan.readOnlyHits = true;
             }
         }
     }
@@ -211,23 +319,29 @@ QList<LockEntry> scanLocks(const QStringList &rawTargets, bool gpuMode) {
         if (a.pid != b.pid) return a.pid < b.pid;
         return a.path < b.path;
     });
-    return results;
+    return scan;
 }
 
-void copyClipboardPersistent(const QString &text) {
-    if (auto *cb = QApplication::clipboard()) cb->setText(text);
-    if (!QStandardPaths::findExecutable("wl-copy").isEmpty()) {
-        QProcess p;
-        p.setStandardOutputFile(QProcess::nullDevice());
-        p.setStandardErrorFile(QProcess::nullDevice());
-        p.start("wl-copy", {});
-        if (p.waitForStarted(600)) {
-            p.write(text.toUtf8());
-            p.waitForBytesWritten(600);
-            p.closeWriteChannel();
-            p.waitForFinished(800);
-        }
-    }
+class ScanWorker final : public QThread {
+public:
+    QStringList targets;
+    bool gpu = false;
+    LockScan result;
+    void run() override { result = scanLocks(targets, gpu); }
+};
+
+int signalProcess(const LockEntry &hit, int sig) {
+    if (!hit.process->valid() || hit.comm.isEmpty()) return ENOTSUP;
+    if (!hit.process->running() || readSmallFile(QString("/proc/%1/comm").arg(hit.pid)).trimmed() != hit.comm)
+        return ESRCH;
+    return hit.process->send(sig);
+}
+
+void copyPid(const QString &pid) {
+    QApplication::clipboard()->setText(pid);
+    // Keep the selection available after closing without waiting on Wayland.
+    if (QGuiApplication::platformName().startsWith("wayland") && !QStandardPaths::findExecutable("wl-copy").isEmpty())
+        QProcess::startDetached("wl-copy", {pid});
 }
 
 enum class ScanMode { Path, Gpu, Mounts };
@@ -245,15 +359,15 @@ public:
         root->setContentsMargins(16, 14, 16, 12);
         root->setSpacing(10);
 
-        auto *autoCb = new QCheckBox(pt::tr("Автооновлення (2с)", "Auto-refresh (2s)"));
-        auto *scanBtn = new QPushButton(QIcon::fromTheme("view-refresh"), pt::tr("Сканувати", "Scan Now"));
-        scanBtn->setProperty("ptPrimary", true);
+        autoCb_ = new QCheckBox(pt::tr("Автооновлення (2 с)", "Auto-refresh (2 s)"));
+        scanBtn_ = new QPushButton;
+        scanBtn_->setProperty("ptPrimary", true);
         root->addWidget(pt::makeHeader(
             "object-locked",
             pt::tr("File & GPU Locksmith", "File & GPU Locksmith"),
-            pt::tr("Миттєвий /proc-сканер: дізнайтесь, хто тримає файл, теку, знімний диск або GPU (/dev/nvidia*), і завершіть процес",
-                   "Pure /proc scanner: find which processes lock any file, folder, mounted drive, or GPU (/dev/nvidia*) and stop them safely"),
-            {autoCb, scanBtn}));
+            pt::tr("Знайдіть процеси, які використовують файл, теку, диск або GPU.",
+                   "Find processes using a file, folder, drive or GPU."),
+            {autoCb_, scanBtn_}));
 
         auto *topCard = pt::makeCard();
         auto *tl = new QVBoxLayout(topCard);
@@ -262,28 +376,43 @@ public:
 
         auto *chips = new QHBoxLayout;
         chips->setSpacing(6);
-        auto *gpuChip = new QPushButton(QIcon::fromTheme("video-display"), pt::tr("Процеси GPU (/dev/nvidia* && DRI)", "GPU Locks (/dev/nvidia* && DRI)"));
-        gpuChip->setProperty("ptChip", true);
-        auto *mountsChip = new QPushButton(QIcon::fromTheme("drive-removable-media"), pt::tr("Знімні диски (/run/media, /mnt)", "Mounted Drives (/run/media, /mnt)"));
-        mountsChip->setProperty("ptChip", true);
-        auto *fileChip = new QPushButton(QIcon::fromTheme("document-open"), pt::tr("Вибрати файл…", "Pick File…"));
+        gpuChip_ = new QPushButton(QIcon::fromTheme("video-display"), "GPU");
+        gpuChip_->setProperty("ptChip", true);
+        gpuChip_->setCheckable(true);
+        mountsChip_ = new QPushButton(QIcon::fromTheme("drive-removable-media"), pt::tr("Диски", "Drives"));
+        mountsChip_->setProperty("ptChip", true);
+        mountsChip_->setCheckable(true);
+        mountsChip_->setToolTip(pt::tr("Перевірити /run/media та /mnt", "Scan /run/media and /mnt"));
+        auto *fileChip = new QPushButton(QIcon::fromTheme("document-open"), pt::tr("Файл…", "File…"));
         fileChip->setProperty("ptChip", true);
-        auto *dirChip = new QPushButton(QIcon::fromTheme("folder-open"), pt::tr("Вибрати теку…", "Pick Folder…"));
+        auto *dirChip = new QPushButton(QIcon::fromTheme("folder-open"), pt::tr("Тека…", "Folder…"));
         dirChip->setProperty("ptChip", true);
-        chips->addWidget(gpuChip);
-        chips->addWidget(mountsChip);
+        chips->addWidget(gpuChip_);
+        chips->addWidget(mountsChip_);
         chips->addWidget(fileChip);
         chips->addWidget(dirChip);
         chips->addStretch();
         tl->addLayout(chips);
 
         auto *bar = new QHBoxLayout;
-        pathEdit_ = new QLineEdit(initialPaths.join(" ; "));
-        pathEdit_->setPlaceholderText(pt::tr("Перетягніть файл/теку сюди або введіть шлях…",
-                                             "Drop a file or folder here, or enter a path…"));
+        pathEdit_ = new QLineEdit;
+        pathEdit_->setAcceptDrops(false);
+        pathEdit_->setClearButtonEnabled(true);
+        pathEdit_->setAccessibleName(pt::tr("Шлях для сканування", "Path to scan"));
+        connect(new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_L), this), &QShortcut::activated, this, [this] {
+            pathEdit_->setFocus();
+            pathEdit_->selectAll();
+        });
         filterEdit_ = new QLineEdit;
         filterEdit_->setPlaceholderText(pt::tr("Фільтр процесів…", "Filter processes…"));
         filterEdit_->setClearButtonEnabled(true);
+        filterEdit_->setAcceptDrops(false);
+        filterEdit_->setAccessibleName(pt::tr("Фільтр процесів", "Filter processes"));
+        auto *find = new QShortcut(QKeySequence::Find, this);
+        connect(find, &QShortcut::activated, this, [this] {
+            filterEdit_->setFocus();
+            filterEdit_->selectAll();
+        });
         filterEdit_->setMaximumWidth(230);
         bar->addWidget(pathEdit_, 1);
         bar->addWidget(filterEdit_);
@@ -292,6 +421,11 @@ public:
 
         table_ = new QTableWidget(0, 7);
         table_->setAlternatingRowColors(true);
+        table_->setAccessibleName(pt::tr("Знайдені процеси", "Matching processes"));
+        table_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+        table_->setTabKeyNavigation(false);
+        table_->setShowGrid(false);
+        table_->verticalHeader()->setDefaultSectionSize(table_->fontMetrics().height() + 16);
         table_->setHorizontalHeaderLabels({
             pt::tr("Процес", "Process"), "PID", pt::tr("Користувач", "User"),
             pt::tr("Тип", "Type"), "VRAM", pt::tr("Ресурс", "Target"), pt::tr("Команда", "Command")
@@ -310,103 +444,111 @@ public:
         table_->setColumnWidth(5, 250);
         root->addWidget(table_, 1);
 
-        auto *detCard = pt::makeCard(nullptr, true);
-        auto *dl = new QVBoxLayout(detCard);
-        dl->setContentsMargins(12, 8, 12, 8);
-        detailLbl_ = new QLabel(defaultDetailText());
-        detailLbl_->setProperty("ptMuted", true);
-        detailLbl_->setWordWrap(true);
-        detailLbl_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        dl->addWidget(detailLbl_);
-        root->addWidget(detCard);
+        detail_ = new QPlainTextEdit;
+        detail_->setReadOnly(true);
+        detail_->setTabChangesFocus(true);
+        detail_->setAccessibleName(pt::tr("Відомості про процес", "Process details"));
+        detail_->setPlaceholderText(pt::tr("Виберіть процес, щоб переглянути шлях і команду.",
+                                           "Select a process to inspect its path and command."));
+        detail_->setMaximumHeight(6 * detail_->fontMetrics().lineSpacing() + 24);
+        root->addWidget(detail_);
 
-        auto *footer = new QHBoxLayout;
+        warning_ = new QLabel;
+        warning_->setWordWrap(true);
+        warning_->hide();
+        root->addWidget(warning_);
+
         status_ = new QLabel;
+        status_->setTextFormat(Qt::PlainText);
+        status_->setWordWrap(true);
         status_->setProperty("ptMuted", true);
-        auto *revealBtn = new QPushButton(QIcon::fromTheme("folder-open"), pt::tr("Відкрити теку", "Reveal Path"));
-        auto *copyBtn = new QPushButton(QIcon::fromTheme("edit-copy"), pt::tr("Копіювати PID", "Copy PID"));
-        auto *termBtn = new QPushButton(QIcon::fromTheme("process-stop"), pt::tr("Завершити (SIGTERM)", "Terminate"));
-        auto *killBtn = new QPushButton(QIcon::fromTheme("edit-delete"), pt::tr("Примусово (SIGKILL)", "Force Kill"));
-        killBtn->setProperty("ptDanger", true);
-        auto *termAllBtn = new QPushButton(QIcon::fromTheme("process-stop"), pt::tr("Завершити всі", "Terminate All"));
-        termAllBtn->setProperty("ptDanger", true);
-        footer->addWidget(status_, 1);
-        footer->addWidget(revealBtn);
-        footer->addWidget(copyBtn);
-        footer->addWidget(termBtn);
-        footer->addWidget(killBtn);
-        footer->addWidget(termAllBtn);
+        root->addWidget(status_);
+        auto *footer = new QHBoxLayout;
+        revealBtn_ = new QPushButton(QIcon::fromTheme("folder-open"), pt::tr("Відкрити теку", "Reveal Path"));
+        copyBtn_ = new QPushButton(QIcon::fromTheme("edit-copy"), pt::tr("Копіювати PID", "Copy PID"));
+        actions_ = new QPushButton(QIcon::fromTheme("process-stop"), pt::tr("Завершити", "End Process"));
+        auto *menu = new QMenu(actions_);
+        term_ = menu->addAction(pt::tr("Завершити процес (SIGTERM)…", "Terminate Process (SIGTERM)…"));
+        kill_ = menu->addAction(pt::tr("Примусово завершити (SIGKILL)…", "Force Kill (SIGKILL)…"));
+        menu->addSeparator();
+        termAll_ = menu->addAction(pt::tr("Завершити всі показані процеси…", "Terminate All Shown Processes…"));
+        actions_->setMenu(menu);
+        footer->addWidget(revealBtn_);
+        footer->addWidget(copyBtn_);
+        footer->addStretch();
+        footer->addWidget(actions_);
         root->addLayout(footer);
 
         autoTimer_.setInterval(2000);
-        connect(&autoTimer_, &QTimer::timeout, this, &LocksmithWindow::refresh);
-        connect(autoCb, &QCheckBox::toggled, this, [this](bool on) {
+        connect(&autoTimer_, &QTimer::timeout, this, [this] {
+            if (!QApplication::activeModalWidget() && !QApplication::activePopupWidget()) refresh();
+        });
+        connect(autoCb_, &QCheckBox::toggled, this, [this](bool on) {
             if (on) autoTimer_.start(); else autoTimer_.stop();
         });
 
         connect(fileChip, &QPushButton::clicked, this, [this] {
             const QString p = QFileDialog::getOpenFileName(this, pt::tr("Вибрати файл", "Select File"));
-            if (!p.isEmpty()) { scanMode_ = ScanMode::Path; customTargets_.clear(); pathEdit_->setText(p); refresh(); }
+            if (!p.isEmpty()) setTargets(ScanMode::Path, {p});
         });
         connect(dirChip, &QPushButton::clicked, this, [this] {
             const QString p = QFileDialog::getExistingDirectory(this, pt::tr("Вибрати теку", "Select Folder"));
-            if (!p.isEmpty()) { scanMode_ = ScanMode::Path; customTargets_.clear(); pathEdit_->setText(p); refresh(); }
+            if (!p.isEmpty()) setTargets(ScanMode::Path, {p});
         });
-        connect(gpuChip, &QPushButton::clicked, this, [this] {
-            scanMode_ = ScanMode::Gpu; customTargets_.clear();
-            pathEdit_->setText("/dev/nvidia* · /dev/dri/*");
-            refresh();
-        });
-        connect(mountsChip, &QPushButton::clicked, this, [this] {
-            scanMode_ = ScanMode::Mounts;
-            customTargets_ = {"/run/media", "/mnt"};
-            pathEdit_->setText("/run/media · /mnt");
-            refresh();
-        });
+        connect(gpuChip_, &QPushButton::clicked, this, [this] { setTargets(ScanMode::Gpu); });
+        connect(mountsChip_, &QPushButton::clicked, this, [this] { setTargets(ScanMode::Mounts, {"/run/media", "/mnt"}); });
         connect(pathEdit_, &QLineEdit::textEdited, this, [this] {
             scanMode_ = ScanMode::Path;
+            gpuChip_->setChecked(false);
+            mountsChip_->setChecked(false);
+            pathEdit_->setPlaceholderText(pathHint());
             customTargets_.clear();
+            invalidateScan();
         });
-        connect(scanBtn, &QPushButton::clicked, this, &LocksmithWindow::refresh);
-        connect(pathEdit_, &QLineEdit::returnPressed, this, [this] {
-            scanMode_ = ScanMode::Path; customTargets_.clear(); refresh();
+        connect(scanBtn_, &QPushButton::clicked, this, [this] {
+            if (!worker_ || stale_) return refresh();
+            autoCb_->setChecked(false);
+            worker_->requestInterruption();
+            stale_ = true;
+            status_->setText(pt::tr("Сканування скасовано.", "Scan canceled."));
+            updateActions();
         });
+        connect(new QShortcut(QKeySequence::Refresh, this), &QShortcut::activated, this, &LocksmithWindow::refresh);
+        connect(pathEdit_, &QLineEdit::returnPressed, this, &LocksmithWindow::refresh);
         connect(filterEdit_, &QLineEdit::textChanged, this, &LocksmithWindow::renderTable);
-        connect(table_, &QTableWidget::currentCellChanged, this, [this](int row) {
-            updateDetailForRow(row);
+        connect(table_, &QTableWidget::itemSelectionChanged, this, &LocksmithWindow::updateSelection);
+        connect(table_, &QTableWidget::currentCellChanged, this, &LocksmithWindow::updateSelection);
+        connect(revealBtn_, &QPushButton::clicked, this, [this] {
+            if (const int r = selectedRow(); r >= 0) pt::revealInDolphin(visibleHits_.at(r).path);
         });
-        connect(revealBtn, &QPushButton::clicked, this, [this] {
-            const int r = table_->currentRow();
-            if (r >= 0 && r < visibleHits_.size()) pt::revealInDolphin(visibleHits_[r].path);
-        });
-        connect(copyBtn, &QPushButton::clicked, this, [this] {
-            const int r = table_->currentRow();
-            if (r >= 0 && r < visibleHits_.size()) {
+        connect(copyBtn_, &QPushButton::clicked, this, [this] {
+            if (const int r = selectedRow(); r >= 0) {
                 const pid_t pid = visibleHits_[r].pid;
-                copyClipboardPersistent(QString::number(pid));
+                copyPid(QString::number(pid));
                 status_->setText(pt::tr("Скопійовано PID %1", "Copied PID %1").arg(pid));
             }
         });
-        connect(termBtn, &QPushButton::clicked, this, [this] { sendSignal(SIGTERM); });
-        connect(killBtn, &QPushButton::clicked, this, [this] { sendSignal(SIGKILL); });
-        connect(termAllBtn, &QPushButton::clicked, this, [this] { terminateAll(); });
+        connect(term_, &QAction::triggered, this, [this] { sendSignal(SIGTERM); });
+        connect(kill_, &QAction::triggered, this, [this] { sendSignal(SIGKILL); });
+        connect(termAll_, &QAction::triggered, this, &LocksmithWindow::terminateAll);
 
-        if (initialGpu) {
-            scanMode_ = ScanMode::Gpu;
-            pathEdit_->setText("/dev/nvidia* · /dev/dri/*");
-            refresh();
-        } else if (!initialPaths.isEmpty()) {
-            scanMode_ = ScanMode::Path;
-            if (initialPaths.size() > 1) customTargets_ = initialPaths;
-            refresh();
-        } else {
-            scanMode_ = ScanMode::Gpu;
-            pathEdit_->setText("/dev/nvidia* · /dev/dri/*");
-            refresh();
-        }
+        if (initialGpu || initialPaths.isEmpty()) setTargets(ScanMode::Gpu);
+        else setTargets(ScanMode::Path, initialPaths);
     }
 
 protected:
+    void closeEvent(QCloseEvent *e) override {
+        autoTimer_.stop();
+        if (worker_) {
+            closing_ = true;
+            setEnabled(false);
+            worker_->requestInterruption();
+            e->ignore();
+            return;
+        }
+        QWidget::closeEvent(e);
+    }
+
     void dragEnterEvent(QDragEnterEvent *e) override {
         if (e->mimeData()->hasUrls()) e->acceptProposedAction();
     }
@@ -415,44 +557,91 @@ protected:
         for (const QUrl &u : e->mimeData()->urls()) {
             if (u.isLocalFile()) dropped << u.toLocalFile();
         }
-        if (!dropped.isEmpty()) {
-            scanMode_ = ScanMode::Path;
-            customTargets_ = (dropped.size() > 1) ? dropped : QStringList{};
-            pathEdit_->setText(dropped.join(" ; "));
-            refresh();
-        }
+        if (dropped.isEmpty()) return;
+        setTargets(ScanMode::Path, dropped);
         e->acceptProposedAction();
     }
 
 private:
-    static QString defaultDetailText() {
-        return pt::tr("Оберіть рядок у таблиці, щоб побачити повний шлях і команду процесу.",
-                      "Select a process row to inspect its executable path, CWD, and full command line.");
+    static QString pathHint() {
+        return pt::tr("Перетягніть файл або теку сюди чи введіть шлях…",
+                      "Drop a file or folder here, or enter a path…");
     }
 
-    void updateDetailForRow(int row) {
-        if (row < 0 || row >= visibleHits_.size()) {
-            detailLbl_->setText(defaultDetailText());
+    void setTargets(ScanMode mode, const QStringList &targets = {}) {
+        scanMode_ = mode;
+        customTargets_ = targets;
+        gpuChip_->setChecked(mode == ScanMode::Gpu);
+        mountsChip_->setChecked(mode == ScanMode::Mounts);
+        pathEdit_->setPlaceholderText(mode == ScanMode::Gpu ? QStringLiteral("/dev/nvidia* · /dev/dri/* · /dev/kfd")
+                                      : mode == ScanMode::Mounts ? targets.join(" · ") : pathHint());
+        pathEdit_->setText(mode == ScanMode::Path ? targets.join(" ; ") : QString{});
+        pathEdit_->setCursorPosition(0);
+        refresh();
+    }
+
+    int selectedRow() const {
+        const int r = table_->currentRow();
+        return r >= 0 && r < visibleHits_.size() && table_->selectionModel()->isSelected(table_->currentIndex()) ? r : -1;
+    }
+
+    void updateActions() {
+        const bool busy = worker_ && !stale_;
+        scanBtn_->setText(busy ? pt::tr("Скасувати", "Cancel") : pt::tr("Сканувати", "Scan Now"));
+        scanBtn_->setIcon(QIcon::fromTheme(busy ? "process-stop" : "view-refresh"));
+        scanBtn_->setEnabled(busy || scanMode_ != ScanMode::Path || !pathEdit_->text().trimmed().isEmpty());
+        const int row = selectedRow();
+        revealBtn_->setEnabled(row >= 0);
+        copyBtn_->setEnabled(row >= 0);
+        const bool canSignal = !worker_ && !stale_ && row >= 0 && visibleHits_.at(row).pid > 1 &&
+            visibleHits_.at(row).process->valid() && !visibleHits_.at(row).comm.isEmpty();
+        term_->setEnabled(canSignal);
+        kill_->setEnabled(canSignal);
+        termAll_->setEnabled(!worker_ && !stale_ && hasBulkTargets_);
+        actions_->setEnabled(canSignal || termAll_->isEnabled());
+    }
+
+    void updateSelection() {
+        updateActions();
+        const int row = selectedRow();
+        if (row < 0) {
+            detail_->clear();
             return;
         }
-        const auto &h = visibleHits_[row];
-        detailLbl_->setText(QString("<b>%1</b> (PID %2 · %3)<br><b>EXE:</b> %4<br><b>CWD:</b> %5<br><b>CMD:</b> %6")
-                                .arg(h.comm.toHtmlEscaped(), QString::number(h.pid), h.user.toHtmlEscaped(),
-                                     h.exe.toHtmlEscaped(), h.cwd.toHtmlEscaped(), h.cmdline.toHtmlEscaped()));
+        const auto &h = visibleHits_.at(row);
+        const auto text = pt::tr("%1 (PID %2 · %3)\nРесурс: %4\nПрограма: %5\nРобоча тека: %6\nКоманда: %7",
+                                 "%1 (PID %2 · %3)\nTarget: %4\nExecutable: %5\nWorking folder: %6\nCommand: %7")
+                              .arg(h.comm, QString::number(h.pid), h.user, h.path, h.exe, h.cwd, h.cmdline);
+        if (detail_->toPlainText() != text) detail_->setPlainText(text);
+    }
+
+    bool confirmSignal(const QString &action, const QString &message, const QString &details = {}) {
+        QMessageBox prompt(QMessageBox::Warning, pt::tr("Завершення процесів", "End Processes"),
+                           message, QMessageBox::Cancel, this);
+        prompt.setTextFormat(Qt::PlainText);
+        prompt.setInformativeText(pt::tr("Незбережені дані може бути втрачено.", "Unsaved work may be lost."));
+        if (!details.isEmpty()) prompt.setDetailedText(details);
+        auto *proceed = prompt.addButton(action, QMessageBox::DestructiveRole);
+        prompt.setDefaultButton(QMessageBox::Cancel);
+        prompt.exec();
+        return prompt.clickedButton() == proceed;
     }
 
     void sendSignal(int sig) {
-        const int r = table_->currentRow();
-        if (r < 0 || r >= visibleHits_.size()) return;
+        const int r = selectedRow();
+        if (worker_ || stale_ || r < 0) return;
         const LockEntry h = visibleHits_[r]; // copy by value before modal dialog
+        if (!h.process->valid() || h.comm.isEmpty()) {
+            QMessageBox::warning(this, pt::tr("Сигнал недоступний", "Signal unavailable"),
+                pt::tr("Не вдалося підтвердити процес через pidfd. Сигнал не надіслано.",
+                       "Cannot verify this process with a pidfd. No signal was sent."));
+            return;
+        }
         if (h.pid <= 1 || h.pid == ::getpid()) {
             QMessageBox::warning(this, pt::tr("Захищений процес", "Protected Process"),
                                  pt::tr("Неможливо надіслати сигнал системному PID %1.", "Cannot signal protected PID %1.").arg(h.pid));
             return;
         }
-
-        const bool wasAuto = autoTimer_.isActive();
-        autoTimer_.stop();
 
         const QString sigName = (sig == SIGKILL) ? "SIGKILL" : "SIGTERM";
         QString msg = pt::tr("Надіслати %1 процесу «%2» (PID %3)?", "Send %1 to \"%2\" (PID %3)?")
@@ -461,106 +650,178 @@ private:
             msg += "\n\n" + pt::tr("УВАГА: Це критичний процес сеансу Plasma/Wayland! Його завершення може негайно закрити робочий стіл.",
                                    "WARNING: This is a critical Plasma/Wayland desktop process! Terminating it may immediately end your session.");
         }
-        const auto ans = QMessageBox::question(this, pt::tr("Підтвердження", "Confirm Signal"), msg,
-                                               QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (wasAuto) autoTimer_.start();
-        if (ans != QMessageBox::Yes) return;
+        const bool confirmed = confirmSignal(sig == SIGKILL ? pt::tr("Примусово завершити", "Force Kill")
+                                                            : pt::tr("Завершити", "Terminate"), msg, h.cmdline);
+        if (!confirmed) return;
 
-        // Re-verify process identity to mitigate PID reuse
-        const QString liveComm = readSmallFile(QString("/proc/%1/comm").arg(h.pid)).trimmed();
-        if (liveComm.isEmpty() || liveComm != h.comm) {
-            status_->setText(pt::tr("Процес PID %1 вже завершився або змінився.", "Process PID %1 already exited or changed.").arg(h.pid));
-            refresh();
-            return;
-        }
-
-        if (::kill(h.pid, sig) == 0) {
-            status_->setText(pt::tr("Надіслано %1 процесу PID %2.", "Sent %1 to PID %2.").arg(sigName, QString::number(h.pid)));
+        const int error = signalProcess(h, sig);
+        if (error == 0) {
+            notice_ = pt::tr("Надіслано %1 процесу PID %2.", "Sent %1 to PID %2.").arg(sigName, QString::number(h.pid));
+            status_->setText(notice_);
             QTimer::singleShot(300, this, &LocksmithWindow::refresh);
+        } else if (error == ESRCH) {
+            QMessageBox::warning(this, pt::tr("Процес змінився", "Process changed"),
+                pt::tr("Процес PID %1 вже завершився або змінився.", "Process PID %1 already exited or changed.").arg(h.pid));
+            refresh();
         } else {
-            const QString errStr = QString::fromLocal8Bit(std::strerror(errno));
+            const QString errStr = QString::fromLocal8Bit(std::strerror(error));
             QMessageBox::warning(this, pt::tr("Помилка", "Error"),
                                  pt::tr("Не вдалося надіслати сигнал: %1", "Failed to send signal: %1").arg(errStr));
         }
     }
 
     void terminateAll() {
-        QHash<pid_t, QString> targets;
-        int skippedProtected = 0;
-        QSet<pid_t> seenProtected;
-        for (const auto &h : visibleHits_) {
-            if (isCriticalSessionProcess(h.pid, h.comm)) {
-                if (!seenProtected.contains(h.pid)) {
-                    seenProtected.insert(h.pid);
-                    ++skippedProtected;
-                }
-                continue;
-            }
-            targets.insert(h.pid, h.comm);
+        if (worker_ || stale_) return;
+        QList<LockEntry> targets;
+        QSet<pid_t> seen;
+        int skippedProtected = 0, unavailable = 0;
+        for (const auto &h : std::as_const(visibleHits_)) {
+            if (seen.contains(h.pid)) continue;
+            seen.insert(h.pid);
+            if (isCriticalSessionProcess(h.pid, h.comm)) ++skippedProtected;
+            else if (!h.process->valid() || h.comm.isEmpty()) ++unavailable;
+            else targets.append(h);
         }
         if (targets.isEmpty()) {
-            status_->setText(skippedProtected > 0
-                ? pt::tr("Усі знайдені процеси (%1) є критичними системними і захищені від масового завершення.",
-                         "All %1 matching process(es) are critical session processes and protected from Terminate All.").arg(skippedProtected)
-                : pt::tr("Немає процесів для завершення.", "No processes to terminate."));
+            status_->setText(pt::tr("Немає процесів для завершення. Захищено: %1 · Не підтверджено: %2",
+                                    "No processes to terminate. Protected: %1 · Unverified: %2")
+                                 .arg(skippedProtected).arg(unavailable));
             return;
         }
 
-        const bool wasAuto = autoTimer_.isActive();
-        autoTimer_.stop();
-        QString prompt = pt::tr("Надіслати SIGTERM усім знайденим користувацьким процесам (%1)?",
-                                "Send SIGTERM to all %1 matching user process(es)?").arg(targets.size());
+        QString prompt = pt::tr("Надіслати SIGTERM показаним процесам (%1)? Список наведено в подробицях.",
+                                "Send SIGTERM to %1 shown process(es)? See details for the list.").arg(targets.size());
+        QStringList names;
+        for (const auto &h : std::as_const(targets))
+            names << QStringLiteral("PID %1 · %2 · %3").arg(QString::number(h.pid), h.comm, h.user);
         if (skippedProtected > 0) {
             prompt += "\n" + pt::tr("(Захищені процеси сеансу, пропущено: %1)",
                                     "(Protected desktop session processes skipped: %1)").arg(skippedProtected);
         }
-        const auto ans = QMessageBox::question(this, pt::tr("Завершити всі процеси", "Terminate All"),
-                                               prompt, QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (wasAuto) autoTimer_.start();
-        if (ans != QMessageBox::Yes) return;
+        if (unavailable > 0) {
+            prompt += "\n" + pt::tr("Пропущено непідтверджених процесів: %1",
+                                    "Unverified processes skipped: %1").arg(unavailable);
+        }
+        const bool confirmed = confirmSignal(pt::tr("Завершити всі показані", "Terminate All Shown"),
+                                             prompt, names.join('\n'));
+        if (!confirmed) return;
 
         int ok = 0;
-        for (auto it = targets.cbegin(); it != targets.cend(); ++it) {
-            const QString liveComm = readSmallFile(QString("/proc/%1/comm").arg(it.key())).trimmed();
-            if (!liveComm.isEmpty() && liveComm == it.value() && ::kill(it.key(), SIGTERM) == 0) ++ok;
+        QStringList failures;
+        for (const auto &h : std::as_const(targets)) {
+            const int error = signalProcess(h, SIGTERM);
+            if (error == 0) ++ok;
+            else failures << QString("PID %1: %2").arg(h.pid).arg(QString::fromLocal8Bit(std::strerror(error)));
         }
-        status_->setText(pt::tr("Надіслано SIGTERM %1 процесам.", "Sent SIGTERM to %1 process(es).").arg(ok));
+        notice_ = pt::tr("Надіслано SIGTERM %1 процесам.", "Sent SIGTERM to %1 process(es).").arg(ok);
+        status_->setText(notice_);
+        if (!failures.isEmpty()) {
+            QMessageBox::warning(this, pt::tr("Сигнал не надіслано", "Signal not sent"), failures.join('\n'));
+        }
         QTimer::singleShot(350, this, &LocksmithWindow::refresh);
     }
 
+    void invalidateScan() {
+        if (worker_) worker_->requestInterruption();
+        stale_ = true;
+        pending_ = false;
+        scan_ = {};
+        notice_.clear();
+        visibleHits_.clear();
+        table_->setRowCount(0);
+        warning_->hide();
+        updateSelection();
+        status_->setText(scanMode_ == ScanMode::Path && pathEdit_->text().trimmed().isEmpty()
+            ? pt::tr("Введіть шлях або виберіть ресурс.", "Enter a path or choose a resource.")
+            : pt::tr("Натисніть Enter або «Сканувати».", "Press Enter or Scan Now."));
+    }
+
     void refresh() {
-        const bool isGpu = (scanMode_ == ScanMode::Gpu);
-        const QStringList tgts = (scanMode_ == ScanMode::Mounts || !customTargets_.isEmpty())
-                                     ? customTargets_
-                                     : QStringList{pathEdit_->text().trimmed()};
-        allHits_ = scanLocks(tgts, isGpu);
+        if (closing_) return;
+        const bool isGpu = scanMode_ == ScanMode::Gpu;
+        const QStringList tgts = (isGpu || !customTargets_.isEmpty())
+                                     ? customTargets_ : QStringList{pathEdit_->text().trimmed()};
+        if (isGpu != lastGpu_ || tgts != lastTargets_) invalidateScan();
+        if (!isGpu && (tgts.isEmpty() || (tgts.size() == 1 && tgts.first().isEmpty()))) return;
+        if (worker_) {
+            pending_ = stale_;
+            return;
+        }
+
+        lastGpu_ = isGpu;
+        lastTargets_ = tgts;
+        stale_ = false;
         table_->setColumnHidden(4, !isGpu);
-        renderTable();
+        status_->setText(pt::tr("Сканування…", "Scanning…"));
+        auto *worker = new ScanWorker;
+        worker_ = worker;
+        updateActions();
+        worker->targets = tgts;
+        worker->gpu = isGpu;
+        connect(worker, &QThread::finished, this, [this, worker] {
+            worker_ = nullptr;
+            worker->deleteLater();
+            if (closing_) {
+                close();
+                return;
+            }
+            if (pending_) {
+                pending_ = false;
+                refresh();
+                return;
+            }
+            if (stale_) return;
+            scan_ = std::move(worker->result);
+            QStringList warnings;
+            if (scan_.incomplete) warnings << incompleteWarning();
+            if (scan_.readOnlyHits)
+                warnings << pt::tr("Деякі процеси доступні лише для перегляду: не вдалося підтвердити їх через pidfd.",
+                                   "Some processes are read-only: their identity could not be verified with a pidfd.");
+            warning_->setText(warnings.join('\n'));
+            warning_->setVisible(!warnings.isEmpty());
+            renderTable();
+            if (!notice_.isEmpty())
+                status_->setText(std::exchange(notice_, QString{}) + " " + status_->text());
+        });
+        worker->start();
     }
 
     void renderTable() {
+        const QSignalBlocker blocker(table_);
         pid_t prevPid = 0;
-        if (const int cur = table_->currentRow(); cur >= 0 && cur < visibleHits_.size()) {
-            prevPid = visibleHits_[cur].pid;
+        QString prevPath, prevKind;
+        if (const int cur = selectedRow(); cur >= 0) {
+            const auto &previous = visibleHits_.at(cur);
+            if (previous.process->running()) {
+                prevPid = previous.pid;
+                prevPath = previous.path;
+                prevKind = previous.kind;
+            }
         }
         visibleHits_.clear();
-        const QString f = filterEdit_->text().trimmed().toLower();
-        for (const auto &h : allHits_) {
-            if (!f.isEmpty() && !h.comm.toLower().contains(f) && !h.path.toLower().contains(f) &&
-                !h.cmdline.toLower().contains(f) && !QString::number(h.pid).contains(f)) continue;
+        hasBulkTargets_ = false;
+        const QString f = filterEdit_->text().trimmed();
+        for (const auto &h : std::as_const(scan_.hits)) {
+            if (!f.isEmpty() && !h.comm.contains(f, Qt::CaseInsensitive) && !h.path.contains(f, Qt::CaseInsensitive) &&
+                !h.cmdline.contains(f, Qt::CaseInsensitive) && !h.user.contains(f, Qt::CaseInsensitive) &&
+                !QString::number(h.pid).contains(f)) continue;
+            if (!hasBulkTargets_ && h.process->valid() && !h.comm.isEmpty() && !isCriticalSessionProcess(h.pid, h.comm))
+                hasBulkTargets_ = true;
             visibleHits_.append(h);
         }
         table_->setRowCount(visibleHits_.size());
         int restoreRow = -1;
         for (int i = 0; i < visibleHits_.size(); ++i) {
             const auto &h = visibleHits_[i];
-            if (prevPid > 0 && h.pid == prevPid && restoreRow < 0) restoreRow = i;
+            if (h.pid == prevPid && h.path == prevPath && h.kind == prevKind) restoreRow = i;
             auto *procItem = new QTableWidgetItem(QIcon::fromTheme("application-x-executable"), h.comm);
             QFont bf = procItem->font(); bf.setBold(true); procItem->setFont(bf);
             auto *kindItem = new QTableWidgetItem(h.kind);
-            kindItem->setForeground(h.kind == "GPU" ? QColor("#9b59b6")
-                                  : h.kind == "FD" ? QColor("#3daee9")
-                                  : QColor("#f39c12"));
+            kindItem->setToolTip(h.kind == "GPU" ? pt::tr("Графічний пристрій", "Graphics device")
+                : h.kind == "FD" ? pt::tr("Відкритий файл", "Open file")
+                : h.kind == "MAP" ? pt::tr("Відображення в пам’яті", "Memory mapping")
+                : h.kind == "EXE" ? pt::tr("Виконуваний файл", "Executable")
+                                  : pt::tr("Робоча тека", "Working folder"));
             table_->setItem(i, 0, procItem);
             table_->setItem(i, 1, new QTableWidgetItem(QString::number(h.pid)));
             table_->setItem(i, 2, new QTableWidgetItem(h.user));
@@ -569,24 +830,43 @@ private:
             table_->setItem(i, 5, new QTableWidgetItem(h.path));
             table_->setItem(i, 6, new QTableWidgetItem(h.cmdline));
         }
-        if (restoreRow >= 0) {
-            table_->selectRow(restoreRow);
-            updateDetailForRow(restoreRow);
-        } else {
-            updateDetailForRow(-1);
+        if (restoreRow >= 0) table_->selectRow(restoreRow);
+        else {
+            table_->clearSelection();
+            table_->setCurrentCell(-1, -1);
         }
-        status_->setText(visibleHits_.isEmpty()
-            ? pt::tr("Активних блокувань не знайдено.", "No active locks found for this target.")
-            : pt::tr("Знайдено блокувань: %1", "Found %1 active lock(s).").arg(visibleHits_.size()));
+        updateSelection();
+        if (stale_ || worker_) return;
+        if (!visibleHits_.isEmpty())
+            status_->setText(pt::tr("Показано збігів: %1 з %2", "Showing %1 of %2 matches.")
+                                 .arg(visibleHits_.size()).arg(scan_.hits.size()));
+        else if (!f.isEmpty())
+            status_->setText(pt::tr("Немає збігів за фільтром.", "No locks match this filter."));
+        else if (scan_.incomplete)
+            status_->setText(pt::tr("Серед доступних процесів блокувань не знайдено.", "No locks found among accessible processes."));
+        else
+            status_->setText(pt::tr("Активних блокувань не знайдено.", "No active locks found for this target."));
     }
 
     ScanMode scanMode_ = ScanMode::Path;
     QStringList customTargets_;
-    QList<LockEntry> allHits_, visibleHits_;
+    LockScan scan_;
+    QList<LockEntry> visibleHits_;
+    ScanWorker *worker_ = nullptr;
+    QStringList lastTargets_;
+    QString notice_;
+    bool hasBulkTargets_ = false;
+    bool lastGpu_ = false, stale_ = true, pending_ = false, closing_ = false;
+    QLabel *warning_ = nullptr;
     QTimer autoTimer_;
     QLineEdit *pathEdit_ = nullptr, *filterEdit_ = nullptr;
     QTableWidget *table_ = nullptr;
-    QLabel *detailLbl_ = nullptr, *status_ = nullptr;
+    QPlainTextEdit *detail_ = nullptr;
+    QLabel *status_ = nullptr;
+    QCheckBox *autoCb_ = nullptr;
+    QPushButton *scanBtn_ = nullptr, *gpuChip_ = nullptr, *mountsChip_ = nullptr;
+    QPushButton *revealBtn_ = nullptr, *copyBtn_ = nullptr, *actions_ = nullptr;
+    QAction *term_ = nullptr, *kill_ = nullptr, *termAll_ = nullptr;
 };
 
 } // namespace
@@ -611,9 +891,10 @@ int main(int argc, char **argv) {
             QTextStream(stderr) << "Usage: pt-locksmith --cli [--gpu | <path>...]\n";
             return 2;
         }
-        const auto hits = scanLocks(targets, gpuMode);
+        const auto scan = scanLocks(targets, gpuMode);
+        if (scan.incomplete) QTextStream(stderr) << incompleteWarning() << '\n';
         QJsonArray arr;
-        for (const auto &h : hits) {
+        for (const auto &h : scan.hits) {
             arr.append(QJsonObject{
                 {"pid", int(h.pid)}, {"comm", h.comm}, {"user", h.user},
                 {"kind", h.kind}, {"path", h.path}, {"cmdline", h.cmdline}, {"vram", h.vram}

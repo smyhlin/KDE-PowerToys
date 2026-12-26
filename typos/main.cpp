@@ -1,10 +1,11 @@
 #include <QtWidgets>
 #include <QtDBus>
 #include <QUrl>
-#include <QUrlQuery>
+#include <QStringDecoder>
 #include <QRegularExpression>
 #include <algorithm>
 #include "../ui_kit.h"
+#include "../clipboard.h"
 
 namespace {
 
@@ -93,15 +94,15 @@ QString convertLayout(const QString &text, Direction dir = Direction::Auto) {
 }
 
 bool isTrackingParam(const QString &key) {
-    const QString k = key.toLower();
-    if (k.startsWith("utm_") || k.startsWith("hsa_") || k.startsWith("mc_")) return true;
+    // Do not guess based on prefixes or generic names like feature, si or ref_url.
     static const QSet<QString> exact = {
+        "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
+        "utm_source_platform", "utm_creative_format", "utm_marketing_tactic",
         "fbclid", "gclid", "gbraid", "wbraid", "yclid", "dclid", "msclkid",
-        "si", "igshid", "igsh", "ref_src", "ref_url", "spm", "feature",
-        "_hsenc", "_hsmi", "mkt_tok", "vero_id", "oly_anon_id", "oly_enc_id",
-        "s_cid", "trk", "scid", "share_id", "context_referrer"
+        "igshid", "_hsenc", "_hsmi", "mkt_tok", "mc_cid", "mc_eid",
+        "vero_id", "oly_anon_id", "oly_enc_id"
     };
-    return exact.contains(k);
+    return exact.contains(key);
 }
 
 struct CleanReport {
@@ -113,58 +114,72 @@ struct CleanReport {
 };
 
 QString cleanUrl(const QString &raw, QStringList *removedParams = nullptr) {
-    QString urlStr = raw;
-    QString suffix;
-    while (!urlStr.isEmpty()) {
-        const QChar back = urlStr.back();
-        if (back == ')' && urlStr.count(')') <= urlStr.count('(')) break;
-        if (back == ']' && urlStr.count(']') <= urlStr.count('[')) break;
-        if (!QStringLiteral(".,;:!?)>]\"'").contains(back)) break;
-        suffix.prepend(back);
-        urlStr.chop(1);
-    }
-    QUrl url(urlStr, QUrl::StrictMode);
-    if (!url.isValid()) url = QUrl(urlStr);
-    if (!url.isValid() || !url.hasQuery()) return raw;
+    const qsizetype query = raw.indexOf('?');
+    const qsizetype fragment = raw.indexOf('#');
+    if (query < 0 || (fragment >= 0 && fragment < query)) return raw;
 
-    // Operate on raw percent-encoded query pairs to preserve %26, %3D, %2B, and bare flags losslessly
-    const QString rawQuery = url.query(QUrl::FullyEncoded);
-    const QStringList parts = rawQuery.split('&', Qt::KeepEmptyParts);
-    QStringList kept;
-    bool removedAny = false;
-    for (const QString &part : parts) {
-        const int eq = part.indexOf('=');
-        const QString rawKey = (eq >= 0) ? part.left(eq) : part;
-        const QString decodedKey = QUrl::fromPercentEncoding(rawKey.toUtf8());
-        if (isTrackingParam(decodedKey)) {
-            removedAny = true;
-            if (removedParams && !removedParams->contains(decodedKey)) {
-                removedParams->append(decodedKey);
+    // Leave surrounding prose, balanced parentheses and the fragment alone.
+    qsizetype end = fragment >= 0 ? fragment : raw.size();
+    if (fragment < 0) {
+        auto parens = raw.count(')') - raw.count('(');
+        auto brackets = raw.count(']') - raw.count('[');
+        while (end > query + 1) {
+            const QChar c = raw.at(end - 1);
+            if (c == ')') {
+                if (parens-- <= 0) break;
+            } else if (c == ']') {
+                if (brackets-- <= 0) break;
+            } else if (!QStringLiteral(".,;:!?").contains(c)) {
+                break;
             }
-        } else {
-            kept.append(part);
+            --end;
         }
     }
-    if (!removedAny) return raw;
-    if (kept.isEmpty()) {
-        url.setQuery(QString());
-    } else {
-        url.setQuery(kept.join('&'), QUrl::StrictMode);
+    const QUrl url(raw.left(end), QUrl::StrictMode);
+    if (!url.isValid() || url.host().isEmpty()) return raw;
+
+    // Decode keys for matching only. QUrl reserialization can change even the
+    // untouched parts of a URL (escape case, Unicode, host and bare flags).
+    const auto parts = QStringView(raw).mid(query + 1, end - query - 1).split('&');
+    QStringList removed;
+    QString kept;
+    bool hasKept = false;
+    for (const auto part : parts) {
+        const auto eq = part.indexOf('=');
+        const auto key = QUrl::fromPercentEncoding((eq < 0 ? part : part.left(eq)).toUtf8());
+        const auto lower = key.toLower();
+        if (lower == "sig" || lower == "signature" || lower.endsWith("-signature") ||
+            lower == "oauth_signature") return raw;
+        if (isTrackingParam(lower)) {
+            removed.append(key);
+        } else {
+            if (hasKept) kept += '&';
+            kept += part;
+            hasKept = true;
+        }
     }
-    return url.toString(QUrl::FullyEncoded) + suffix;
+    if (removed.isEmpty()) return raw;
+    if (removedParams) {
+        for (const auto &key : removed)
+            if (!removedParams->contains(key)) removedParams->append(key);
+    }
+    QString result = raw.left(query);
+    if (hasKept) result += '?' + kept;
+    result += QStringView(raw).mid(end);
+    return result;
 }
 
 CleanReport cleanTextDetailed(const QString &orig,
                               bool stripTrackers = true,
-                              bool stripInvisible = true,
+                              bool stripInvisible = false,
                               bool collapseBlank = false,
-                              bool trimLines = true) {
+                              bool trimLines = false) {
     CleanReport rep;
     QString text = orig;
 
     if (stripInvisible) {
         static const QRegularExpression invisibleRe(
-            QStringLiteral("[\\x{200B}\\x{200C}\\x{200D}\\x{2060}\\x{FEFF}\\x{00AD}]"));
+            QStringLiteral("[\\x{200B}\\x{2060}\\x{FEFF}\\x{00AD}]"));
         auto m = invisibleRe.globalMatch(text);
         while (m.hasNext()) {
             m.next();
@@ -177,18 +192,23 @@ CleanReport cleanTextDetailed(const QString &orig,
 
     QString result = text;
     if (stripTrackers) {
-        static const QRegularExpression urlRe(QStringLiteral("https?://[^\\s<>\"']+"));
+        static const QRegularExpression urlRe(QStringLiteral("\\bhttps?://[^\\s<>\"']+"),
+            QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
         QString rebuilt;
-        int lastPos = 0;
+        qsizetype lastPos = 0;
         auto it = urlRe.globalMatch(text);
         while (it.hasNext()) {
             const auto m = it.next();
-            rebuilt.append(text.mid(lastPos, m.capturedStart() - lastPos));
-            rebuilt.append(cleanUrl(m.captured(0), &rep.removedTrackers));
+            const auto cleaned = cleanUrl(m.captured(), &rep.removedTrackers);
+            if (cleaned == m.capturedView()) continue;
+            rebuilt.append(QStringView(text).mid(lastPos, m.capturedStart() - lastPos));
+            rebuilt.append(cleaned);
             lastPos = m.capturedEnd();
         }
-        rebuilt.append(text.mid(lastPos));
-        result = rebuilt;
+        if (lastPos) {
+            rebuilt.append(QStringView(text).mid(lastPos));
+            result = std::move(rebuilt);
+        }
     }
 
     if (trimLines) {
@@ -202,8 +222,8 @@ CleanReport cleanTextDetailed(const QString &orig,
     }
 
     if (collapseBlank) {
-        static const QRegularExpression multiBlank(QStringLiteral("\n{3,}"));
-        result.replace(multiBlank, QStringLiteral("\n\n"));
+        static const QRegularExpression multiBlank(QStringLiteral("((?:\\r?\\n){2})(?:\\r?\\n)+"));
+        result.replace(multiBlank, QStringLiteral("\\1"));
     }
 
     rep.text = result;
@@ -211,8 +231,21 @@ CleanReport cleanTextDetailed(const QString &orig,
     return rep;
 }
 
-QString cleanText(QString text) {
+QString cleanText(const QString &text) {
     return cleanTextDetailed(text).text;
+}
+
+bool cleanExamplesPass() {
+    const QString spaces = QStringLiteral("  \tA\u00a0B \r\n\u200cX\u200dY\u200b  \n\n\n");
+    const QString url = QStringLiteral("HTTPS://Example.org/%7eA?feature=1&si=x&flag&k=%26%3d%2b&k=+#frag");
+    const QString signedUrl = QStringLiteral("https://example.org/?utm_source=x&X-Amz-Signature=a");
+    return cleanText(spaces) == spaces &&
+           cleanText(spaces + url + spaces) == spaces + url + spaces &&
+           cleanText(QString(url).replace("&flag", "&%75tm_source=x&flag")) == url &&
+           cleanText(signedUrl) == signedUrl &&
+           cleanTextDetailed("a\r\n\r\n\r\nb", false, false, true).text == "a\r\n\r\nb" &&
+           cleanText("(https://example.org/Foo_(bar)?fbclid=x).") == "(https://example.org/Foo_(bar))." &&
+           cleanTextDetailed(spaces, false, true).text == QStringLiteral("  \tA B \r\n\u200cX\u200dY  \n\n\n");
 }
 
 // Ukrainian transliteration (KMU 2010 standard)
@@ -224,7 +257,7 @@ QString transliterateUaToLatin(const QString &input) {
         {u'л', "l"}, {u'м', "m"}, {u'н', "n"}, {u'о', "o"}, {u'п', "p"},
         {u'р', "r"}, {u'с', "s"}, {u'т', "t"}, {u'у', "u"}, {u'ф', "f"},
         {u'х', "kh"}, {u'ц', "ts"}, {u'ч', "ch"}, {u'ш', "sh"}, {u'щ', "shch"},
-        {u'ь', ""}, {u'ю', "iu"}, {u'я', "ia"}, {u'\'', ""},
+        {u'ь', ""}, {u'ю', "iu"}, {u'я', "ia"},
     };
     QString out;
     out.reserve(input.size() * 2);
@@ -232,7 +265,11 @@ QString transliterateUaToLatin(const QString &input) {
         const QChar c = input[i];
         const bool isUpper = c.isUpper();
         const QChar low = c.toLower();
-        const bool wordStart = (i == 0 || !input[i - 1].isLetter());
+        const auto apostrophe = [](QChar ch) { return ch == u'\'' || ch == u'’' || ch == u'ʼ'; };
+        if (apostrophe(c) && i && i + 1 < input.size() &&
+            lowerMap.contains(input[i - 1].toLower()) && lowerMap.contains(input[i + 1].toLower())) continue;
+        const bool wordStart = !i || (!input[i - 1].isLetter() &&
+            !(i >= 2 && apostrophe(input[i - 1]) && lowerMap.contains(input[i - 2].toLower())));
 
         QString rep;
         bool matched = false;
@@ -254,6 +291,7 @@ QString transliterateUaToLatin(const QString &input) {
             out += c;
             continue;
         }
+        if (low == u'г' && i && input[i - 1].toLower() == u'з') rep = "gh";
         if (isUpper && !rep.isEmpty()) {
             const bool nextUpper = (i + 1 < input.size() && input[i + 1].isUpper());
             const bool prevUpper = (i > 0 && input[i - 1].isUpper());
@@ -350,63 +388,92 @@ bool looksLikeMistypedLayout(const QString &s) {
     return false;
 }
 
-QString readClipboardText() {
-    if (!QStandardPaths::findExecutable("wl-paste").isEmpty()) {
-        QProcess p;
-        p.setStandardErrorFile(QProcess::nullDevice());
-        p.start("wl-paste", {"-n"});
-        if (p.waitForFinished(1200) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0) {
-            return QString::fromUtf8(p.readAllStandardOutput());
-        }
-    }
-    if (auto *cb = QApplication::clipboard()) {
-        return cb->text();
-    }
-    return {};
+QString decodeText(const QByteArray &bytes) {
+    QStringDecoder decoder(QStringDecoder::Utf8, QStringConverter::Flag::ConvertInitialBom |
+                                               QStringConverter::Flag::Stateless);
+    const QString text = decoder(bytes);
+    return decoder.hasError() || text.contains(QChar::Null) ? QString() : text;
 }
 
-void writeClipboardText(const QString &text, bool keepAliveInWayland) {
-    if (auto *cb = QApplication::clipboard()) {
-        cb->setText(text);
-    }
-    if (keepAliveInWayland && !QStandardPaths::findExecutable("wl-copy").isEmpty()) {
-        // Omit --type so wl-copy advertises standard text/plain;charset=utf-8 AND text/plain & UTF8_STRING
-        QProcess p;
-        p.setStandardOutputFile(QProcess::nullDevice());
-        p.setStandardErrorFile(QProcess::nullDevice());
-        p.start("wl-copy", {});
-        if (p.waitForStarted(1000)) {
-            p.write(text.toUtf8());
-            p.waitForBytesWritten(1000);
-            p.closeWriteChannel();
-            p.waitForFinished(1500);
-        }
-    }
+void readClipboardText(QObject *owner, std::function<void(QString)> done) {
+    if (pt::useX11()) return done(QApplication::clipboard()->text());
+    pt::clipboardCommand(owner, "wl-paste", {"-n", "--type", "text"}, {},
+                     [done = std::move(done)](bool ok, const QByteArray &bytes) {
+        done(ok ? decodeText(bytes) : QString());
+    });
 }
 
-bool switchKeyboardLayout() {
-    QDBusInterface kb("org.kde.keyboard", "/Layouts", "org.kde.KeyboardLayouts",
-                      QDBusConnection::sessionBus());
-    if (kb.isValid()) {
-        QDBusMessage reply = kb.call("switchToNextLayout");
-        if (reply.type() != QDBusMessage::ErrorMessage) return true;
-    }
-    return QProcess::execute("qdbus6", {"org.kde.keyboard", "/Layouts", "switchToNextLayout"}) == 0;
+void switchKeyboardLayout(QObject *owner, std::function<void(bool)> done) {
+    const auto message = QDBusMessage::createMethodCall("org.kde.keyboard", "/Layouts",
+                                                       "org.kde.KeyboardLayouts", "switchToNextLayout");
+    auto *call = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message, 2000), owner);
+    QObject::connect(call, &QDBusPendingCallWatcher::finished, owner,
+                     [done = std::move(done)](QDBusPendingCallWatcher *reply) {
+        const auto args = reply->reply().arguments();
+        const bool ok = !reply->isError() && (args.isEmpty() || args.first().toBool());
+        reply->deleteLater();
+        done(ok);
+    });
+}
+
+QString readError() {
+    return pt::tr("Немає тексту або не вдалося прочитати буфер обміну.",
+                  "No text available or the clipboard could not be read.");
+}
+
+QString switchError() {
+    return pt::tr("Текст скопійовано, але KWin не змінив розкладку.",
+                  "Text copied, but KWin could not switch the keyboard layout.");
 }
 
 void notify(const QString &title, const QString &body) {
     QProcess::startDetached("notify-send", {"-a", "KDE PowerToys", "-i", "preferences-desktop-keyboard", title, body});
 }
 
+// QTextDocument::toPlainText folds NBSP; preserve imported line endings too
+// until the user actually changes the document.
+class SourceEdit : public QPlainTextEdit {
+    QString original_;
+    bool loading_ = false;
+public:
+    SourceEdit() {
+        connect(this, &QPlainTextEdit::textChanged, this, [this] {
+            if (!loading_) original_.clear();
+        });
+    }
+    void load(const QString &text) {
+        original_ = text;
+        loading_ = true;
+        setPlainText(text);
+        loading_ = false;
+    }
+    QString source() const {
+        if (!original_.isNull()) return original_;
+        return document()->toRawText().replace(QChar::ParagraphSeparator, '\n');
+    }
+protected:
+    void insertFromMimeData(const QMimeData *source) override {
+        const auto cursor = textCursor();
+        if (!source->hasText() || cursor.selectionStart() != 0 ||
+            cursor.selectionEnd() != document()->characterCount() - 1) {
+            QPlainTextEdit::insertFromMimeData(source);
+            return;
+        }
+        original_ = source->text();
+        loading_ = true;
+        insertPlainText(original_);
+        loading_ = false;
+    }
+};
+
 class TyposWindow final : public QWidget {
     Q_OBJECT
 public:
-    TyposWindow() {
+    explicit TyposWindow(const QString &input) {
         setProperty("ptRoot", true);
         setWindowTitle(pt::tr("Розумний текст і розкладка · KDE PowerToys", "Smart Text & Layout · KDE PowerToys"));
         setWindowIcon(QIcon::fromTheme("preferences-desktop-keyboard"));
         resize(880, 620);
-        setMinimumSize(720, 520);
 
         auto *root = new QVBoxLayout(this);
         root->setContentsMargins(16, 16, 16, 16);
@@ -419,8 +486,7 @@ public:
         root->addWidget(pt::makeHeader(
             "preferences-desktop-keyboard",
             pt::tr("Розумний текст і розкладка", "Smart Text & Layout"),
-            pt::tr("Виправлення розкладки QWERTY ↔ ЙЦУКЕН, очищення URL від трекерів і швидкі текстові трансформації.",
-                   "Fix mistyped QWERTY ↔ Ukrainian/Russian text, strip URL trackers & invisible Unicode, and transform text."),
+            {},
             {pullBtn, switchBtn}));
 
         smartBanner_ = new QFrame();
@@ -438,6 +504,7 @@ public:
         auto *banRefresh = new QToolButton();
         banRefresh->setIcon(QIcon::fromTheme("view-refresh"));
         banRefresh->setToolTip(pt::tr("Перевірити буфер обміну", "Re-scan clipboard"));
+        banRefresh->setAccessibleName(banRefresh->toolTip());
         banLay->addWidget(banIcon);
         banLay->addWidget(smartBannerText_, 1);
         banLay->addWidget(smartBannerBtn_);
@@ -447,45 +514,115 @@ public:
 
         tabs_ = new QTabWidget();
         tabs_->addTab(buildLayoutTab(), QIcon::fromTheme("input-keyboard"),
-                      pt::tr("Виправлення розкладки", "Layout Fixer"));
+                      pt::tr("Розкладка", "Layout Fixer"));
         tabs_->addTab(buildCleanTab(), QIcon::fromTheme("edit-clear"),
-                      pt::tr("Чисте вставлення й URL", "Clean Paste && URLs"));
+                      pt::tr("Очищення", "Clean Paste"));
         tabs_->addTab(buildTransformTab(), QIcon::fromTheme("format-text-uppercase"),
-                      pt::tr("Текстові трансформації", "Text Transforms"));
+                      pt::tr("Перетворення", "Text Transforms"));
         root->addWidget(tabs_, 1);
 
-        auto *footer = new QHBoxLayout();
-        status_ = new QLabel(pt::tr("Гарячі клавіші: Ctrl+C → Meta+Shift+K (виправити) або Meta+Shift+U (очистити) → Ctrl+V",
-                                    "Instant flow: Ctrl+C → Meta+Shift+K (fix layout) or Meta+Shift+U (clean paste) → Ctrl+V"));
+        status_ = new QLabel(pt::tr("Ctrl+Enter — копіювати результат", "Ctrl+Enter to copy the result"));
         status_->setProperty("ptMuted", true);
-        footer->addWidget(status_, 1);
-        root->addLayout(footer);
+        status_->setTextFormat(Qt::PlainText);
+        status_->setWordWrap(true);
+        root->addWidget(status_);
+
+        for (auto *edit : {layoutIn_, cleanIn_, transEdit_}) {
+            connect(edit, &QPlainTextEdit::textChanged, smartBanner_, &QWidget::hide);
+        }
+        for (auto *option : {cbTrackers_, cbInvisible_, cbCollapse_, cbTrim_})
+            connect(option, &QCheckBox::toggled, smartBanner_, &QWidget::hide);
+        connect(dirGroup_, &QButtonGroup::idClicked, smartBanner_, &QWidget::hide);
 
         connect(pullBtn, &QPushButton::clicked, this, &TyposWindow::pullFromClipboardToActiveTab);
         connect(switchBtn, &QPushButton::clicked, this, [this] {
-            if (switchKeyboardLayout()) {
-                status_->setText(pt::tr("Розкладку клавіатури KWin перемкнуто.", "KWin keyboard layout switched."));
-            } else {
-                status_->setText(pt::tr("Не вдалося перемкнути розкладку через KWin D-Bus.", "Could not switch layout via KWin D-Bus."));
-            }
+            switchKeyboardLayout(this, [this](bool ok) {
+                status_->setText(ok ? pt::tr("Розкладку клавіатури KWin перемкнуто.", "KWin keyboard layout switched.")
+                                    : pt::tr("Не вдалося перемкнути розкладку через KWin D-Bus.", "Could not switch layout via KWin D-Bus."));
+            });
         });
-        connect(banRefresh, &QToolButton::clicked, this, [this] { scanClipboardBanner(readClipboardText()); });
+        connect(banRefresh, &QToolButton::clicked, this, [this] { requestClipboard(nullptr); });
         connect(smartBannerBtn_, &QPushButton::clicked, this, &TyposWindow::applySmartBannerAction);
 
-        const QString clip = readClipboardText();
-        if (!clip.isEmpty() && clip.size() < 8192) {
-            layoutIn_->setPlainText(clip);
-            cleanIn_->setPlainText(clip);
-            transEdit_->setPlainText(clip);
-            const auto rep = cleanTextDetailed(clip);
-            if (!rep.removedTrackers.isEmpty() || rep.invisibleCount > 0) {
-                tabs_->setCurrentIndex(1);
-            }
-        }
-        scanClipboardBanner(clip);
+        if (input.isNull()) requestClipboard(nullptr, true);
+        else loadEditors(input);
+        layoutIn_->setFocus();
+    }
+
+protected:
+    void closeEvent(QCloseEvent *event) override {
+        if (!copyBusy_) return QWidget::closeEvent(event);
+        closePending_ = true;
+        event->ignore();
     }
 
 private:
+    void loadEditors(const QString &text) {
+        layoutIn_->load(text);
+        cleanIn_->load(text);
+        transEdit_->load(text);
+    }
+
+    void finishCopy(const QString &message) {
+        copyBusy_ = false;
+        status_->setText(message);
+        if (closePending_) close();
+    }
+    void requestClipboard(SourceEdit *target, bool initial = false) {
+        const auto request = ++readRequest_;
+        const int revision = target ? target->document()->revision() : 0;
+        readClipboardText(this, [this, request, target, revision, initial](const QString &clip) {
+            if (request != readRequest_) return;
+            if (clip.isEmpty()) {
+                smartBanner_->hide();
+                if (!initial) status_->setText(readError());
+                return;
+            }
+            if (initial) {
+                if (!layoutIn_->document()->isEmpty() || !cleanIn_->document()->isEmpty() ||
+                    !transEdit_->document()->isEmpty()) return;
+                if (clip.size() > 8192) {
+                    status_->setText(pt::tr("Великий текст. Натисніть «З буфера», щоб завантажити його.",
+                                            "Large clipboard. Choose From Clipboard to load it."));
+                    return;
+                }
+                loadEditors(clip);
+            } else if (target) {
+                if (target->document()->revision() != revision) return;
+                target->load(clip);
+                target->setFocus();
+                status_->setText(pt::tr("Текст завантажено з буфера обміну.", "Loaded text from clipboard."));
+            }
+            scanClipboardBanner(clip);
+            if (initial && !bannerFixedResult_.isEmpty() && !bannerSwitchLayout_) {
+                tabs_->setCurrentIndex(1);
+                cleanIn_->setFocus();
+            }
+        });
+    }
+
+    void copyText(const QString &text, const QString &message, bool changeLayout = false, bool banner = false) {
+        if (copyBusy_) {
+            status_->setText(pt::tr("Зачекайте завершення копіювання.", "Wait for the current copy to finish."));
+            return;
+        }
+        if (text.isEmpty()) {
+            status_->setText(pt::tr("Немає тексту для копіювання.", "No text to copy."));
+            return;
+        }
+        ++readRequest_;
+        copyBusy_ = true;
+        status_->setText(pt::tr("Копіювання…", "Copying…"));
+        pt::writeClipboardText(this, text, [this, message, changeLayout, banner](bool ok) {
+            if (!ok) return finishCopy(pt::copyError());
+            if (banner) smartBanner_->hide();
+            if (!changeLayout) return finishCopy(message);
+            switchKeyboardLayout(this, [this, message](bool switched) {
+                finishCopy(switched ? message : switchError());
+            });
+        });
+    }
+
     QWidget *buildLayoutTab() {
         auto *w = new QWidget();
         auto *lay = new QVBoxLayout(w);
@@ -499,8 +636,8 @@ private:
 
         const QList<QPair<QString, int>> dirs = {
             {pt::tr("Авто (EN ↔ UK)", "Auto (EN ↔ UK)"), static_cast<int>(Direction::Auto)},
-            {pt::tr("EN → UK (ЙЦУКЕН)", "EN → UK"), static_cast<int>(Direction::EnToUk)},
-            {pt::tr("UK/RU → EN (QWERTY)", "UK/RU → EN"), static_cast<int>(Direction::UkToEn)},
+            {"EN → UK", static_cast<int>(Direction::EnToUk)},
+            {"UK/RU → EN", static_cast<int>(Direction::UkToEn)},
             {pt::tr("EN → RU", "EN → RU"), static_cast<int>(Direction::EnToRu)},
         };
         for (int i = 0; i < dirs.size(); ++i) {
@@ -513,23 +650,16 @@ private:
         }
         bar->addStretch();
 
-        auto *exLbl = new QLabel(pt::tr("Приклади:", "Try:"));
-        exLbl->setProperty("ptMuted", true);
-        bar->addWidget(exLbl);
-
-        auto addExample = [&](const QString &label, const QString &sample) {
-            auto *b = new QPushButton(label);
-            b->setProperty("ptChip", true);
-            connect(b, &QPushButton::clicked, this, [this, sample] {
-                if (auto *autoBtn = dirGroup_->button(static_cast<int>(Direction::Auto))) {
-                    autoBtn->setChecked(true);
-                }
-                layoutIn_->setPlainText(sample);
+        auto *examples = new QPushButton(pt::tr("Приклади", "Examples"));
+        auto *menu = new QMenu(examples);
+        for (const QString &sample : QStringList{"ghbdsn cdsn!", "Руддщ цщкдв!"}) {
+            menu->addAction(sample, [this, sample] {
+                dirGroup_->button(static_cast<int>(Direction::Auto))->setChecked(true);
+                layoutIn_->load(sample);
             });
-            bar->addWidget(b);
-        };
-        addExample("ghbdsn cdsn", "ghbdsn cdsn!");
-        addExample("Руддщ цщкдв", "Руддщ цщкдв!");
+        }
+        examples->setMenu(menu);
+        bar->addWidget(examples);
         lay->addLayout(bar);
 
         auto *panes = new QHBoxLayout();
@@ -546,7 +676,8 @@ private:
         inHeader->addStretch();
         inHeader->addWidget(layoutInCount_);
         leftLay->addLayout(inHeader);
-        layoutIn_ = new QPlainTextEdit();
+        layoutIn_ = new SourceEdit();
+        layoutIn_->setAccessibleName(pt::tr("Вхідний текст", "Input text"));
         layoutIn_->setPlaceholderText(pt::tr("Вставте текст, набраний не тією розкладкою (напр. ghbdsn)...",
                                              "Type or paste mistyped text (e.g. ghbdsn)..."));
         leftLay->addWidget(layoutIn_, 1);
@@ -556,7 +687,8 @@ private:
         auto *swapBtn = new QToolButton();
         swapBtn->setText("⇄");
         swapBtn->setToolTip(pt::tr("Поміняти місцями вхід і результат", "Swap input and output"));
-        swapBtn->setFixedSize(36, 36);
+        swapBtn->setAccessibleName(swapBtn->toolTip());
+        swapBtn->setMinimumSize(36, 36);
         swapCol->addWidget(swapBtn);
         swapCol->addStretch();
 
@@ -572,6 +704,7 @@ private:
         outHeader->addWidget(layoutDirBadge_);
         rightLay->addLayout(outHeader);
         layoutOut_ = new QPlainTextEdit();
+        layoutOut_->setAccessibleName(pt::tr("Виправлений текст", "Fixed text"));
         layoutOut_->setReadOnly(true);
         rightLay->addWidget(layoutOut_, 1);
 
@@ -583,10 +716,11 @@ private:
         auto *actions = new QHBoxLayout();
         auto *clearBtn = new QPushButton(QIcon::fromTheme("edit-clear"), pt::tr("Очистити", "Clear"));
         auto *copySwitchBtn = new QPushButton(QIcon::fromTheme("object-flip-horizontal"),
-                                              pt::tr("Копіювати + змінити розкладку", "Copy + Switch Layout"));
+                                              pt::tr("Копіювати й перемкнути", "Copy + Switch Layout"));
         auto *copyBtn = new QPushButton(QIcon::fromTheme("edit-copy"),
                                         pt::tr("Копіювати результат", "Copy Result"));
         copyBtn->setProperty("ptPrimary", true);
+        copyBtn->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Return));
         actions->addWidget(clearBtn);
         actions->addStretch();
         actions->addWidget(copySwitchBtn);
@@ -596,7 +730,7 @@ private:
         connect(layoutIn_, &QPlainTextEdit::textChanged, this, &TyposWindow::recomputeLayout);
         connect(dirGroup_, &QButtonGroup::idClicked, this, [this](int) { recomputeLayout(); });
         connect(swapBtn, &QToolButton::clicked, this, [this] {
-            const QString out = layoutOut_->toPlainText();
+            const QString out = layoutResult_;
             if (out.isEmpty()) return;
             const auto curDir = static_cast<Direction>(dirGroup_->checkedId());
             if (curDir == Direction::EnToUk || curDir == Direction::EnToRu) {
@@ -604,20 +738,14 @@ private:
             } else if (curDir == Direction::UkToEn) {
                 if (auto *b = dirGroup_->button(static_cast<int>(Direction::EnToUk))) b->setChecked(true);
             }
-            layoutIn_->setPlainText(out);
+            layoutIn_->load(out);
         });
         connect(clearBtn, &QPushButton::clicked, this, [this] { layoutIn_->clear(); });
         connect(copyBtn, &QPushButton::clicked, this, [this] {
-            const QString res = layoutOut_->toPlainText();
-            if (res.isEmpty()) return;
-            writeClipboardText(res, true);
-            status_->setText(pt::tr("Виправлений текст скопійовано в буфер обміну.", "Fixed text copied to clipboard."));
+            copyText(layoutResult_, pt::tr("Виправлений текст скопійовано в буфер обміну.", "Fixed text copied to clipboard."));
         });
         connect(copySwitchBtn, &QPushButton::clicked, this, [this] {
-            const QString res = layoutOut_->toPlainText();
-            if (!res.isEmpty()) writeClipboardText(res, true);
-            switchKeyboardLayout();
-            status_->setText(pt::tr("Скопійовано і перемкнуто розкладку KWin.", "Copied and switched KWin layout."));
+            copyText(layoutResult_, pt::tr("Скопійовано і перемкнуто розкладку KWin.", "Copied and switched KWin layout."), true);
         });
 
         return w;
@@ -629,34 +757,38 @@ private:
         lay->setContentsMargins(12, 12, 12, 12);
         lay->setSpacing(10);
 
-        auto *opts = new QHBoxLayout();
-        cbTrackers_ = new QCheckBox(pt::tr("Видаляти URL-трекери (utm_*, fbclid, si, gclid…)", "Strip URL trackers (utm_*, fbclid, si, gclid…)"));
+        auto *opts = new QGridLayout();
+        cbTrackers_ = new QCheckBox(pt::tr("Видаляти URL-трекери", "Strip URL trackers"));
         cbTrackers_->setChecked(true);
         cbInvisible_ = new QCheckBox(pt::tr("Невидимі символи та NBSP", "Invisible Unicode && NBSP"));
-        cbInvisible_->setChecked(true);
+        cbInvisible_->setToolTip(pt::tr("Видаляє м’які переноси, пробіли нульової ширини, WORD JOINER і BOM. Замінює NBSP пробілом.",
+                                         "Remove soft hyphens, zero-width spaces, word joiners and BOMs. Replace NBSP with a space."));
         cbCollapse_ = new QCheckBox(pt::tr("Згортати порожні рядки", "Collapse blank lines"));
+        cbTrim_ = new QCheckBox(pt::tr("Обрізати пробіли", "Trim whitespace"));
         auto *exUrlBtn = new QPushButton(pt::tr("Приклад URL", "Sample URL"));
         exUrlBtn->setProperty("ptChip", true);
 
-        opts->addWidget(cbTrackers_);
-        opts->addWidget(cbInvisible_);
-        opts->addWidget(cbCollapse_);
-        opts->addStretch();
-        opts->addWidget(exUrlBtn);
+        opts->addWidget(cbTrackers_, 0, 0);
+        opts->addWidget(cbInvisible_, 0, 1);
+        opts->addWidget(cbCollapse_, 1, 0);
+        opts->addWidget(cbTrim_, 1, 1);
+        opts->addWidget(exUrlBtn, 0, 2, 2, 1);
         lay->addLayout(opts);
 
-        auto *chipCard = pt::makeCard();
-        removedChipsLay_ = new QHBoxLayout(chipCard);
-        removedChipsLay_->setContentsMargins(10, 6, 10, 6);
-        removedChipsLay_->setSpacing(6);
-        lay->addWidget(chipCard);
+        cleanSummary_ = new QLabel;
+        cleanSummary_->setTextFormat(Qt::PlainText);
+        cleanSummary_->setWordWrap(true);
+        cleanSummary_->setProperty("ptMuted", true);
+        lay->addWidget(cleanSummary_);
 
         auto *split = new QSplitter(Qt::Horizontal);
+        split->setChildrenCollapsible(false);
         auto *inCard = pt::makeCard();
         auto *inLay = new QVBoxLayout(inCard);
         inLay->setContentsMargins(10, 10, 10, 10);
         inLay->addWidget(new QLabel(QString("<b>%1</b>").arg(pt::tr("Сирий текст або URL", "Raw Text or URL"))));
-        cleanIn_ = new QPlainTextEdit();
+        cleanIn_ = new SourceEdit();
+        cleanIn_->setAccessibleName(pt::tr("Сирий текст або URL", "Raw text or URL"));
         cleanIn_->setPlaceholderText(pt::tr("Вставте посилання з ?utm_source=...&fbclid=... або текст із невидимими символами",
                                             "Paste a URL with ?utm_source=...&fbclid=... or text with invisible characters"));
         inLay->addWidget(cleanIn_, 1);
@@ -666,6 +798,7 @@ private:
         outLay->setContentsMargins(10, 10, 10, 10);
         outLay->addWidget(new QLabel(QString("<b>%1</b>").arg(pt::tr("Чистий результат", "Cleaned Output"))));
         cleanOut_ = new QPlainTextEdit();
+        cleanOut_->setAccessibleName(pt::tr("Чистий результат", "Cleaned output"));
         cleanOut_->setReadOnly(true);
         outLay->addWidget(cleanOut_, 1);
 
@@ -676,10 +809,9 @@ private:
         lay->addWidget(split, 1);
 
         auto *actions = new QHBoxLayout();
-        auto *pasteBtn = new QPushButton(QIcon::fromTheme("edit-paste"), pt::tr("Вставити з буфера", "Paste Clipboard"));
         auto *copyBtn = new QPushButton(QIcon::fromTheme("edit-copy"), pt::tr("Копіювати чистий текст", "Copy Clean Text"));
         copyBtn->setProperty("ptPrimary", true);
-        actions->addWidget(pasteBtn);
+        copyBtn->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Return));
         actions->addStretch();
         actions->addWidget(copyBtn);
         lay->addLayout(actions);
@@ -688,17 +820,12 @@ private:
         connect(cbTrackers_, &QCheckBox::toggled, this, &TyposWindow::recomputeClean);
         connect(cbInvisible_, &QCheckBox::toggled, this, &TyposWindow::recomputeClean);
         connect(cbCollapse_, &QCheckBox::toggled, this, &TyposWindow::recomputeClean);
+        connect(cbTrim_, &QCheckBox::toggled, this, &TyposWindow::recomputeClean);
         connect(exUrlBtn, &QPushButton::clicked, this, [this] {
-            cleanIn_->setPlainText("https://youtu.be/dQw4w9WgXcQ?si=abc123&utm_source=share&fbclid=IwAR0xyz");
-        });
-        connect(pasteBtn, &QPushButton::clicked, this, [this] {
-            cleanIn_->setPlainText(readClipboardText());
+            cleanIn_->load("https://example.org/article?id=42&utm_source=share&fbclid=abc#intro");
         });
         connect(copyBtn, &QPushButton::clicked, this, [this] {
-            const QString res = cleanOut_->toPlainText();
-            if (res.isEmpty()) return;
-            writeClipboardText(res, true);
-            status_->setText(pt::tr("Очищений текст скопійовано в буфер обміну.", "Cleaned text copied to clipboard."));
+            copyText(cleanResult_, pt::tr("Очищений текст скопійовано в буфер обміну.", "Cleaned text copied to clipboard."));
         });
 
         recomputeClean();
@@ -711,33 +838,41 @@ private:
         lay->setContentsMargins(12, 12, 12, 12);
         lay->setSpacing(10);
 
-        auto *row1 = new QHBoxLayout();
-        row1->setSpacing(6);
-        auto addTx = [&](QHBoxLayout *row, const QString &label, std::function<QString(const QString &)> fn) {
+        auto *grid = new QGridLayout;
+        grid->setSpacing(6);
+        int index = 0;
+        auto addTx = [&](const QString &label, std::function<QString(const QString &)> fn) {
             auto *btn = new QPushButton(label);
             btn->setProperty("ptChip", true);
             connect(btn, &QPushButton::clicked, this, [this, fn, label] {
-                const QString cur = transEdit_->toPlainText();
-                if (cur.isEmpty()) return;
+                const QString cur = transEdit_->source();
+                if (cur.isEmpty()) {
+                    status_->setText(pt::tr("Спершу введіть текст.", "Enter text first."));
+                    transEdit_->setFocus();
+                    return;
+                }
+                const QString result = fn(cur);
+                if (cur == result) {
+                    status_->setText(pt::tr("Текст не змінився.", "Text unchanged."));
+                    return;
+                }
                 transUndoStack_.append(cur);
                 transUndoBtn_->setEnabled(true);
-                transEdit_->setPlainText(fn(cur));
+                loadingTransform_ = true;
+                transEdit_->load(result);
+                loadingTransform_ = false;
                 status_->setText(pt::tr("Застосовано: %1", "Applied: %1").arg(label));
             });
-            row->addWidget(btn);
+            grid->addWidget(btn, index / 3, index % 3);
+            ++index;
         };
 
-        addTx(row1, "lowercase", [](const QString &s) { return s.toLower(); });
-        addTx(row1, "UPPERCASE", [](const QString &s) { return s.toUpper(); });
-        addTx(row1, "Title Case", toTitleCase);
-        addTx(row1, "Sentence case", toSentenceCase);
-        addTx(row1, "iNVERT cASE", invertCase);
-        row1->addStretch();
-        lay->addLayout(row1);
-
-        auto *row2 = new QHBoxLayout();
-        row2->setSpacing(6);
-        addTx(row2, pt::tr("З'єднати рядки", "Join Lines"), [](const QString &s) {
+        addTx(pt::tr("малі літери", "lowercase"), [](const QString &s) { return s.toLower(); });
+        addTx(pt::tr("ВЕЛИКІ ЛІТЕРИ", "UPPERCASE"), [](const QString &s) { return s.toUpper(); });
+        addTx(pt::tr("Змінити регістр", "Invert Case"), invertCase);
+        addTx(pt::tr("Кожне Слово", "Title Case"), toTitleCase);
+        addTx(pt::tr("Як у реченні", "Sentence case"), toSentenceCase);
+        addTx(pt::tr("З'єднати рядки", "Join Lines"), [](const QString &s) {
             QStringList parts;
             for (const QString &line : s.split('\n')) {
                 const QString t = line.trimmed();
@@ -745,35 +880,29 @@ private:
             }
             return parts.join(' ');
         });
-        addTx(row2, pt::tr("Прибрати порожні", "Remove Blank Lines"), [](const QString &s) {
-            QStringList out;
-            for (const QString &line : s.split('\n')) {
-                if (!line.trimmed().isEmpty()) out.append(line);
-            }
-            return out.join('\n');
+        auto transformLines = [&](const QString &label, auto change) {
+            addTx(label, [change](const QString &text) {
+                const QString separator = text.contains("\r\n") ? "\r\n" : "\n";
+                auto lines = text.split(separator);
+                const bool terminated = lines.last().isEmpty();
+                if (terminated) lines.removeLast();
+                change(lines);
+                if (terminated && !lines.isEmpty()) lines.append(QString());
+                return lines.join(separator);
+            });
+        };
+        transformLines(pt::tr("Прибрати порожні", "Remove Blank Lines"), [](QStringList &lines) {
+            lines.removeIf([](const QString &line) { return line.trimmed().isEmpty(); });
         });
-        addTx(row2, pt::tr("Сортувати A→Z", "Sort A→Z"), [](const QString &s) {
-            QStringList lines = s.split('\n');
-            std::sort(lines.begin(), lines.end(), [](const QString &a, const QString &b) {
+        transformLines(pt::tr("Сортувати A→Z", "Sort A→Z"), [](QStringList &lines) {
+            std::stable_sort(lines.begin(), lines.end(), [](const QString &a, const QString &b) {
                 return a.compare(b, Qt::CaseInsensitive) < 0;
             });
-            return lines.join('\n');
         });
-        addTx(row2, pt::tr("Без дублікатів", "Deduplicate"), [](const QString &s) {
-            QStringList out;
-            QSet<QString> seen;
-            for (const QString &line : s.split('\n')) {
-                if (!seen.contains(line)) {
-                    seen.insert(line);
-                    out.append(line);
-                }
-            }
-            return out.join('\n');
-        });
-        addTx(row2, pt::tr("UA → Latin", "UA → Latin"), transliterateUaToLatin);
-        addTx(row2, pt::tr("URL Slug", "URL Slug"), toSlug);
-        row2->addStretch();
-        lay->addLayout(row2);
+        transformLines(pt::tr("Без дублікатів", "Deduplicate"), [](QStringList &lines) { lines.removeDuplicates(); });
+        addTx(pt::tr("Латиницею", "UA → Latin"), transliterateUaToLatin);
+        addTx(pt::tr("Для URL", "URL Slug"), toSlug);
+        lay->addLayout(grid);
 
         auto *edCard = pt::makeCard();
         auto *edLay = new QVBoxLayout(edCard);
@@ -792,38 +921,40 @@ private:
         statsRow->addStretch();
         edLay->addLayout(statsRow);
 
-        transEdit_ = new QPlainTextEdit();
+        transEdit_ = new SourceEdit();
+        transEdit_->setAccessibleName(pt::tr("Текст для перетворення", "Text to transform"));
         transEdit_->setPlaceholderText(pt::tr("Вставте текст для перетворення регістру, сортування, транслітерації або підрахунку слів...",
                                               "Paste text here for case transforms, sorting, deduplication, UA→Latin transliteration, or live word count..."));
         edLay->addWidget(transEdit_, 1);
         lay->addWidget(edCard, 1);
 
         auto *actions = new QHBoxLayout();
-        auto *pasteBtn = new QPushButton(QIcon::fromTheme("edit-paste"), pt::tr("Вставити з буфера", "Paste Clipboard"));
         transUndoBtn_ = new QPushButton(QIcon::fromTheme("edit-undo"), pt::tr("Скасувати крок", "Undo Step"));
         transUndoBtn_->setEnabled(false);
         auto *copyBtn = new QPushButton(QIcon::fromTheme("edit-copy"), pt::tr("Копіювати текст", "Copy Text"));
         copyBtn->setProperty("ptPrimary", true);
-        actions->addWidget(pasteBtn);
+        copyBtn->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Return));
         actions->addWidget(transUndoBtn_);
         actions->addStretch();
         actions->addWidget(copyBtn);
         lay->addLayout(actions);
 
         connect(transEdit_, &QPlainTextEdit::textChanged, this, &TyposWindow::updateTransformStats);
-        connect(pasteBtn, &QPushButton::clicked, this, [this] {
-            transEdit_->setPlainText(readClipboardText());
+        connect(transEdit_, &QPlainTextEdit::textChanged, this, [this] {
+            if (loadingTransform_) return;
+            transUndoStack_.clear();
+            transUndoBtn_->setEnabled(false);
         });
         connect(transUndoBtn_, &QPushButton::clicked, this, [this] {
             if (transUndoStack_.isEmpty()) return;
-            transEdit_->setPlainText(transUndoStack_.takeLast());
+            loadingTransform_ = true;
+            transEdit_->load(transUndoStack_.takeLast());
+            loadingTransform_ = false;
+            status_->setText(pt::tr("Перетворення скасовано.", "Transformation undone."));
             transUndoBtn_->setEnabled(!transUndoStack_.isEmpty());
         });
         connect(copyBtn, &QPushButton::clicked, this, [this] {
-            const QString res = transEdit_->toPlainText();
-            if (res.isEmpty()) return;
-            writeClipboardText(res, true);
-            status_->setText(pt::tr("Текст скопійовано в буфер обміну.", "Text copied to clipboard."));
+            copyText(transEdit_->source(), pt::tr("Текст скопійовано в буфер обміну.", "Text copied to clipboard."));
         });
 
         updateTransformStats();
@@ -831,53 +962,40 @@ private:
     }
 
     void recomputeLayout() {
-        const QString src = layoutIn_->toPlainText();
+        const QString src = layoutIn_->source();
         layoutInCount_->setText(pt::tr("%1 симв.", "%1 chars").arg(src.size()));
         const auto dir = static_cast<Direction>(dirGroup_->checkedId());
         const Direction eff = (dir == Direction::Auto) ? detectDirection(src) : dir;
-        layoutOut_->setPlainText(convertLayout(src, eff));
+        layoutResult_ = convertLayout(src, eff);
+        layoutOut_->setPlainText(layoutResult_);
         if (eff == Direction::EnToUk) layoutDirBadge_->setText("EN → UK");
         else if (eff == Direction::EnToRu) layoutDirBadge_->setText("EN → RU");
         else layoutDirBadge_->setText("UK/RU → EN");
     }
 
     void recomputeClean() {
-        const QString src = cleanIn_->toPlainText();
+        const QString src = cleanIn_->source();
         const auto rep = cleanTextDetailed(
-            src, cbTrackers_->isChecked(), cbInvisible_->isChecked(), cbCollapse_->isChecked(), true);
-        cleanOut_->setPlainText(rep.text);
+            src, cbTrackers_->isChecked(), cbInvisible_->isChecked(), cbCollapse_->isChecked(), cbTrim_->isChecked());
+        cleanResult_ = rep.text;
+        cleanOut_->setPlainText(cleanResult_);
 
-        while (auto *item = removedChipsLay_->takeAt(0)) {
-            delete item->widget();
-            delete item;
-        }
-        bool any = false;
-        for (const QString &trKey : rep.removedTrackers) {
-            removedChipsLay_->addWidget(pt::makeBadge(QString("✓ %1").arg(trKey), "ptBadgeOk"));
-            any = true;
-        }
-        if (rep.invisibleCount > 0) {
-            removedChipsLay_->addWidget(pt::makeBadge(
-                pt::tr("✓ %1 невидимих", "✓ %1 invisible").arg(rep.invisibleCount), "ptBadgeOk"));
-            any = true;
-        }
-        if (rep.nbspCount > 0) {
-            removedChipsLay_->addWidget(pt::makeBadge(
-                pt::tr("✓ %1 NBSP", "✓ %1 NBSP").arg(rep.nbspCount), "ptBadgeOk"));
-            any = true;
-        }
-        if (!any) {
-            auto *lbl = new QLabel(src.isEmpty()
-                                       ? pt::tr("Вставте текст або посилання для аналізу трекерів.", "Paste text or a URL to inspect removed trackers.")
-                                       : pt::tr("✓ Текст вже чистий — трекерів і сміттєвих символів не знайдено.", "✓ Already clean — no trackers or invisible garbage found."));
-            lbl->setProperty("ptMuted", true);
-            removedChipsLay_->addWidget(lbl);
-        }
-        removedChipsLay_->addStretch();
+        QStringList changes;
+        if (!rep.removedTrackers.isEmpty())
+            changes << pt::tr("Видалено трекери: %1", "Removed trackers: %1")
+                           .arg(rep.removedTrackers.size() <= 2 ? rep.removedTrackers.join(", ")
+                                                               : QString::number(rep.removedTrackers.size()));
+        if (rep.invisibleCount) changes << pt::tr("Невидимі: %1", "Invisible: %1").arg(rep.invisibleCount);
+        if (rep.nbspCount) changes << QString("NBSP: %1").arg(rep.nbspCount);
+        cleanSummary_->setToolTip(rep.removedTrackers.join(", "));
+        cleanSummary_->setText(!changes.isEmpty() ? changes.join(" · ")
+            : src.isEmpty() ? pt::tr("Вставте текст або URL.", "Paste text or a URL.")
+            : rep.changed ? pt::tr("Пробіли змінено.", "Whitespace adjusted.")
+                          : pt::tr("Вибрані параметри не змінили текст.", "No changes with the selected options."));
     }
 
     void updateTransformStats() {
-        const QString t = transEdit_->toPlainText();
+        const QString t = transEdit_->source();
         static const QRegularExpression wordRe(QStringLiteral("\\S+"));
         int words = 0;
         auto it = wordRe.globalMatch(t);
@@ -896,16 +1014,11 @@ private:
             return;
         }
         const auto rep = cleanTextDetailed(clip);
-        if (!rep.removedTrackers.isEmpty() || rep.invisibleCount > 0) {
-            QStringList items;
-            for (const QString &k : rep.removedTrackers) items.append(k.toHtmlEscaped());
-            if (rep.invisibleCount > 0) {
-                items.append(pt::tr("%1 невидимих", "%1 invisible chars").arg(rep.invisibleCount).toHtmlEscaped());
-            }
-            smartBannerText_->setText(
-                pt::tr("<b>У буфері обміну виявлено трекери:</b> %1",
-                       "<b>Clipboard contains trackers:</b> %1").arg(items.join(", ")));
+        if (!rep.removedTrackers.isEmpty()) {
+            smartBannerText_->setText(pt::tr("У буфері є посилання з трекерами.", "Clipboard contains tracking links."));
             smartBannerBtn_->setText(pt::tr("Очистити й скопіювати", "Clean && Copy Now"));
+            smartBannerBtn_->setToolTip(pt::tr("Видалити трекери з посилань і скопіювати текст.",
+                                               "Remove tracking parameters and copy the text."));
             bannerFixedResult_ = rep.text;
             bannerSwitchLayout_ = false;
             smartBanner_->setVisible(true);
@@ -920,6 +1033,8 @@ private:
                        "<b>Clipboard looks mistyped:</b> \"%1\" → \"%2\"")
                     .arg(srcPreview.toHtmlEscaped(), dstPreview.toHtmlEscaped()));
             smartBannerBtn_->setText(pt::tr("Виправити й скопіювати", "Fix && Copy Now"));
+            smartBannerBtn_->setToolTip(pt::tr("Скопіювати виправлений текст і змінити розкладку клавіатури.",
+                                               "Copy the corrected text and switch the keyboard layout."));
             bannerFixedResult_ = fixed;
             bannerSwitchLayout_ = true;
             smartBanner_->setVisible(true);
@@ -930,21 +1045,18 @@ private:
 
     void applySmartBannerAction() {
         if (bannerFixedResult_.isEmpty()) return;
-        writeClipboardText(bannerFixedResult_, true);
-        if (bannerSwitchLayout_) switchKeyboardLayout();
-        status_->setText(pt::tr("Буфер обміну оновлено (можна тиснути Ctrl+V).", "Clipboard updated (ready to Ctrl+V)."));
-        smartBanner_->setVisible(false);
+        copyText(bannerFixedResult_, pt::tr("Буфер обміну оновлено (можна тиснути Ctrl+V).", "Clipboard updated (ready to Ctrl+V)."),
+                 bannerSwitchLayout_, true);
     }
 
     void pullFromClipboardToActiveTab() {
-        const QString clip = readClipboardText();
         const int idx = tabs_->currentIndex();
-        if (idx == 0) layoutIn_->setPlainText(clip);
-        else if (idx == 1) cleanIn_->setPlainText(clip);
-        else transEdit_->setPlainText(clip);
-        scanClipboardBanner(clip);
+        requestClipboard(idx == 0 ? layoutIn_ : idx == 1 ? cleanIn_ : transEdit_);
     }
 
+    quint64 readRequest_ = 0;
+    bool copyBusy_ = false, closePending_ = false, loadingTransform_ = false;
+    QString layoutResult_, cleanResult_;
     QTabWidget *tabs_ = nullptr;
     QFrame *smartBanner_ = nullptr;
     QLabel *smartBannerText_ = nullptr;
@@ -953,7 +1065,7 @@ private:
     bool bannerSwitchLayout_ = false;
 
     QButtonGroup *dirGroup_ = nullptr;
-    QPlainTextEdit *layoutIn_ = nullptr;
+    SourceEdit *layoutIn_ = nullptr;
     QPlainTextEdit *layoutOut_ = nullptr;
     QLabel *layoutInCount_ = nullptr;
     QLabel *layoutOutLabel_ = nullptr;
@@ -962,11 +1074,12 @@ private:
     QCheckBox *cbTrackers_ = nullptr;
     QCheckBox *cbInvisible_ = nullptr;
     QCheckBox *cbCollapse_ = nullptr;
-    QHBoxLayout *removedChipsLay_ = nullptr;
-    QPlainTextEdit *cleanIn_ = nullptr;
+    QLabel *cleanSummary_ = nullptr;
+    QCheckBox *cbTrim_ = nullptr;
+    SourceEdit *cleanIn_ = nullptr;
     QPlainTextEdit *cleanOut_ = nullptr;
 
-    QPlainTextEdit *transEdit_ = nullptr;
+    SourceEdit *transEdit_ = nullptr;
     QStringList transUndoStack_;
     QPushButton *transUndoBtn_ = nullptr;
     QLabel *statsWords_ = nullptr;
@@ -980,6 +1093,27 @@ private:
 } // namespace
 
 int main(int argc, char **argv) {
+    // Paste supplies the exact selected UTF-8 bytes through a pipe, never argv
+    // or the global clipboard. This mode has no GUI or clipboard side effects.
+    if (argc == 2) {
+        const QByteArrayView mode(argv[1]);
+        if (mode == "--test-clean") return cleanExamplesPass() ? 0 : 1;
+        if (mode == "--filter-clean" || mode == "--filter-fix") {
+            QFile input, output;
+            if (!input.open(stdin, QIODevice::ReadOnly) || !output.open(stdout, QIODevice::WriteOnly)) return 1;
+            const auto text = decodeText(input.readAll());
+            if (input.error() != QFile::NoError || text.isEmpty()) return 1;
+            const auto bytes = (mode == "--filter-clean" ? cleanText(text) : convertLayout(text)).toUtf8();
+            return !bytes.isEmpty() && output.write(bytes) == bytes.size() && output.flush() ? 0 : 1;
+        }
+        if (mode == "--switch-layout") {
+            QCoreApplication app(argc, argv);
+            QTimer::singleShot(0, &app, [&app] {
+                switchKeyboardLayout(&app, [](bool ok) { QCoreApplication::exit(ok ? 0 : 1); });
+            });
+            return app.exec();
+        }
+    }
     QApplication app(argc, argv);
     app.setApplicationName("pt-typos");
     app.setDesktopFileName("local.kde-powertoys");
@@ -998,35 +1132,37 @@ int main(int argc, char **argv) {
         QTextStream(stdout) << cleanText(input) << '\n';
         return 0;
     }
-    if (args.contains("--fix")) {
-        const QString clip = readClipboardText();
-        if (clip.isEmpty()) {
-            TyposWindow w;
-            w.show();
-            return app.exec();
-        }
-        const QString fixed = convertLayout(clip);
-        writeClipboardText(fixed, true);
-        switchKeyboardLayout();
-        const QString preview = fixed.size() > 80 ? fixed.left(80) + QStringLiteral("…") : fixed;
-        notify(pt::tr("Розкладку виправлено (Ctrl+V)", "Layout Fixed (Ctrl+V)"), preview);
-        return 0;
-    }
-    if (args.contains("--clean")) {
-        const QString clip = readClipboardText();
-        if (clip.isEmpty()) {
-            TyposWindow w;
-            w.show();
-            return app.exec();
-        }
-        const QString cleaned = cleanText(clip);
-        writeClipboardText(cleaned, true);
-        const QString preview = cleaned.size() > 80 ? cleaned.left(80) + QStringLiteral("…") : cleaned;
-        notify(pt::tr("Текст очищено (Ctrl+V)", "Clipboard Cleaned (Ctrl+V)"), preview);
-        return 0;
+    if (args.contains("--fix") || args.contains("--clean")) {
+        const bool fix = args.contains("--fix");
+        const auto finish = [](const QString &message, int code) {
+            if (code) QTextStream(stderr) << message << '\n';
+            notify(pt::tr("Розумний текст і розкладка", "Smart Text & Layout"), message);
+            QCoreApplication::exit(code);
+        };
+        QTimer::singleShot(0, &app, [&app, fix, finish] {
+            readClipboardText(&app, [&app, fix, finish](const QString &clip) {
+                if (clip.isEmpty()) return finish(readError(), 1);
+                pt::writeClipboardText(&app, fix ? convertLayout(clip) : cleanText(clip), [&app, fix, finish](bool ok) {
+                    if (!ok) return finish(pt::copyError(), 1);
+                    if (!fix) return finish(pt::tr("Текст очищено (Ctrl+V)", "Clipboard cleaned (Ctrl+V)"), 0);
+                    switchKeyboardLayout(&app, [finish](bool switched) {
+                        if (!switched) return finish(switchError(), 2);
+                        finish(pt::tr("Розкладку виправлено (Ctrl+V)", "Layout fixed (Ctrl+V)"), 0);
+                    });
+                });
+            });
+        });
+        return app.exec();
     }
 
-    TyposWindow w;
+    QString input;
+    if (args.contains("--stdin")) {
+        QFile file;
+        if (!file.open(stdin, QIODevice::ReadOnly)) return 1;
+        input = decodeText(file.readAll());
+        if (file.error() != QFile::NoError || input.isEmpty()) return 1;
+    }
+    TyposWindow w(input);
     w.show();
     return app.exec();
 }

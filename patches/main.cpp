@@ -1,4 +1,5 @@
 #include <QtWidgets>
+#include <algorithm>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -7,7 +8,7 @@
 namespace {
 
 struct KEntry {
-    QString file, group, key, onVal, offVal; // offVal == "__DELETE__" deletes key
+    QString file, group, key, onVal;
 };
 
 struct PatchDef {
@@ -18,7 +19,6 @@ struct PatchDef {
     QString sumUk, sumEn;
     QString detUk, detEn;
     QList<KEntry> kentries;
-    QString checkFile, checkGroup, checkKey, checkExpected;
 };
 
 constexpr auto kArkMarker = "# Managed by KDE PowerToys (ark_dnd)";
@@ -37,97 +37,6 @@ QString arkLibPath() {
     return "/usr/lib/pt-patches/libpt-ark-dnd.so";
 }
 
-QString kread(const QString &file, const QString &group, const QString &key, const QString &def = {}) {
-    QProcess p;
-    p.start("kreadconfig6", {"--file", file, "--group", group, "--key", key, "--default", def});
-    if (!p.waitForFinished(4000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
-        return def;
-    }
-    return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
-}
-
-bool kwrite(const QString &file, const QString &group, const QString &key, const QString &val, QString *errOut = nullptr) {
-    QStringList args{"--notify", "--file", file, "--group", group, "--key", key};
-    if (val == "__DELETE__") {
-        args << "--delete";
-    } else {
-        if (val == "true" || val == "false") args << "--type" << "bool";
-        args << val;
-    }
-    QProcess p;
-    p.start("kwriteconfig6", args);
-    if (!p.waitForFinished(4000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
-        if (errOut) {
-            const QString se = QString::fromUtf8(p.readAllStandardError()).trimmed();
-            *errOut = QString("kwriteconfig6 failed (%1/%2/%3): %4")
-                          .arg(file, group, key, se.isEmpty() ? p.errorString() : se);
-        }
-        return false;
-    }
-    return true;
-}
-
-QString shSingleQuote(QString s) {
-    s.replace('\'', "'\\''");
-    return "'" + s + "'";
-}
-
-void reloadSubsystem(const QString &kind) {
-    if (kind == "kwin" || kind == "plasma") {
-        QProcess::execute("dbus-send", {"--session", "--type=signal", "/KGlobalSettings",
-                                        "org.kde.KGlobalSettings.notifyChange", "int32:3", "int32:0"});
-        QProcess::execute("qdbus6", {"org.kde.KWin", "/KWin", "org.kde.KWin.reconfigure"});
-    } else if (kind == "klipper") {
-        QProcess::execute("qdbus6", {"org.kde.klipper", "/klipper", "org.kde.klipper.klipper.reloadConfig"});
-    } else if (kind == "baloo") {
-        QProcess::startDetached("balooctl6", {"check"});
-    }
-}
-
-bool readFileText(const QString &path, QString &out) {
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) return false;
-    out = QString::fromUtf8(f.readAll());
-    return true;
-}
-
-bool writeFileText(const QString &path, const QString &text, QFile::Permissions perms = {}) {
-    QDir().mkpath(QFileInfo(path).absolutePath());
-    QSaveFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
-    f.write(text.toUtf8());
-    if (!f.commit()) return false;
-    if (perms != QFile::Permissions{}) QFile::setPermissions(path, perms);
-    return true;
-}
-
-bool setManagedBlock(const QString &path, const QString &blockBody, bool enable) {
-    QString existing;
-    readFileText(path, existing);
-    const int s = existing.indexOf(kManagedStart);
-    const int e = existing.indexOf(kManagedEnd);
-    if (s >= 0 && e > s) {
-        int endPos = e + int(strlen(kManagedEnd));
-        if (endPos < existing.size() && existing[endPos] == '\n') ++endPos;
-        existing.remove(s, endPos - s);
-    }
-    if (!enable) {
-        if (existing.trimmed().isEmpty()) {
-            QFile::remove(path);
-            return true;
-        }
-        return writeFileText(path, existing);
-    }
-    if (!existing.isEmpty() && !existing.endsWith('\n')) existing += '\n';
-    existing += QString(kManagedStart) + "\n" + blockBody.trimmed() + "\n" + kManagedEnd + "\n";
-    return writeFileText(path, existing);
-}
-
-bool hasManagedBlock(const QString &path) {
-    QString text;
-    return readFileText(path, text) && text.contains(kManagedStart);
-}
-
 const QList<PatchDef> &allPatches() {
     static const QList<PatchDef> list = {
         {
@@ -137,9 +46,9 @@ const QList<PatchDef> &allPatches() {
             "Ark: Universal Drag & Drop (KDE #408233)",
             "Дозволяє перетягувати файли з архівів Ark напряму в браузери, Telegram, Kate та будь-які програми.",
             "Drag files directly from Ark archives into browsers, Telegram, Kate, and any app accepting file drops.",
-            "Версійно-незалежний Qt6-хук (libpt-ark-dnd.so): використовує публічний D-Bus API Ark і переживає оновлення.",
-            "Version-independent Qt6 hook (libpt-ark-dnd.so): invokes Ark’s public D-Bus API and survives future ark updates.",
-            {}, {}, {}, {}, {}
+            "Змінює локальну команду запуску Ark і ярлик у меню програм. Перетягнуті файли розпаковуються в тимчасову теку сеансу й можуть залишатися там до виходу із системи.",
+            "Changes your local Ark launcher and app menu entry. Dragged files are extracted to the session runtime folder and may remain there until logout.",
+            {}
         },
         {
             "klipper_images", "klipper", "klipper", true,
@@ -151,12 +60,11 @@ const QList<PatchDef> &allPatches() {
             "klipperrc: SaveImages=true, KeepClipboardContents=true, NoEmptyClipboard=true, MaxClipItems=100.",
             "klipperrc: SaveImages=true, KeepClipboardContents=true, NoEmptyClipboard=true, MaxClipItems=100.",
             {
-                {"klipperrc", "General", "SaveImages", "true", "false"},
-                {"klipperrc", "General", "KeepClipboardContents", "true", "true"},
-                {"klipperrc", "General", "NoEmptyClipboard", "true", "true"},
-                {"klipperrc", "General", "MaxClipItems", "100", "20"},
-            },
-            "klipperrc", "General", "SaveImages", "true"
+                {"klipperrc", "General", "SaveImages", "true"},
+                {"klipperrc", "General", "KeepClipboardContents", "true"},
+                {"klipperrc", "General", "NoEmptyClipboard", "true"},
+                {"klipperrc", "General", "MaxClipItems", "100"},
+            }
         },
         {
             "spectacle_instant", "spectacle", "", true,
@@ -168,11 +76,10 @@ const QList<PatchDef> &allPatches() {
             "spectaclerc: clipboardGroup=PostScreenshotCopyImage, autoSaveImage=true, quitAfterSaveCopyExport=true.",
             "spectaclerc: clipboardGroup=PostScreenshotCopyImage, autoSaveImage=true, quitAfterSaveCopyExport=true.",
             {
-                {"spectaclerc", "General", "clipboardGroup", "PostScreenshotCopyImage", "PostScreenshotDoNothing"},
-                {"spectaclerc", "General", "autoSaveImage", "true", "false"},
-                {"spectaclerc", "GuiConfig", "quitAfterSaveCopyExport", "true", "false"},
-            },
-            "spectaclerc", "General", "clipboardGroup", "PostScreenshotCopyImage"
+                {"spectaclerc", "General", "clipboardGroup", "PostScreenshotCopyImage"},
+                {"spectaclerc", "General", "autoSaveImage", "true"},
+                {"spectaclerc", "GuiConfig", "quitAfterSaveCopyExport", "true"},
+            }
         },
         {
             "dolphin_power", "system-file-manager", "", true,
@@ -181,16 +88,15 @@ const QList<PatchDef> &allPatches() {
             "Dolphin: Tabs, Full Path & Large File Thumbnails",
             "Зовнішні теки відкриваються в новій вкладці, видно повний шлях і працюють мініатюри на зовнішніх дисках.",
             "Opens external folders in new tabs, displays full paths, and unlocks thumbnails on external drives.",
-            "dolphinrc: OpenExternallyCalledFolderInNewTab=true, ShowFullPath=true, ShowFullPathInTitlebar=true, MaximumRemoteSize=52428800.",
-            "dolphinrc: OpenExternallyCalledFolderInNewTab=true, ShowFullPath=true, ShowFullPathInTitlebar=true, MaximumRemoteSize=52428800.",
+            "dolphinrc: OpenExternallyCalledFolderInNewTab=true, RememberOpenedTabs=true, ShowFullPath=true, ShowFullPathInTitlebar=true. kdeglobals: MaximumRemoteSize=52428800.",
+            "dolphinrc: OpenExternallyCalledFolderInNewTab=true, RememberOpenedTabs=true, ShowFullPath=true, ShowFullPathInTitlebar=true. kdeglobals: MaximumRemoteSize=52428800.",
             {
-                {"dolphinrc", "General", "OpenExternallyCalledFolderInNewTab", "true", "false"},
-                {"dolphinrc", "General", "RememberOpenedTabs", "true", "true"},
-                {"dolphinrc", "General", "ShowFullPath", "true", "false"},
-                {"dolphinrc", "General", "ShowFullPathInTitlebar", "true", "false"},
-                {"kdeglobals", "PreviewSettings", "MaximumRemoteSize", "52428800", "__DELETE__"},
-            },
-            "dolphinrc", "General", "OpenExternallyCalledFolderInNewTab", "true"
+                {"dolphinrc", "General", "OpenExternallyCalledFolderInNewTab", "true"},
+                {"dolphinrc", "General", "RememberOpenedTabs", "true"},
+                {"dolphinrc", "General", "ShowFullPath", "true"},
+                {"dolphinrc", "General", "ShowFullPathInTitlebar", "true"},
+                {"kdeglobals", "PreviewSettings", "MaximumRemoteSize", "52428800"},
+            }
         },
         {
             "kwin_focus", "preferences-system-windows", "kwin", false,
@@ -199,10 +105,9 @@ const QList<PatchDef> &allPatches() {
             "KWin: Block Focus Stealing (Always On)",
             "KWin не вміє визначати текстові поля на Wayland — коли увімкнено, нові вікна та спливаючі діалоги можуть лишатися позаду навіть коли ви не друкуєте.",
             "KWin cannot detect text inputs on Wayland — when enabled, new windows and popups may stay behind even when you are not typing.",
-            "Увімк.: FocusStealingPreventionLevel=2 (Medium) · Вимк.: 0 (None, рекомендовано для миттєвого показу вікон) + живий KWin.reconfigure.",
-            "On: FocusStealingPreventionLevel=2 (Medium) · Off: 0 (None, recommended so popups/apps always come to front) + live KWin.reconfigure.",
-            {{"kwinrc", "Windows", "FocusStealingPreventionLevel", "2", "0"}},
-            "kwinrc", "Windows", "FocusStealingPreventionLevel", "2"
+            "FocusStealingPreventionLevel=2 (Medium). Вимкнення відновлює попереднє значення.",
+            "FocusStealingPreventionLevel=2 (Medium). Reverting restores the previous value.",
+            {{"kwinrc", "Windows", "FocusStealingPreventionLevel", "2"}}
         },
         {
             "kwin_center", "window-new", "kwin", true,
@@ -213,8 +118,7 @@ const QList<PatchDef> &allPatches() {
             "Places newly opened windows neatly centered on the active monitor.",
             "kwinrc [Windows]: Placement=Centered + живий KWin.reconfigure.",
             "kwinrc [Windows]: Placement=Centered + live KWin.reconfigure.",
-            {{"kwinrc", "Windows", "Placement", "Centered", "__DELETE__"}},
-            "kwinrc", "Windows", "Placement", "Centered"
+            {{"kwinrc", "Windows", "Placement", "Centered"}}
         },
         {
             "portal_everywhere", "document-open-folder", "", true,
@@ -225,7 +129,7 @@ const QList<PatchDef> &allPatches() {
             "Forces GTK and cross-toolkit apps to use Plasma’s native KDE file picker with Places and previews.",
             "~/.config/environment.d/90-kde-powertoys-portal.conf: GTK_USE_PORTAL=1 (діє після повторного входу).",
             "~/.config/environment.d/90-kde-powertoys-portal.conf: GTK_USE_PORTAL=1 (takes effect on next login).",
-            {}, {}, {}, {}, {}
+            {}
         },
         {
             "electron_wayland", "preferences-desktop-display", "", true,
@@ -236,7 +140,7 @@ const QList<PatchDef> &allPatches() {
             "Eliminates blurry XWayland text and broken Wayland IME in Electron, Chromium, and VS Code.",
             "Керований блок --ozone-platform-hint=auto --enable-wayland-ime у ~/.config/{electron,code,chromium}-flags.conf.",
             "Managed --ozone-platform-hint=auto --enable-wayland-ime block in ~/.config/{electron,code,chromium}-flags.conf.",
-            {}, {}, {}, {}, {}
+            {}
         },
         {
             "tame_baloo", "edit-find", "baloo", true,
@@ -250,9 +154,8 @@ const QList<PatchDef> &allPatches() {
             {
                 {"baloofilerc", "General", "exclude filters",
                  "*~,*.part,*.o,*.la,*.lo,*.loT,*.moc,moc_*.cpp,qrc_*.cpp,ui_*.h,cmake_install.cmake,CMakeCache.txt,CTestTestfile.cmake,libtool,config.status,confdefs.h,autom4te,conftest,confstat,Makefile.am,*.gcode,.ninja_deps,.ninja_log,build.ninja,*.csproj,*.m4,*.rej,*.gmo,*.pc,*.omf,*.aux,*.tmp,*.po,*.vm*,*.nvram,*.rcore,*.swp,*.swap,lzo,litmain.sh,*.orig,.histfile.*,.xsession-errors*,*.map,*.so,*.a,*.db,*.qrc,*.ini,*.init,*.img,*.vdi,*.vbox*,vbox.log,*.qcow2,*.vmdk,*.vhd,*.vhdx,*.sql,*.sql.gz,*.ytdl,*.class,*.pyc,*.pyo,*.elc,*.qmlc,*.jsc,*.fastq,*.fq,*.gb,*.fasta,*.fna,*.gbff,*.faa,po,CVS,.svn,.git,_darcs,.bzr,.hg,CMakeFiles,CMakeTmp,CMakeTmpQmake,.moc,.obj,.pch,.uic,.npm,.yarn,.yarn-cache,__pycache__,node_modules,node_packages,nbproject,.venv,venv,build,target,.cargo,*.gguf,*.safetensors,*.pth,*.ckpt",
-                 "__DELETE__"},
-            },
-            "baloofilerc", "General", "exclude filters", ""
+                },
+            }
         },
         {
             "okular_power", "okular", "", true,
@@ -264,10 +167,9 @@ const QList<PatchDef> &allPatches() {
             "okularpartrc [General]: ObeyDRM=false; okularrc [General]: ShellOpenFileInTabs=true.",
             "okularpartrc [General]: ObeyDRM=false; okularrc [General]: ShellOpenFileInTabs=true.",
             {
-                {"okularpartrc", "General", "ObeyDRM", "false", "true"},
-                {"okularrc", "General", "ShellOpenFileInTabs", "true", "false"},
-            },
-            "okularpartrc", "General", "ObeyDRM", "false"
+                {"okularpartrc", "General", "ObeyDRM", "false"},
+                {"okularrc", "General", "ShellOpenFileInTabs", "true"},
+            }
         },
         {
             "kate_scratchpad", "kate", "", true,
@@ -279,10 +181,9 @@ const QList<PatchDef> &allPatches() {
             "katerc [General]: Stash new unsaved files=true, Stash unsaved file changes=true.",
             "katerc [General]: Stash new unsaved files=true, Stash unsaved file changes=true.",
             {
-                {"katerc", "General", "Stash new unsaved files", "true", "false"},
-                {"katerc", "General", "Stash unsaved file changes", "true", "false"},
-            },
-            "katerc", "General", "Stash new unsaved files", "true"
+                {"katerc", "General", "Stash new unsaved files", "true"},
+                {"katerc", "General", "Stash unsaved file changes", "true"},
+            }
         },
         {
             "mime_repair", "inode-directory", "", true,
@@ -293,8 +194,7 @@ const QList<PatchDef> &allPatches() {
             "Repairs hijacked inode/directory associations when VS Code, Wine, or Flatpaks steal folder opening.",
             "mimeapps.list [Default Applications]: inode/directory=org.kde.dolphin.desktop.",
             "mimeapps.list [Default Applications]: inode/directory=org.kde.dolphin.desktop.",
-            {{"mimeapps.list", "Default Applications", "inode/directory", "org.kde.dolphin.desktop", "__DELETE__"}},
-            "mimeapps.list", "Default Applications", "inode/directory", "org.kde.dolphin.desktop"
+            {{"mimeapps.list", "Default Applications", "inode/directory", "org.kde.dolphin.desktop"}}
         },
         {
             "kwin_snappy", "preferences-desktop-effects", "plasma", false,
@@ -305,8 +205,7 @@ const QList<PatchDef> &allPatches() {
             "Makes window, menu, and Plasma animations twice as fast for a snappier feel while staying smooth.",
             "kdeglobals [KDE]: AnimationDurationFactor=0.5 з --notify + KGlobalSettings.notifyChange + KWin.reconfigure.",
             "kdeglobals [KDE]: AnimationDurationFactor=0.5 with --notify + KGlobalSettings.notifyChange + KWin.reconfigure.",
-            {{"kdeglobals", "KDE", "AnimationDurationFactor", "0.5", "__DELETE__"}},
-            "kdeglobals", "KDE", "AnimationDurationFactor", "0.5"
+            {{"kdeglobals", "KDE", "AnimationDurationFactor", "0.5"}}
         },
         {
             "wayland_no_midpaste", "input-mouse", "kwin", false,
@@ -318,213 +217,536 @@ const QList<PatchDef> &allPatches() {
             "kwinrc EnablePrimarySelection=false + gtk-3/4 gtk-enable-primary-paste=false + klipperrc SaveSelection=false + живий нейтралізатор у фоні.",
             "kwinrc EnablePrimarySelection=false + gtk-3/4 gtk-enable-primary-paste=false + klipperrc SaveSelection=false + live background neutralizer.",
             {
-                {"kwinrc", "Wayland", "EnablePrimarySelection", "false", "true"},
-                {"klipperrc", "General", "SaveSelection", "false", "true"},
-                {"klipperrc", "General", "SyncClipboards", "false", "false"},
-            },
-            "kwinrc", "Wayland", "EnablePrimarySelection", "false"
+                {"kwinrc", "Wayland", "EnablePrimarySelection", "false"},
+                {"klipperrc", "General", "SaveSelection", "false"},
+                {"klipperrc", "General", "SyncClipboards", "false"},
+                {"gtk-3.0/settings.ini", "Settings", "gtk-enable-primary-paste", "false"},
+                {"gtk-4.0/settings.ini", "Settings", "gtk-enable-primary-paste", "false"},
+            }
         },
     };
     return list;
 }
 
-bool isApplied(const QString &id) {
-    if (id == "ark_dnd") {
+// A null value means absent, never an empty string. File snapshots include the
+// original bytes and mode so even a non-text Ark wrapper can be restored.
+enum class Kind { Key, Block, ArkFile, ArkPreference, PrimaryPaste };
+struct Target {
+    Kind kind;
+    QString name;
+    QString group, key;
+    QString expected;
+};
+
+QString configRoot() {
+    return QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+}
+
+QString statePath() {
+    return configRoot() + "/kde-powertoys/patches.json";
+}
+
+bool command(const QString &program, const QStringList &args, QString &error, QString *output = nullptr) {
+    QProcess proc;
+    proc.start(program, args);
+    if (!proc.waitForFinished(5000) || proc.exitStatus() != QProcess::NormalExit || proc.exitCode()) {
+        const auto detail = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+        error = program + ": " + (detail.isEmpty()
+            ? (proc.state() == QProcess::NotRunning && proc.exitCode() != 0
+                ? pt::tr("Код виходу %1", "Exit code %1").arg(proc.exitCode()) : proc.errorString())
+            : detail);
+        if (proc.state() != QProcess::NotRunning) {
+            proc.kill();
+            proc.waitForFinished(1000);
+        }
+        return false;
+    }
+    if (output) {
+        *output = QString::fromUtf8(proc.readAllStandardOutput());
+        if (output->endsWith('\n')) output->chop(1);
+    }
+    return true;
+}
+
+bool readBytes(const QString &path, QByteArray &bytes, QString &error) {
+    QFile file(path);
+    if (file.open(QIODevice::ReadOnly)) {
+        bytes = file.readAll();
+        if (file.error() == QFileDevice::NoError) return true;
+    }
+    error = path + ": " + file.errorString();
+    return false;
+}
+
+bool saveBytes(const QString &path, const QByteArray &bytes, QFile::Permissions mode, QString &error) {
+    if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
+        error = pt::tr("Не вдалося створити теку для %1", "Cannot create directory for %1").arg(path);
+        return false;
+    }
+    QSaveFile file(path);
+    if (file.open(QIODevice::WriteOnly) && file.setPermissions(mode) &&
+        file.write(bytes) == bytes.size() && file.commit()) return true;
+    error = path + ": " + file.errorString();
+    return false;
+}
+
+QJsonObject fileValue(const QByteArray &bytes, QFile::Permissions mode) {
+    return {{"data", QString::fromLatin1(bytes.toBase64())}, {"mode", int(mode)}};
+}
+
+QByteArray contents(const QJsonValue &value) {
+    return QByteArray::fromBase64(value.toObject().value("data").toString().toLatin1());
+}
+
+constexpr auto ownerRW = QFile::ReadOwner | QFile::WriteOwner;
+constexpr auto normalMode = ownerRW | QFile::ReadGroup | QFile::ReadOther;
+constexpr auto executableMode = normalMode | QFile::ExeOwner | QFile::ExeGroup | QFile::ExeOther;
+constexpr auto modeMask = executableMode | QFile::WriteGroup | QFile::WriteOther;
+
+QFile::Permissions permissions(const QJsonValue &value) {
+    return QFile::Permissions::fromInt(value.toObject().value("mode").toInt(int(normalMode)));
+}
+
+QStringList keyArgs(const Target &t) {
+    return {"--file", t.name, "--group", t.group, "--key", t.key};
+}
+
+const QString primarySchema = QStringLiteral("org.gnome.desktop.interface");
+const QString primaryKey = QStringLiteral("gtk-enable-primary-paste");
+
+bool readTarget(const Target &t, QJsonValue &value, QString &error) {
+    value = QJsonValue::Null;
+    if (t.kind == Kind::Key) {
+        const auto missing = QUuid::createUuid().toString();
+        QString text;
+        if (!command("kreadconfig6", keyArgs(t) << "--default" << missing, error, &text)) return false;
+        if (text != missing) value = text;
+    } else if (t.kind == Kind::PrimaryPaste) {
+        QString text;
+        if (!command("dconf", {"read", t.name}, error, &text)) return false;
+        if (!text.isEmpty()) value = text;
+    } else if (t.kind == Kind::ArkPreference) {
         QSettings s("KDEPowerToys", "kde-powertoys");
-        const bool enabled = s.value("patches/ark_dnd", true).toBool();
-        QString txt;
-        const QString bin = QDir::homePath() + "/.local/bin/ark";
-        return enabled && QFileInfo::exists(arkLibPath()) && QFileInfo(bin).isExecutable() &&
-               readFileText(bin, txt) && txt.contains("libpt-ark-dnd.so");
+        s.setFallbacksEnabled(false);
+        if (s.contains(t.name)) value = s.value(t.name).toString();
+        if (s.status() != QSettings::NoError) {
+            error = s.fileName();
+            return false;
+        }
+    } else {
+        const QFileInfo info(t.name);
+        if (info.isSymLink() || (info.exists() && !info.isFile())) {
+            error = pt::tr("Не звичайний файл: %1", "Not a regular file: %1").arg(t.name);
+            return false;
+        }
+        if (!info.exists()) return true;
+        QByteArray bytes;
+        if (!readBytes(t.name, bytes, error)) return false;
+        value = fileValue(bytes, info.permissions() & modeMask);
     }
-    if (id == "portal_everywhere") {
-        return QFileInfo::exists(QDir::homePath() + "/.config/environment.d/90-kde-powertoys-portal.conf");
+    return true;
+}
+
+bool writeTarget(const Target &t, const QJsonValue &value, QString &error) {
+    if (t.kind == Kind::Key) {
+        auto args = keyArgs(t);
+        args << "--notify";
+        if (value.isNull()) args << "--delete";
+        else args << "--" << value.toString();
+        return command("kwriteconfig6", args, error);
     }
-    if (id == "electron_wayland") {
-        return hasManagedBlock(QDir::homePath() + "/.config/electron-flags.conf");
+    if (t.kind == Kind::PrimaryPaste) {
+        QStringList args{value.isNull() ? "reset" : "set", primarySchema, primaryKey};
+        if (!value.isNull()) args << value.toString();
+        return command("gsettings", args, error);
     }
-    if (id == "tame_baloo") {
-        return kread("baloofilerc", "General", "exclude filters").contains("*.safetensors");
+    if (t.kind == Kind::ArkPreference) {
+        QSettings s("KDEPowerToys", "kde-powertoys");
+        if (value.isNull()) s.remove(t.name);
+        else s.setValue(t.name, value.toString());
+        s.sync();
+        if (s.status() == QSettings::NoError) return true;
+        error = s.fileName();
+        return false;
     }
-    for (const auto &p : allPatches()) {
-        if (p.id == id) {
-            return kread(p.checkFile, p.checkGroup, p.checkKey).compare(p.checkExpected, Qt::CaseInsensitive) == 0;
+    const QFileInfo info(t.name);
+    if (info.exists() && !info.isWritable()) {
+        error = pt::tr("Файл лише для читання: %1", "Read-only file: %1").arg(t.name);
+        return false;
+    }
+    if (!value.isNull()) return saveBytes(t.name, contents(value), permissions(value), error);
+    QFile file(t.name);
+    if (file.remove()) return true;
+    error = t.name + ": " + file.errorString();
+    return false;
+}
+
+QList<Target> targets(const PatchDef &patch) {
+    QList<Target> result;
+    for (const auto &e : patch.kentries)
+        result.append(Target{Kind::Key, configRoot() + "/" + e.file, e.group, e.key, e.onVal});
+    if (patch.id == "wayland_no_midpaste")
+        result.append(Target{Kind::PrimaryPaste, "/org/gnome/desktop/interface/gtk-enable-primary-paste", {}, {}, "false"});
+    if (patch.id == "ark_dnd") {
+        const auto bin = QDir::homePath() + "/.local/bin/ark";
+        const auto desk = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+                          + "/applications/org.kde.ark.desktop";
+        result.append(Target{Kind::ArkFile, bin, {}, {}, {}});
+        result.append(Target{Kind::ArkFile, desk, {}, {}, {}});
+        result.append(Target{Kind::ArkPreference, "patches/ark_dnd", {}, {}, "true"});
+    }
+    auto block = [&](const QString &name, const QString &body) {
+        result.append(Target{Kind::Block, configRoot() + "/" + name, {}, {},
+                             QString(kManagedStart) + "\n" + body + "\n" + kManagedEnd + "\n"});
+    };
+    if (patch.id == "portal_everywhere")
+        block("environment.d/90-kde-powertoys-portal.conf", "GTK_USE_PORTAL=1");
+    if (patch.id == "electron_wayland")
+        for (const char *name : {"electron-flags.conf", "code-flags.conf", "chromium-flags.conf"})
+            block(name, "--ozone-platform-hint=auto\n--enable-wayland-ime");
+    return result;
+}
+
+QString arkScript() {
+    QString lib = arkLibPath();
+    lib.replace('\'', "'\\''");
+    return QString(
+        "#!/bin/sh\n%1\nLIB='%2'\n"
+        "if [ ! -r \"$LIB\" ]; then LIB=\"$HOME/.local/lib/pt-patches/libpt-ark-dnd.so\"; fi\n"
+        "if [ ! -r \"$LIB\" ]; then LIB=\"/usr/lib/pt-patches/libpt-ark-dnd.so\"; fi\n"
+        "if [ -r \"$LIB\" ]; then\n    export LD_PRELOAD=\"$LIB${LD_PRELOAD:+:$LD_PRELOAD}\"\nfi\n"
+        "exec /usr/bin/ark \"$@\"\n").arg(kArkMarker, lib);
+}
+
+QString arkExec() {
+    QString bin = QDir::homePath() + "/.local/bin/ark";
+    bin.replace("\\", "\\\\\\\\").replace("\"", "\\\\\"").replace("$", "\\\\$")
+        .replace("`", "\\\\`").replace("%", "%%");
+    return "Exec=\"" + bin + "\"";
+}
+
+bool arkLaunchesWrapper(const QByteArray &bytes) {
+    const auto legacy = "Exec=" + QDir::homePath() + "/.local/bin/ark";
+    bool mainEntry = false;
+    for (const auto &line : QString::fromUtf8(bytes).split('\n')) {
+        if (line.startsWith('[')) mainEntry = line.trimmed() == "[Desktop Entry]";
+        if (mainEntry && line.startsWith("Exec=")) {
+            const auto exec = arkExec();
+            return line == exec || line.startsWith(exec + " ") ||
+                   line == legacy || line.startsWith(legacy + " ");
         }
     }
     return false;
 }
 
-bool setPatch(const QString &id, bool enable, QString *errOut = nullptr) {
-    if (id == "ark_dnd") {
-        const QString bin = QDir::homePath() + "/.local/bin/ark";
-        const QString desk = QDir::homePath() + "/.local/share/applications/org.kde.ark.desktop";
+bool arkDesktop(QJsonValue &value, QString &error) {
+    QByteArray bytes;
+    if (!readBytes("/usr/share/applications/org.kde.ark.desktop", bytes, error)) return false;
+    auto lines = QString::fromUtf8(bytes).split('\n');
+    const QRegularExpression exec("^Exec=(?:/usr/bin/)?ark(?=\\s|$)");
+    for (auto &line : lines) {
+        const auto match = exec.match(line);
+        if (match.hasMatch()) {
+            line.replace(0, match.capturedLength(), arkExec());
+        }
+    }
+    bytes = lines.join('\n').toUtf8();
+    if (!arkLaunchesWrapper(bytes)) {
+        error = pt::tr("Не знайдено команду запуску Ark", "Ark launch command not found");
+        return false;
+    }
+    value = fileValue(bytes, normalMode);
+    return true;
+}
+
+const QStringList devExcludes = {
+    ".git", "__pycache__", "node_modules", "node_packages", ".venv", "venv",
+    "build", "target", ".cargo", "*.gguf", "*.safetensors", "*.pth", "*.ckpt"
+};
+
+bool containsFilter(const QStringList &items, const QString &filter) {
+    return std::any_of(items.cbegin(), items.cend(), [&](const QString &s) { return s.trimmed() == filter; });
+}
+
+bool desired(const Target &t, const QJsonValue &current, QJsonValue &value, QString &error) {
+    if (t.kind == Kind::ArkFile) {
+        if (t.name.endsWith(".desktop")) return arkDesktop(value, error);
+        if (!QFileInfo(arkLibPath()).isReadable()) {
+            error = pt::tr("Недоступна бібліотека: %1", "Library unavailable: %1").arg(arkLibPath());
+            return false;
+        }
+        value = fileValue(arkScript().toUtf8(), executableMode);
+    } else if (t.kind == Kind::Block) {
+        auto bytes = contents(current);
+        const auto block = t.expected.toUtf8();
+        if (bytes.contains(kManagedStart) || bytes.contains(kManagedEnd)) {
+            if (bytes.count(kManagedStart) != 1 || bytes.count(kManagedEnd) != 1 || !bytes.contains(block)) {
+                error = pt::tr("Змінений або неповний блок: %1", "Modified or incomplete block: %1").arg(t.name);
+                return false;
+            }
+            value = current;
+            return true;
+        }
+        if (!bytes.isEmpty() && !bytes.endsWith('\n')) bytes += '\n';
+        bytes += block;
+        value = fileValue(bytes, permissions(current));
+    } else if (t.key == "exclude filters") {
+        auto items = (current.toString().isEmpty() ? t.expected : current.toString()).split(',');
+        for (const auto &filter : devExcludes)
+            if (!containsFilter(items, filter)) items.append(filter);
+        value = items.join(',');
+    } else {
+        value = t.expected;
+    }
+    return true;
+}
+
+QJsonValue restored(const Target &t, const QJsonValue &current, const QJsonObject &record) {
+    const auto before = record.value("before");
+    const auto after = record.value("after");
+    if (current == after) return before;
+    // Only remove our additions from lists/files edited after enable.
+    if (t.key == "exclude filters" && current.isString()) {
+        auto items = current.toString().split(',');
+        const auto original = before.toString().split(',');
+        const auto added = after.toString().split(',');
+        for (const auto &filter : added)
+            if (!containsFilter(original, filter)) items.removeOne(filter);
+        return items.join(',');
+    }
+    if (t.kind == Kind::Block && current.isObject()) {
+        auto bytes = contents(current);
+        const auto block = t.expected.toUtf8();
+        const auto pos = bytes.indexOf(block);
+        if (pos >= 0 && (pos == 0 || bytes.at(pos - 1) == '\n') && bytes.count(block) == 1) {
+            const auto original = contents(before);
+            if (!original.isEmpty() && !original.endsWith('\n') && pos == original.size() + 1 &&
+                bytes.startsWith(original) && pos + block.size() == bytes.size())
+                bytes.remove(pos - 1, block.size() + 1);
+            else
+                bytes.remove(pos, block.size());
+            return fileValue(bytes, permissions(current));
+        }
+    }
+    return current;
+}
+
+bool loadState(QJsonObject &state, QString &error) {
+    if (!QFileInfo::exists(statePath())) return true;
+    QByteArray bytes;
+    if (!readBytes(statePath(), bytes, error)) return false;
+    const auto doc = QJsonDocument::fromJson(bytes);
+    if (!doc.isObject()) {
+        error = pt::tr("Некоректна резервна копія: %1", "Invalid patch backup: %1").arg(statePath());
+        return false;
+    }
+    state = doc.object();
+    return true;
+}
+
+QString targetId(const Target &t) {
+    return t.name + "\n" + t.group + "\n" + t.key;
+}
+
+struct Change {
+    Target target;
+    QJsonValue before, after;
+};
+
+bool stage(const PatchDef &patch, bool enable, QJsonObject &state, QList<Change> &changes, QString &error) {
+    auto records = state.value(patch.id).toObject();
+    if (!enable && records.isEmpty()) return true;
+    for (const auto &t : targets(patch)) {
+        const auto key = targetId(t);
+        const auto old = records.value(key).toObject();
+        if (!enable && old.isEmpty()) continue;
+        QJsonValue current, next;
+        if (!readTarget(t, current, error)) return false;
+        // If the user replaced a managed wrapper, keep both their replacement
+        // and the pre-install file instead of discarding the only backup.
+        if (t.kind == Kind::ArkFile && old.value("before").isObject() &&
+            current != old.value("after") && current != old.value("before")) {
+            auto backup = t;
+            backup.name += ".pre-powertoys";
+            QJsonValue existing;
+            if (!readTarget(backup, existing, error)) return false;
+            if (!existing.isNull() && existing != old.value("before")) {
+                error = pt::tr("Резервна копія вже існує: %1", "Backup already exists: %1").arg(backup.name);
+                return false;
+            }
+            if (existing.isNull()) changes.append(Change{backup, existing, old.value("before")});
+        }
         if (enable) {
-            const QString lib = arkLibPath();
-            if (!QFileInfo::exists(lib)) {
-                if (errOut) *errOut = "Missing library: " + lib;
-                return false;
-            }
-            const QString script = QString(
-                "#!/bin/sh\n%1\nLIB=%2\n"
-                "if [ ! -r \"$LIB\" ]; then LIB=\"$HOME/.local/lib/pt-patches/libpt-ark-dnd.so\"; fi\n"
-                "if [ ! -r \"$LIB\" ]; then LIB=\"/usr/lib/pt-patches/libpt-ark-dnd.so\"; fi\n"
-                "if [ -r \"$LIB\" ]; then\n    export LD_PRELOAD=\"$LIB${LD_PRELOAD:+:$LD_PRELOAD}\"\nfi\n"
-                "exec /usr/bin/ark \"$@\"\n").arg(kArkMarker, shSingleQuote(lib));
-            if (!writeFileText(bin, script,
-                               QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner |
-                               QFile::ReadGroup | QFile::ExeGroup | QFile::ReadOther | QFile::ExeOther)) {
-                if (errOut) *errOut = "Cannot write " + bin;
-                return false;
-            }
-            const QString quotedBin = bin.contains(' ') ? ('"' + bin + '"') : bin;
-            QString sysDesk;
-            if (readFileText("/usr/share/applications/org.kde.ark.desktop", sysDesk)) {
-                QStringList outLines;
-                for (auto line : sysDesk.split('\n')) {
-                    if (line.startsWith("Exec=/usr/bin/ark")) line.replace(0, 17, "Exec=" + quotedBin);
-                    else if (line.startsWith("Exec=ark")) line.replace(0, 8, "Exec=" + quotedBin);
-                    outLines << line;
-                }
-                if (!writeFileText(desk, outLines.join('\n'))) {
-                    if (errOut) *errOut = "Cannot write " + desk;
-                    return false;
-                }
-                QProcess::startDetached("kbuildsycoca6", {});
-            }
+            if (!desired(t, current, next, error)) return false;
+            if (current == next) continue;
+            // On repair use the user's intervening edits as the new baseline.
+            const auto baseline = old.isEmpty() ? current : restored(t, current, old);
+            records.insert(key, QJsonObject{{"before", baseline}, {"after", next}});
         } else {
-            QString txt;
-            if (readFileText(bin, txt) && txt.contains(kArkMarker)) {
-                QFile::remove(bin);
-            }
-            QString dtxt;
-            if (readFileText(desk, dtxt) && dtxt.contains(bin)) {
-                QFile::remove(desk);
-                QProcess::startDetached("kbuildsycoca6", {});
-            }
+            next = restored(t, current, old);
+            records.remove(key);
         }
-        QSettings s("KDEPowerToys", "kde-powertoys");
-        s.setValue("patches/ark_dnd", enable);
-        s.sync();
-        return true;
+        if (current != next) changes.append(Change{t, current, next});
     }
-    if (id == "portal_everywhere") {
-        const QString p = QDir::homePath() + "/.config/environment.d/90-kde-powertoys-portal.conf";
-        if (enable) return writeFileText(p, QString(kManagedStart) + "\nGTK_USE_PORTAL=1\n" + kManagedEnd + "\n");
-        QFile::remove(p);
-        return true;
+    if (records.isEmpty()) state.remove(patch.id);
+    else state.insert(patch.id, records);
+    return true;
+}
+
+bool applyChanges(const QList<Change> &changes, const QJsonObject &original, const QJsonObject &state,
+                  bool enable, QString &error) {
+    const auto save = [&](const QJsonObject &data) {
+        return saveBytes(statePath(), QJsonDocument(data).toJson(QJsonDocument::Compact), ownerRW, error);
+    };
+    // Persist originals before any writes; keep them until a revert commits.
+    if (enable && original != state && !save(state)) return false;
+    qsizetype attempted = 0;
+    for (const auto &change : changes) {
+        QJsonValue actual;
+        if (!readTarget(change.target, actual, error) || actual != change.before) {
+            if (error.isEmpty()) error = pt::tr("Змінено під час операції", "Changed during operation");
+            error.prepend(change.target.name + ": ");
+            break;
+        }
+        ++attempted;
+        if (!writeTarget(change.target, change.after, error) ||
+            !readTarget(change.target, actual, error) || actual != change.after) {
+            if (error.isEmpty()) error = pt::tr("Не вдалося перевірити запис", "Write verification failed");
+            error.prepend(change.target.name + ": ");
+            break;
+        }
     }
-    if (id == "electron_wayland") {
-        const QString flags = "--ozone-platform-hint=auto\n--enable-wayland-ime";
-        bool ok = true;
-        for (const char *name : {"electron-flags.conf", "code-flags.conf", "chromium-flags.conf"}) {
-            ok = setManagedBlock(QDir::homePath() + "/.config/" + name, flags, enable) && ok;
+    if (error.isEmpty() && (enable || original == state || save(state))) return true;
+
+    const QString cause = error;
+    QStringList failures;
+    while (attempted) {
+        const auto &change = changes.at(--attempted);
+        QJsonValue actual;
+        error.clear();
+        if (readTarget(change.target, actual, error)) {
+            if (actual == change.before) continue;
+            if (actual == change.after && writeTarget(change.target, change.before, error) &&
+                readTarget(change.target, actual, error) && actual == change.before) continue;
         }
-        return ok;
+        failures << change.target.name + ": " + error;
     }
-    if (id == "tame_baloo") {
-        const QStringList devExcludes = {
-            ".git", "__pycache__", "node_modules", "node_packages", ".venv", "venv",
-            "build", "target", ".cargo", "*.gguf", "*.safetensors", "*.pth", "*.ckpt"
-        };
-        // Clean up any legacy [Basic Settings] key from older versions
-        kwrite("baloofilerc", "Basic Settings", "exclude filters", "__DELETE__");
-        const QString current = kread("baloofilerc", "General", "exclude filters");
-        QStringList items = current.split(',', Qt::SkipEmptyParts);
-        for (auto &it : items) it = it.trimmed();
-        if (enable) {
-            if (items.isEmpty()) {
-                // Start from KDE Baloo defaults + dev/model excludes
-                for (const auto &p : allPatches()) {
-                    if (p.id == "tame_baloo" && !p.kentries.isEmpty()) {
-                        items = p.kentries.first().onVal.split(',', Qt::SkipEmptyParts);
-                        break;
-                    }
-                }
-            }
-            for (const QString &ex : devExcludes) {
-                if (!items.contains(ex)) items << ex;
-            }
-            if (!kwrite("baloofilerc", "General", "exclude filters", items.join(','), errOut)) return false;
-        } else {
-            for (const QString &ex : devExcludes) items.removeAll(ex);
-            const QString val = items.isEmpty() ? QStringLiteral("__DELETE__") : items.join(',');
-            if (!kwrite("baloofilerc", "General", "exclude filters", val, errOut)) return false;
-        }
-        reloadSubsystem("baloo");
-        return true;
-    }
-    if (id == "wayland_no_midpaste") {
-        if (!kwrite("kwinrc", "Wayland", "EnablePrimarySelection", enable ? "false" : "true", errOut)) return false;
-        if (!kwrite("klipperrc", "General", "SaveSelection", enable ? "false" : "true", errOut)) return false;
-        kwrite("klipperrc", "General", "SyncClipboards", "false");
-        // Clean up legacy Plasma 5 key if written by older PowerToys version
-        kwrite("klipperrc", "General", "IgnoreSelection", "__DELETE__");
-        for (const char *ver : {"gtk-3.0", "gtk-4.0"}) {
-            const QString iniPath = QDir::homePath() + QString("/.config/%1/settings.ini").arg(ver);
-            QString text;
-            readFileText(iniPath, text);
-            QStringList lines = text.isEmpty() ? QStringList{} : text.split('\n');
-            bool inSettings = false, hasSettings = false, replaced = false;
-            int insertIdx = -1;
-            for (int i = 0; i < lines.size(); ++i) {
-                const QString trLine = lines[i].trimmed();
-                if (trLine.startsWith('[') && trLine.endsWith(']')) {
-                    if (inSettings && !replaced && insertIdx < 0) insertIdx = i;
-                    inSettings = (trLine == "[Settings]");
-                    if (inSettings) hasSettings = true;
-                    continue;
-                }
-                if (inSettings && trLine.contains('=')) {
-                    const QString keyName = trLine.section('=', 0, 0).trimmed();
-                    if (keyName == QLatin1String("gtk-enable-primary-paste")) {
-                        lines[i] = QString("gtk-enable-primary-paste=%1").arg(enable ? "false" : "true");
-                        replaced = true;
-                    }
-                }
-            }
-            const QString kv = QString("gtk-enable-primary-paste=%1").arg(enable ? "false" : "true");
-            if (!replaced) {
-                if (!hasSettings) {
-                    lines << "[Settings]" << kv;
-                } else if (insertIdx >= 0) {
-                    lines.insert(insertIdx, kv);
-                } else {
-                    lines << kv;
-                }
-            }
-            if (!writeFileText(iniPath, lines.join('\n').trimmed() + "\n")) {
-                if (errOut) *errOut = "Cannot write " + iniPath;
-                return false;
-            }
-        }
-        QProcess::execute("gsettings", {"set", "org.gnome.desktop.interface", "gtk-enable-primary-paste",
-                                        enable ? "false" : "true"});
-        if (enable) {
-            QProcess::execute("wl-copy", {"--primary", "--clear"});
-        }
-        reloadSubsystem("klipper");
-        reloadSubsystem("kwin");
-        const QString panelBin = QCoreApplication::applicationDirPath() + "/kde-powertoys";
-        if (QFileInfo::exists(panelBin)) {
-            QProcess::startDetached(panelBin, {"--sync-patches"});
-        }
-        return true;
-    }
-    for (const auto &p : allPatches()) {
-        if (p.id != id) continue;
-        for (const auto &e : p.kentries) {
-            if (!kwrite(e.file, e.group, e.key, enable ? e.onVal : e.offVal, errOut)) return false;
-        }
-        reloadSubsystem(p.reload);
-        return true;
-    }
-    if (errOut) *errOut = "Unknown patch: " + id;
+    if (enable && original != state && failures.isEmpty() && !save(original)) failures << error;
+    error = cause;
+    if (!failures.isEmpty())
+        error += pt::tr("\nНе вдалося відкотити: ", "\nRollback failed: ") + failures.join("; ");
     return false;
+}
+
+void reload(const PatchDef &patch, bool enable, QStringList &failures) {
+    auto run = [&](const QString &program, const QStringList &args) {
+        QString error;
+        if (!command(program, args, error)) failures << error;
+    };
+    if (patch.reload == "kwin" || patch.reload == "plasma") {
+        run("dbus-send", {"--session", "--type=signal", "/KGlobalSettings",
+                          "org.kde.KGlobalSettings.notifyChange", "int32:3", "int32:0"});
+        run("qdbus6", {"org.kde.KWin", "/KWin", "org.kde.KWin.reconfigure"});
+    }
+    if (patch.reload == "klipper" || patch.id == "wayland_no_midpaste")
+        run("qdbus6", {"org.kde.klipper", "/klipper", "org.kde.klipper.klipper.reloadConfig"});
+    if (patch.reload == "baloo") run("balooctl6", {"check"});
+    if (patch.id == "ark_dnd") run("kbuildsycoca6", {});
+    if (patch.id == "wayland_no_midpaste") {
+        if (enable) run("wl-copy", {"--primary", "--clear"});
+        const auto panel = QCoreApplication::applicationDirPath() + "/kde-powertoys";
+        if (!QProcess::startDetached(panel, {"--sync-patches"})) failures << panel;
+    }
+}
+
+int configure(const QString &id, bool enable, bool batch) {
+    QString error;
+    QJsonObject original;
+    QDir().mkpath(QFileInfo(statePath()).absolutePath());
+    QLockFile lock(statePath() + ".lock");
+    if (!lock.tryLock())
+        error = pt::tr("Сховище патчів зайняте або недоступне", "Patch storage busy or unavailable");
+    else loadState(original, error);
+    auto state = original;
+    QList<Change> changes;
+    QList<const PatchDef *> affected;
+    bool found = false;
+    for (const auto &patch : allPatches()) {
+        if (!error.isEmpty()) break;
+        if (batch ? (enable && !patch.recommended) : patch.id != id) continue;
+        found = true;
+        const auto count = changes.size();
+        if (!stage(patch, enable, state, changes, error)) {
+            error.prepend(patch.id + ": ");
+            break;
+        }
+        if (changes.size() != count || (!batch && (enable || original.contains(id))))
+            affected << &patch;
+    }
+    if (!found && error.isEmpty()) error = pt::tr("Невідомий патч: ", "Unknown patch: ") + id;
+    if (!error.isEmpty() || !applyChanges(changes, original, state, enable, error)) {
+        QTextStream(stderr) << pt::tr("Помилка конфігурації: ", "Configuration failed: ") << error << '\n';
+        return batch ? 1 : 2;
+    }
+    QStringList failures;
+    for (const auto *patch : affected) reload(*patch, enable, failures);
+    if (failures.isEmpty()) return 0;
+    QTextStream(stderr) << pt::tr("Налаштування збережено. Помилка оновлення: ",
+                                   "Configuration saved. Live reload failed: ") << failures.join("; ") << '\n';
+    return 3;
+}
+
+void inspect(const PatchDef &patch, QJsonObject &object, const QJsonObject &state, QString error) {
+    const bool managed = state.contains(patch.id);
+    bool any = managed, complete = true;
+    for (const auto &t : targets(patch)) {
+        QJsonValue current;
+        QString issue;
+        if (!readTarget(t, current, issue)) {
+            if (error.isEmpty()) error = issue;
+            complete = false;
+            continue;
+        }
+        if (t.kind == Kind::ArkPreference) {
+            complete &= current.isNull() || current.toString() == "true";
+        } else if (t.kind == Kind::ArkFile) {
+            const auto bytes = contents(current);
+            const bool desktop = t.name.endsWith(".desktop");
+            const bool matches = desktop
+                ? arkLaunchesWrapper(bytes)
+                : bytes == arkScript().toUtf8() && QFileInfo(t.name).isExecutable() && QFileInfo(arkLibPath()).isReadable();
+            any |= matches || bytes.contains(kArkMarker);
+            complete &= matches;
+        } else if (t.kind == Kind::Block) {
+            const auto bytes = contents(current);
+            any |= bytes.contains(kManagedStart) || bytes.contains(kManagedEnd);
+            complete &= bytes.count(kManagedStart) == 1 && bytes.count(kManagedEnd) == 1 &&
+                        bytes.contains(t.expected.toUtf8());
+        } else if (t.key == "exclude filters") {
+            const auto items = current.toString().split(',');
+            for (const auto &filter : devExcludes) {
+                const bool match = containsFilter(items, filter);
+                any |= match;
+                complete &= match;
+            }
+        } else {
+            const bool matches = current.toString() == t.expected;
+            any |= matches;
+            complete &= matches;
+        }
+    }
+    object["managed"] = managed;
+    object["applied"] = complete && error.isEmpty();
+    object["partial"] = any && !complete;
+    object["error"] = error;
 }
 
 QJsonArray statusJson(const QString &lang) {
     pt::setLangOverride(lang);
     QJsonArray arr;
+    QJsonObject state;
+    QString error;
+    loadState(state, error);
     for (const auto &p : allPatches()) {
         QJsonObject o;
         o["id"] = p.id;
@@ -536,7 +758,7 @@ QJsonArray statusJson(const QString &lang) {
         o["detail"] = pt::tr(p.detUk, p.detEn);
         if (p.id == QLatin1String("ark_dnd"))
             o["url"] = QStringLiteral("https://bugs.kde.org/show_bug.cgi?id=408233");
-        o["applied"] = isApplied(p.id);
+        inspect(p, o, state, error);
         arr.append(o);
     }
     return arr;
@@ -563,37 +785,16 @@ int main(int argc, char **argv) {
             QTextStream(stdout) << QString::fromUtf8(QJsonDocument(statusJson(lang)).toJson(QJsonDocument::Compact)) << "\n";
             return 0;
         }
-        QString err;
-        if (rawArgs.contains("--apply-recommended")) {
-            for (const auto &p : allPatches())
-                if (p.recommended && !setPatch(p.id, true, &err)) {
-                    QTextStream(stderr) << err << "\n";
-                    return 1;
-                }
-            return 0;
-        }
-        if (rawArgs.contains("--reset-all")) {
-            bool ok = true;
-            for (const auto &p : allPatches()) {
-                if (!setPatch(p.id, false, &err)) {
-                    QTextStream(stderr) << err << "\n";
-                    ok = false;
-                }
-            }
-            return ok ? 0 : 1;
-        }
+        pt::setLangOverride(lang);
+        if (rawArgs.contains("--apply-recommended")) return configure({}, true, true);
+        if (rawArgs.contains("--reset-all")) return configure({}, false, true);
         for (int i = 0; i < rawArgs.size(); ++i) {
-            if (rawArgs[i] == "--apply" || rawArgs[i] == "--revert") {
-                if (i + 1 >= rawArgs.size()) {
-                    QTextStream(stderr) << "Missing patch id for " << rawArgs[i] << "\n";
-                    return 2;
-                }
-                if (!setPatch(rawArgs[i + 1], rawArgs[i] == "--apply", &err)) {
-                    QTextStream(stderr) << err << "\n";
-                    return 2;
-                }
-                return 0;
+            if (rawArgs[i] != "--apply" && rawArgs[i] != "--revert") continue;
+            if (i + 1 >= rawArgs.size()) {
+                QTextStream(stderr) << pt::tr("Не вказано патч для ", "Missing patch id for ") << rawArgs[i] << '\n';
+                return 2;
             }
+            return configure(rawArgs[i + 1], rawArgs[i] == "--apply", false);
         }
         return 2;
     }
@@ -613,12 +814,14 @@ int main(int argc, char **argv) {
     root->setContentsMargins(18, 16, 18, 14);
     root->setSpacing(12);
 
-    auto *title = new QLabel(pt::tr("Системні патчі та твіки Plasma 6", "Plasma 6 System Patches & Tweaks"));
-    auto tf = title->font();
-    tf.setPointSize(15);
-    tf.setBold(true);
-    title->setFont(tf);
-    root->addWidget(title);
+    win.setProperty("ptRoot", true);
+    auto *refresh = new QToolButton;
+    refresh->setIcon(QIcon::fromTheme("view-refresh"));
+    refresh->setToolTip(pt::tr("Оновити стан", "Refresh status"));
+    refresh->setAccessibleName(refresh->toolTip());
+    refresh->setShortcut(QKeySequence::Refresh);
+    root->addWidget(pt::makeHeader("configure",
+        pt::tr("Системні патчі та твіки Plasma 6", "Plasma 6 System Patches & Tweaks"), {}, {refresh}));
 
     auto *bar = new QHBoxLayout;
     auto *recBtn = new QPushButton(QIcon::fromTheme("dialog-ok-apply"),
@@ -632,18 +835,46 @@ int main(int argc, char **argv) {
 
     auto *scroll = new QScrollArea;
     scroll->setWidgetResizable(true);
-    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     scroll->setFrameShape(QFrame::NoFrame);
     auto *body = new QWidget;
     auto *bl = new QVBoxLayout(body);
+    bl->setContentsMargins(0, 0, 0, 0);
     bl->setSpacing(10);
 
-    QHash<QString, QCheckBox *> boxes;
-    auto *status = new QLabel(pt::tr("Готово", "Ready"));
+    scroll->verticalScrollBar()->setSingleStep(32);
+    QScroller::grabGesture(scroll->viewport(), QScroller::TouchGesture);
+    struct Row {
+        QCheckBox *box;
+        QLabel *state;
+        QPushButton *undo;
+    };
+    QHash<QString, Row> rows;
+    auto *status = new QLabel;
+    status->setWordWrap(true);
+    status->setTextFormat(Qt::PlainText);
+
+    // Keep the CLI transaction alive if the user closes the window mid-write.
+    QProcess worker;
+    app.setQuitOnLastWindowClosed(false);
+    QObject::connect(&app, &QGuiApplication::lastWindowClosed, &app, [&] {
+        if (worker.state() == QProcess::NotRunning) app.quit();
+    });
+    QPointer<QWidget> restoreFocus;
+    QString result;
+    auto start = [&](QStringList args) {
+        if (worker.state() != QProcess::NotRunning) return;
+        if (!restoreFocus) restoreFocus = win.focusWidget();
+        refresh->setEnabled(false);
+        recBtn->setEnabled(false);
+        rstBtn->setEnabled(false);
+        body->setEnabled(false);
+        status->setText(pt::tr("Оновлення…", "Updating…"));
+        if (!langOverride.isEmpty()) args << "--lang" << langOverride;
+        worker.start(QCoreApplication::applicationFilePath(), args);
+    };
 
     for (const auto &p : allPatches()) {
-        auto *card = new QFrame;
-        card->setFrameShape(QFrame::StyledPanel);
+        auto *card = pt::makeCard();
         auto *hl = new QHBoxLayout(card);
         hl->setContentsMargins(12, 10, 12, 10);
         auto *ic = new QLabel;
@@ -651,79 +882,174 @@ int main(int argc, char **argv) {
         hl->addWidget(ic, 0, Qt::AlignTop);
         auto *col = new QVBoxLayout;
         const QString label = pt::tr(p.nameUk, p.nameEn) + (p.recommended ? (QStringLiteral("  ") + pt::tr("★ Рекомендовано", "★ Recommended")) : "");
-        auto *cb = new QCheckBox(label);
+        auto *cb = new QCheckBox;
+        cb->setAccessibleName(label);
+        auto *heading = new QHBoxLayout;
+        auto *name = new QLabel(label);
+        name->setWordWrap(true);
+        heading->addWidget(cb);
+        heading->addWidget(name, 1);
+        auto *undo = new QPushButton(pt::tr("Відновити", "Revert"));
+        undo->setAccessibleName(undo->text() + " · " + pt::tr(p.nameUk, p.nameEn));
+        undo->hide();
+        heading->addWidget(undo);
+        col->addLayout(heading);
         auto bf = cb->font();
         bf.setBold(true);
-        cb->setFont(bf);
-        cb->setChecked(isApplied(p.id));
-        boxes.insert(p.id, cb);
-        col->addWidget(cb);
+        name->setFont(bf);
+        auto *state = new QLabel;
+        state->setWordWrap(true);
+        state->setTextFormat(Qt::PlainText);
+        col->addWidget(state);
+        rows.insert(p.id, Row{cb, state, undo});
         auto *s = new QLabel(pt::tr(p.sumUk, p.sumEn));
         s->setWordWrap(true);
         col->addWidget(s);
+        auto *details = new QToolButton;
+        details->setAutoRaise(true);
+        details->setCheckable(true);
+        details->setArrowType(Qt::RightArrow);
+        details->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        details->setText(pt::tr("Подробиці", "Details"));
+        details->setAccessibleName(details->text() + " · " + pt::tr(p.nameUk, p.nameEn));
+        col->addWidget(details, 0, Qt::AlignLeft);
         auto *d = new QLabel(pt::tr(p.detUk, p.detEn));
+        d->setTextFormat(Qt::PlainText);
         d->setWordWrap(true);
-        d->setEnabled(false);
+        d->setProperty("ptMuted", true);
+        d->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+        d->hide();
         col->addWidget(d);
+        QObject::connect(details, &QToolButton::toggled, d, [details, d](bool open) {
+            details->setArrowType(open ? Qt::DownArrow : Qt::RightArrow);
+            d->setVisible(open);
+        });
         if (p.id == QLatin1String("ark_dnd")) {
-            auto *lnk = new QLabel(QStringLiteral("<a href=\"https://bugs.kde.org/show_bug.cgi?id=408233\">https://bugs.kde.org/show_bug.cgi?id=408233</a>"));
+            auto *lnk = new QLabel(QStringLiteral("<a href=\"https://bugs.kde.org/show_bug.cgi?id=408233\">KDE #408233</a>"));
             lnk->setOpenExternalLinks(true);
             lnk->setTextFormat(Qt::RichText);
             lnk->setTextInteractionFlags(Qt::TextBrowserInteraction);
+            lnk->hide();
             col->addWidget(lnk);
+            QObject::connect(details, &QToolButton::toggled, lnk, &QWidget::setVisible);
         }
         hl->addLayout(col, 1);
         bl->addWidget(card);
 
-        QObject::connect(cb, &QCheckBox::toggled, &win, [pid = p.id, status, cb](bool on) {
-            QString err;
-            if (!setPatch(pid, on, &err)) {
-                QMessageBox::warning(nullptr, "KDE PowerToys", err);
-                cb->blockSignals(true);
-                cb->setChecked(!on);
-                cb->blockSignals(false);
-                return;
-            }
-            status->setText(pid + " → " + (on ? "ON" : "OFF"));
+        QObject::connect(cb, &QCheckBox::clicked, &win, [&, cb, pid = p.id](bool on) {
+            cb->setChecked(!on); // Wait for the saved state before showing a change.
+            start({on ? "--apply" : "--revert", pid});
+        });
+        QObject::connect(undo, &QPushButton::clicked, &win, [&, pid = p.id] {
+            start({"--revert", pid});
         });
     }
     bl->addStretch();
     scroll->setWidget(body);
+    body->setAutoFillBackground(false);
     root->addWidget(scroll, 1);
     root->addWidget(status);
-
-    auto refresh = [&] {
-        for (auto it = boxes.begin(); it != boxes.end(); ++it) {
-            it.value()->blockSignals(true);
-            it.value()->setChecked(isApplied(it.key()));
-            it.value()->blockSignals(false);
-        }
-    };
+    QObject::connect(refresh, &QToolButton::clicked, &win, [&] {
+        result.clear();
+        start({"--status"});
+    });
     QObject::connect(recBtn, &QPushButton::clicked, &win, [&] {
-        QStringList errs;
+        QDialog dialog(&win);
+        dialog.setWindowTitle(recBtn->text());
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *prompt = new QLabel(pt::tr("Застосувати ці зміни до налаштувань вашого облікового запису?",
+                                         "Apply these changes to your desktop settings?"));
+        prompt->setWordWrap(true);
+        layout->addWidget(prompt);
+        auto *list = new QListWidget;
+        list->setAccessibleName(recBtn->text());
+        list->setSelectionMode(QAbstractItemView::NoSelection);
+        list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        list->setWordWrap(true);
+        list->setResizeMode(QListView::Adjust);
+        list->setTextElideMode(Qt::ElideNone);
         for (const auto &p : allPatches()) {
-            QString e;
-            if (p.recommended && !setPatch(p.id, true, &e)) errs << e;
+            if (!p.recommended) continue;
+            auto *entry = new QListWidgetItem(QIcon::fromTheme(p.icon), pt::tr(p.nameUk, p.nameEn), list);
+            entry->setToolTip(pt::tr(p.sumUk, p.sumEn));
         }
-        refresh();
-        if (!errs.isEmpty()) QMessageBox::warning(&win, "KDE PowerToys", errs.join('\n'));
-        status->setText(errs.isEmpty()
-                            ? pt::tr("Рекомендовані патчі застосовано.", "Recommended patches applied.")
-                            : pt::tr("Застосовано з помилками: %1", "Applied with %1 error(s).").arg(errs.size()));
+        layout->addWidget(list);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+        auto *apply = buttons->addButton(pt::tr("Застосувати", "Apply"), QDialogButtonBox::AcceptRole);
+        apply->setAutoDefault(false);
+        buttons->button(QDialogButtonBox::Cancel)->setDefault(true);
+        buttons->button(QDialogButtonBox::Cancel)->setFocus();
+        layout->addWidget(buttons);
+        QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        dialog.resize(qMin(640, win.width()), qMin(520, win.height()));
+        if (dialog.exec() == QDialog::Accepted) start({"--apply-recommended"});
     });
     QObject::connect(rstBtn, &QPushButton::clicked, &win, [&] {
-        QStringList errs;
-        for (const auto &p : allPatches()) {
-            QString e;
-            if (!setPatch(p.id, false, &e)) errs << e;
-        }
-        refresh();
-        if (!errs.isEmpty()) QMessageBox::warning(&win, "KDE PowerToys", errs.join('\n'));
-        status->setText(errs.isEmpty()
-                            ? pt::tr("Усі твіки скинуто.", "All tweaks reset.")
-                            : pt::tr("Скинуто з помилками: %1", "Reset with %1 error(s).").arg(errs.size()));
+        if (QMessageBox::question(&win, pt::tr("Скинути системні твіки", "Reset System Tweaks"),
+                pt::tr("Скасувати всі зміни, внесені PowerToys?", "Revert all changes made by PowerToys?"),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes)
+            start({"--reset-all"});
     });
-
+    QObject::connect(&worker, &QProcess::errorOccurred, &win, [&](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart) return;
+        if (!win.isVisible()) app.quit();
+        status->setText(worker.errorString());
+        refresh->setEnabled(true);
+        restoreFocus.clear();
+    });
+    QObject::connect(&worker, &QProcess::finished, &win, [&](int code, QProcess::ExitStatus exit) {
+        if (!win.isVisible()) {
+            app.quit();
+            return;
+        }
+        const auto message = QString::fromUtf8(worker.readAllStandardError()).trimmed();
+        const auto data = worker.readAllStandardOutput();
+        const bool ok = exit == QProcess::NormalExit && code == 0;
+        const auto failure = message.isEmpty() ? pt::tr("Помилка операції", "Operation failed") : message;
+        if (worker.arguments().first() != "--status") {
+            result = ok ? pt::tr("Готово", "Done") : failure;
+            start({"--status"});
+            return;
+        }
+        refresh->setEnabled(true);
+        const auto list = QJsonDocument::fromJson(data).array();
+        if (!ok || list.size() != rows.size()) {
+            status->setText(result.isEmpty() ? failure : result + "\n" + failure);
+            restoreFocus.clear();
+            return;
+        }
+        bool hasManaged = false;
+        for (const auto &item : list) {
+            const auto obj = item.toObject();
+            const auto row = rows.value(obj.value("id").toString());
+            if (!row.box) continue;
+            const bool applied = obj.value("applied").toBool();
+            const bool managed = obj.value("managed").toBool();
+            hasManaged |= managed;
+            const auto error = obj.value("error").toString();
+            row.box->setChecked(applied);
+            row.box->setEnabled(error.isEmpty() && (!applied || managed));
+            row.undo->setVisible(managed && !applied);
+            QString note = error;
+            if (note.isEmpty() && obj.value("partial").toBool())
+                note = pt::tr("Застосовано частково. Увімкніть, щоб відновити патч.",
+                              "Partially applied. Enable to repair this patch.");
+            if (applied && !managed)
+                note = pt::tr("Уже налаштовано користувачем", "Already configured by the user");
+            row.box->setAccessibleDescription(note);
+            row.state->setText(note);
+            row.state->setVisible(!note.isEmpty());
+        }
+        body->setEnabled(true);
+        recBtn->setEnabled(true);
+        rstBtn->setEnabled(hasManaged);
+        status->setText(result.isEmpty() ? pt::tr("Готово", "Ready") : result);
+        if (restoreFocus && restoreFocus->isVisible() && restoreFocus->isEnabled())
+            restoreFocus->setFocus();
+        restoreFocus.clear();
+    });
     win.show();
+    start({"--status"});
     return app.exec();
 }

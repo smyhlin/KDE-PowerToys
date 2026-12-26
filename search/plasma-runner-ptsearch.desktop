@@ -1,7 +1,9 @@
 [Desktop Entry]
 Type=Service
-Name=PowerToys — пошук у файлах
-Comment=Пошук у вибраних теках за вмістом документів та книжок EPUB
+Name=PowerToys — Content Search
+Name[uk]=PowerToys — пошук у файлах
+Comment=Search the contents of documents and EPUB books in selected folders
+Comment[uk]=Пошук у вибраних теках за вмістом документів та книжок EPUB
 Icon=edit-find
 X-KDE-ServiceTypes=Plasma/Runner
 X-KDE-PluginInfo-Name=ptsearch
@@ -13,4 +15,5 @@ X-Plasma-DBusRunner-Path=/runner
 X-Plasma-Runner-Min-Letter-Count=3
 X-Plasma-Request-Actions-Once=true
 X-Plasma-Runner-Syntaxes=:q:
-X-Plasma-Runner-Syntax-Descriptions=Шукати :q: у вибраних теках PowerToys
+X-Plasma-Runner-Syntax-Descriptions=Search for :q: in your PowerToys folders
+X-Plasma-Runner-Syntax-Descriptions[uk]=Шукати :q: у вибраних теках PowerToys

@@ -2,38 +2,47 @@
 Type=Service
 MimeType=image/png;image/jpeg;image/webp;image/avif;image/bmp;image/tiff;
 X-KDE-Protocol=file
-X-KDE-Submenu=PowerToys — Зображення
+X-KDE-Submenu=PowerToys — Images
+X-KDE-Submenu[uk]=PowerToys — Зображення
 Icon=image-x-generic
 Actions=png;webp;avif;cut;upscale;ocr;clean;compress;
 
 [Desktop Action png]
-Name=Перетворити на PNG
+Name=Convert to PNG…
+Name[uk]=Перетворити на PNG…
 Exec=pt-images --png %F
 
 [Desktop Action webp]
-Name=Перетворити на WebP
+Name=Convert to WebP…
+Name[uk]=Перетворити на WebP…
 Exec=pt-images --webp %F
 
 [Desktop Action avif]
-Name=Перетворити на AVIF
+Name=Convert to AVIF…
+Name[uk]=Перетворити на AVIF…
 Exec=pt-images --avif %F
 
 [Desktop Action cut]
-Name=Видалити тло
+Name=Remove Solid Background…
+Name[uk]=Видалити однорідний фон…
 Exec=pt-images --cut %F
 
 [Desktop Action upscale]
-Name=Збільшити за допомогою ШІ
+Name=Upscale Image…
+Name[uk]=Збільшити зображення…
 Exec=pt-images --upscale %F
 
 [Desktop Action ocr]
-Name=Розпізнати текст
+Name=Recognize Text…
+Name[uk]=Розпізнати текст…
 Exec=pt-images --ocr %F
 
 [Desktop Action clean]
-Name=Видалити метадані
+Name=Remove Metadata…
+Name[uk]=Видалити метадані…
 Exec=pt-images --clean %F
 
 [Desktop Action compress]
-Name=Стиснути до заданого розміру
+Name=Compress to Size…
+Name[uk]=Стиснути до заданого розміру…
 Exec=pt-images --compress %F

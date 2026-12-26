@@ -4,12 +4,15 @@
 #include <QMovie>
 #include <QImageReader>
 #include <QImageWriter>
+#include <QSaveFile>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <memory>
 #include <KZip>
 #include <LayerShellQt/Window>
 #include "../ui_kit.h"
+#include "../clipboard.h"
 
 using Layer = LayerShellQt::Window;
 constexpr auto service = "local.kdePowerToys.Shelf";
@@ -282,76 +285,50 @@ QImage makeQuickThumb(const QString &path) {
     return {};
 }
 
-void writePersistentClipboardText(const QString &text) {
-    if (auto *cb = QApplication::clipboard()) cb->setText(text);
-    QProcess p;
-    p.setStandardOutputFile(QProcess::nullDevice());
-    p.setStandardErrorFile(QProcess::nullDevice());
-    p.start("wl-copy", {});
-    if (p.waitForStarted(800)) {
-        p.write(text.toUtf8());
-        p.waitForBytesWritten(800);
-        p.closeWriteChannel();
-        p.waitForFinished(1000);
-    }
+QString stagingTemplate() {
+    auto root = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    if (root.isEmpty()) root = QDir::tempPath();
+    return QDir(root).filePath("pt-shelf-XXXXXX");
 }
 
-void writePersistentClipboardImage(const QImage &img) {
-    if (img.isNull()) return;
-    if (auto *cb = QApplication::clipboard()) cb->setImage(img);
-    QByteArray png;
-    QBuffer buf(&png);
-    buf.open(QIODevice::WriteOnly);
-    if (!img.save(&buf, "PNG")) return;
-    QProcess p;
-    p.setStandardOutputFile(QProcess::nullDevice());
-    p.setStandardErrorFile(QProcess::nullDevice());
-    p.start("wl-copy", {"--type", "image/png"});
-    if (p.waitForStarted(800)) {
-        p.write(png);
-        p.waitForBytesWritten(1000);
-        p.closeWriteChannel();
-        p.waitForFinished(1200);
-    }
+constexpr auto snippetMime = "application/x-kde-powertoys-shelf-snippets+json";
+
+bool isWebLink(const QUrl &url) {
+    return url.isValid() && !url.host().isEmpty()
+        && (url.scheme() == "http" || url.scheme() == "https" || url.scheme() == "ftp");
 }
 
-struct DroppedPayload {
-    QStringList localPaths;
-    QStringList remoteUrls;
-    QString text;
-    QImage image;
-};
+QString unsupportedContent() {
+    return pt::tr("Перетягніть локальні файли, теки, зображення, текст або посилання HTTP(S)/FTP. Можна також вставити через Ctrl+V.",
+                  "Drop local files, folders, images, text or HTTP(S)/FTP links, or paste with Ctrl+V.");
+}
+
+// A URI list often comes with the same paths or URLs in text/plain. Keep
+// independent text without creating an extra snippet for those aliases.
+QString distinctText(const QMimeData *md, const QList<QUrl> &urls) {
+    if (!md->hasText()) return {};
+    const QString text = md->text();
+    if (urls.isEmpty()) return text;
+    QSet<QString> aliases;
+    for (const auto &url : urls) {
+        aliases.insert(url.toString());
+        aliases.insert(url.toString(QUrl::FullyEncoded));
+        if (url.isLocalFile()) aliases.insert(url.toLocalFile());
+    }
+    auto lines = text.split('\n');
+    if (!lines.removeIf([&](const QString &line) { return aliases.contains(line.trimmed()); }))
+        return text;
+    return lines.join('\n');
+}
 
 bool hasSupportedMime(const QMimeData *md) {
     if (!md) return false;
-    if (md->hasUrls()) {
-        for (const QUrl &u : md->urls()) {
-            if (u.isLocalFile() || u.scheme() == "http" || u.scheme() == "https" || u.scheme() == "ftp")
-                return true;
-        }
-    }
     if (md->hasImage()) return true;
-    if (md->hasText() && !md->text().trimmed().isEmpty()) return true;
-    return false;
-}
-
-DroppedPayload extractPayload(const QMimeData *md) {
-    DroppedPayload out;
-    if (!md) return out;
-    if (md->hasUrls()) {
-        for (const QUrl &u : md->urls()) {
-            if (u.isLocalFile()) out.localPaths << u.toLocalFile();
-            else if (u.scheme() == "http" || u.scheme() == "https" || u.scheme() == "ftp")
-                out.remoteUrls << u.toString();
-        }
+    const auto urls = md->urls();
+    for (const auto &url : urls) {
+        if (url.isLocalFile() || isWebLink(url)) return true;
     }
-    if (out.localPaths.isEmpty() && md->hasImage()) {
-        out.image = qvariant_cast<QImage>(md->imageData());
-    }
-    if (out.localPaths.isEmpty() && out.remoteUrls.isEmpty() && out.image.isNull() && md->hasText()) {
-        out.text = md->text();
-    }
-    return out;
+    return !distinctText(md, urls).trimmed().isEmpty();
 }
 
 QString sanitizeSnippetFilename(const QString &text) {
@@ -422,8 +399,7 @@ public:
     }
 
 signals:
-    void dragDetected(const QPoint &center);
-    void payloadDroppedEarly(const DroppedPayload &payload, const QPoint &center);
+    void dragDetected(QDropEvent *event, const QPoint &center);
 
 protected:
     void paintEvent(QPaintEvent *) override {
@@ -442,34 +418,21 @@ protected:
     }
     void dragEnterEvent(QDragEnterEvent *e) override {
         timeout_.stop();
-        if (!hasSupportedMime(e->mimeData())) {
+        emit dragDetected(e, lastCenter_);
+        hide();
+    }
+    void dragMoveEvent(QDragMoveEvent *e) override {
+        if (!e->possibleActions().testFlag(Qt::CopyAction)) {
             e->ignore();
-            hide();
             return;
         }
-        if (e->possibleActions() & Qt::CopyAction) {
-            e->setDropAction(Qt::CopyAction);
-            e->accept();
-        } else {
-            e->acceptProposedAction();
-        }
-        hide();
-        emit dragDetected(lastCenter_);
+        e->setDropAction(Qt::CopyAction);
+        e->accept();
     }
     void dropEvent(QDropEvent *e) override {
         timeout_.stop();
-        const DroppedPayload payload = extractPayload(e->mimeData());
+        emit dragDetected(e, lastCenter_);
         hide();
-        if (!payload.localPaths.isEmpty() || !payload.remoteUrls.isEmpty()
-            || !payload.image.isNull() || !payload.text.trimmed().isEmpty()) {
-            if (e->possibleActions() & Qt::CopyAction) {
-                e->setDropAction(Qt::CopyAction);
-                e->accept();
-            } else {
-                e->acceptProposedAction();
-            }
-            emit payloadDroppedEarly(payload, lastCenter_);
-        }
     }
 };
 
@@ -485,6 +448,9 @@ public:
     };
     Files() {
         setSelectionMode(ExtendedSelection);
+        setAccessibleName(pt::tr("Вміст полиці", "Shelf items"));
+        setDragDropMode(DragOnly);
+        setMovement(QListView::Static);
         setDragEnabled(true);
         setAcceptDrops(false);
         setTextElideMode(Qt::ElideMiddle);
@@ -501,7 +467,7 @@ public:
             setViewMode(QListView::IconMode);
             setResizeMode(QListView::Adjust);
             setIconSize({72, 72});
-            setGridSize({118, 112});
+            setGridSize({qMax(118, fontMetrics().height() * 6), 84 + fontMetrics().lineSpacing() * 2});
             setWordWrap(true);
         } else {
             setViewMode(QListView::ListMode);
@@ -512,19 +478,9 @@ public:
     }
     QListWidgetItem *appendPath(const QString &path) {
         for (int i = 0; i < count(); ++i)
-            if (Files::path(item(i)) == path) return item(i);
+            if (Files::path(item(i)) == path) return nullptr;
         QFileInfo info(path);
         QIcon icon = icons.icon(info);
-        const QString ext = info.suffix().toLower();
-        if (info.isFile() && isImageExt(ext)) {
-            QImageReader r(path);
-            r.setAutoTransform(true);
-            const QSize orig = r.size();
-            if (orig.isValid()) r.setScaledSize(orig.scaled(96, 96, Qt::KeepAspectRatio));
-            else r.setScaledSize({96, 96});
-            const QImage thumb = r.read();
-            if (!thumb.isNull()) icon = QIcon(QPixmap::fromImage(thumb));
-        }
         const QString sub = info.isDir() ? pt::tr("Тека", "Folder") : pt::formatBytes(info.size());
         const QString label = info.fileName() + QString("  ·  %1").arg(sub);
         auto *entry = new QListWidgetItem(icon, label, this);
@@ -547,7 +503,7 @@ public:
         entry->setData(IsTextRole, true);
         entry->setData(TextContentRole, text);
         entry->setData(IsUrlRole, isUrl);
-        entry->setToolTip(text.left(500));
+        entry->setToolTip(Qt::convertFromPlainText(text.left(500)));
         return entry;
     }
     void setThumbnailForPath(const QString &p, const QPixmap &px) {
@@ -562,37 +518,38 @@ public:
     QMimeData *buildMimeData(const QList<QListWidgetItem *> &items) const {
         if (items.isEmpty()) return nullptr;
         auto *mime = new QMimeData;
-        bool hasRealFile = false;
-        QList<QUrl> fileUrls;
-        QList<QUrl> remoteUrls;
+        QList<QUrl> urls;
         QStringList texts;
+        QJsonArray snippets;
         for (auto *entry : items) {
             if (isUrlItem(entry)) {
-                const QString u = textContent(entry).trimmed();
-                remoteUrls << QUrl(u);
-                texts << u;
-            } else if (isTextItem(entry)) {
-                texts << textContent(entry);
-                if (!path(entry).isEmpty()) fileUrls << QUrl::fromLocalFile(path(entry));
+                const QString link = textContent(entry).trimmed();
+                urls << QUrl(link);
+                texts << link;
             } else {
-                hasRealFile = true;
-                fileUrls << QUrl::fromLocalFile(path(entry));
+                const QString file = path(entry);
+                urls << QUrl::fromLocalFile(file);
+                if (isTextItem(entry)) {
+                    const QString text = textContent(entry);
+                    texts << text;
+                    snippets.append(QJsonObject{{"path", file}, {"text", text}});
+                } else {
+                    texts << file;
+                }
             }
         }
-        if (hasRealFile) {
-            // Dragging files (or mixed files + snippets): expose file URLs for file drops
-            mime->setUrls(fileUrls);
-            if (!texts.isEmpty()) mime->setText(texts.join('\n'));
-        } else if (!remoteUrls.isEmpty()) {
-            // Dragging web links: standard URL + plain text
-            mime->setUrls(remoteUrls);
-            mime->setText(texts.join('\n'));
-        } else if (!texts.isEmpty()) {
-            // Pure text snippet(s): expose plain text only so browsers/chats/editors paste text directly
-            mime->setText(texts.join('\n'));
+        // Mixed selections offer every file and link to URI consumers. Pure
+        // snippets stay plain text so editors don't insert temporary paths.
+        if (snippets.size() != items.size()) mime->setUrls(urls);
+        mime->setText(texts.join('\n'));
+        if (!snippets.isEmpty() && items.size() > 1) {
+            // Preserve snippet boundaries and identify their temporary file
+            // aliases on a round trip, without requiring other apps to know it.
+            mime->setData(snippetMime, QJsonDocument(snippets).toJson(QJsonDocument::Compact));
         }
         return mime;
     }
+    std::function<void(const QList<QUrl> &)> exported;
     QMimeData *buildAllMimeData() const {
         QList<QListWidgetItem *> all;
         for (int i = 0; i < count(); ++i) all << item(i);
@@ -609,13 +566,15 @@ private:
         if (auto *cur = sel.first(); !cur->icon().isNull()) {
             drag.setPixmap(cur->icon().pixmap(48, 48));
         }
-        drag.exec(Qt::CopyAction);
+        const auto urls = mime->urls();
+        if (drag.exec(Qt::CopyAction) == Qt::CopyAction) exported(urls);
     }
 };
 
 class DragAllHandle : public QPushButton {
 public:
     std::function<QMimeData *()> mimeProvider;
+    std::function<void(const QList<QUrl> &)> exported;
     explicit DragAllHandle(QWidget *parent = nullptr) : QPushButton(parent) {
         setProperty("ptPrimary", true);
         setCursor(Qt::OpenHandCursor);
@@ -631,7 +590,8 @@ protected:
             if (auto *mime = mimeProvider ? mimeProvider() : nullptr) {
                 QDrag drag(this);
                 drag.setMimeData(mime);
-                drag.exec(Qt::CopyAction);
+                const auto urls = mime->urls();
+                if (drag.exec(Qt::CopyAction) == Qt::CopyAction) exported(urls);
             }
             return;
         }
@@ -644,7 +604,7 @@ private:
 struct Result { QStringList paths; QString error; };
 
 static Result stage(QStringList sources, QString name, QByteArray format) {
-    QTemporaryDir dir(QDir::tempPath() + "/pt-shelf-XXXXXX");
+    QTemporaryDir dir(stagingTemplate());
     if (!dir.isValid()) return {{}, dir.errorString()};
     QSet<QString> names;
     auto unique = [&](QString wanted) {
@@ -700,8 +660,12 @@ class Shelf : public QWidget {
     QStackedWidget *dropArea = new QStackedWidget;
     QFrame *panel = new QFrame(this);
     QFrame *previewCard = nullptr;
+    QPushButton *previewToggle = nullptr;
+    QPushButton *copyPathsBtn = nullptr;
+    QPushButton *clearBtn = nullptr;
+    QPushButton *prBtn = nullptr;
     QLabel *previewTitle = nullptr;
-    QHBoxLayout *previewBadges = nullptr;
+    QLabel *previewMeta = nullptr;
     QStackedWidget *previewStack = nullptr;
     QLabel *previewImg = nullptr;
     QPlainTextEdit *previewText = nullptr;
@@ -724,6 +688,9 @@ class Shelf : public QWidget {
     bool movingWindow = false;
     bool watching = false;
     QStringList staged;
+    QStringList pendingPaths;
+    bool copyBusy = false;
+    bool closePending = false;
     QList<QFutureWatcher<QImage> *> thumbWatchers;
     QFutureWatcher<Result> worker;
     QFutureWatcher<MediaPreviewData> previewWorker;
@@ -765,8 +732,18 @@ class Shelf : public QWidget {
         layer->setMargins({layerOffset.x(), layerOffset.y(), 0, 0});
         update();
     }
+    // A recipient can consume a URI after a drop returns or Shelf closes.
+    // Release only published directories to the session, never on cancel.
+    void keepPaths(const QStringList &paths) {
+        for (const auto &path : paths) staged.removeAll(QFileInfo(path).absolutePath());
+    }
+    void keepUrls(const QList<QUrl> &urls) {
+        for (const auto &url : urls)
+            if (url.isLocalFile()) staged.removeAll(QFileInfo(url.toLocalFile()).absolutePath());
+    }
     void pruneUnusedStaged() {
         QSet<QString> usedDirs;
+        for (const auto &path : std::as_const(pendingPaths)) usedDirs.insert(QFileInfo(path).absolutePath());
         for (int i = 0; i < files->count(); ++i) {
             usedDirs.insert(QFileInfo(Files::path(files->item(i))).absolutePath());
         }
@@ -777,102 +754,209 @@ class Shelf : public QWidget {
         }
         staged = kept;
     }
-    void add(const QStringList &paths) {
-        if (paths.isEmpty()) return;
-        files->clearSelection();
-        int skipped = 0;
-        QListWidgetItem *lastAdded = nullptr;
-        for (const auto &path : paths) {
-            QFileInfo info(path);
-            if (info.exists() && info.isReadable()) {
-                const QString abs = info.absoluteFilePath();
-                lastAdded = files->appendPath(abs);
-                const QString ext = info.suffix().toLower();
-                if (info.isFile() && (isVideoExt(ext) || ext == "epub")) {
-                    auto *w = new QFutureWatcher<QImage>(this);
-                    thumbWatchers.append(w);
-                    connect(w, &QFutureWatcher<QImage>::finished, this, [this, w, abs] {
-                        thumbWatchers.removeAll(w);
-                        const QImage img = w->result();
-                        if (!img.isNull()) files->setThumbnailForPath(abs, QPixmap::fromImage(img));
-                        w->deleteLater();
-                    });
-                    w->setFuture(QtConcurrent::run(makeQuickThumb, abs));
-                }
+    struct AddResult {
+        QListWidgetItem *last = nullptr;
+        int added = 0;
+        int unavailable = 0;
+        int duplicates = 0;
+        int unsupported = 0;
+        int failedWrites = 0;
+        bool invalidImage = false;
+
+        void record(QListWidgetItem *entry) {
+            if (entry) {
+                last = entry;
+                ++added;
             } else {
-                ++skipped;
+                ++failedWrites;
             }
         }
-        if (lastAdded) {
-            files->setCurrentItem(lastAdded);
-            lastAdded->setSelected(true);
+    };
+    bool finishAdding(const AddResult &result) {
+        if (result.last) {
+            syncEmptyState();
+            files->setCurrentItem(result.last, QItemSelectionModel::ClearAndSelect);
+            files->setFocus();
         }
-        syncEmptyState();
-        updatePreviewForSelection();
-        if (skipped) status->setText(pt::tr("Пропущено недоступних: %1", "Skipped unavailable items: %1").arg(skipped));
+        QStringList messages;
+        if (result.added)
+            messages << pt::tr("Додано: %1", "Added: %1").arg(result.added);
+        if (result.unavailable)
+            messages << pt::tr("Недоступні файли: %1. Перевірте шлях і права читання.",
+                               "Unavailable files: %1. Check paths and read permissions.").arg(result.unavailable);
+        if (result.duplicates)
+            messages << pt::tr("Уже на полиці: %1", "Already on shelf: %1").arg(result.duplicates);
+        if (result.unsupported)
+            messages << pt::tr("Пропущено посилань: %1. Використовуйте локальні файли або HTTP(S)/FTP.",
+                               "Skipped links: %1. Use local files or HTTP(S)/FTP.").arg(result.unsupported);
+        if (result.invalidImage)
+            messages << pt::tr("Не вдалося прочитати зображення. Спробуйте файл PNG.",
+                               "Cannot read image. Try a PNG file.");
+        if (result.failedWrites)
+            messages << pt::tr("Не збережено: %1. Перевірте вільне місце та доступ до тимчасової теки.",
+                               "Failed to save: %1. Check free space and temporary folder permissions.").arg(result.failedWrites);
+        status->setText(messages.isEmpty() ? unsupportedContent() : messages.join(" · "));
+        return result.added > 0;
     }
-    void addTextOrUrl(const QString &text, bool isUrl) {
-        if (text.trimmed().isEmpty()) return;
-        QTemporaryDir dir(QDir::tempPath() + "/pt-shelf-txt-XXXXXX");
-        if (!dir.isValid()) return;
-        const QString out = dir.filePath(isUrl ? QStringLiteral("link.txt") : sanitizeSnippetFilename(text));
-        QFile f(out);
-        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            QDir(dir.path()).removeRecursively();
+    void addPath(const QString &path, AddResult &result) {
+        QFileInfo info(path);
+        if (!info.exists() || !info.isReadable() || (!info.isFile() && !info.isDir())) {
+            ++result.unavailable;
             return;
         }
-        f.write(text.toUtf8());
-        f.close();
+        const QString abs = info.absoluteFilePath();
+        auto *entry = files->appendPath(abs);
+        if (!entry) {
+            ++result.duplicates;
+            return;
+        }
+        result.record(entry);
+        const QString ext = info.suffix().toLower();
+        if (info.isFile() && (isImageExt(ext) || isVideoExt(ext) || ext == "epub")) {
+            auto *w = new QFutureWatcher<QImage>(this);
+            thumbWatchers.append(w);
+            connect(w, &QFutureWatcher<QImage>::finished, this, [this, w, abs] {
+                thumbWatchers.removeAll(w);
+                const QImage img = w->result();
+                if (!img.isNull()) files->setThumbnailForPath(abs, QPixmap::fromImage(img));
+                w->deleteLater();
+            });
+            w->setFuture(QtConcurrent::run(makeQuickThumb, abs));
+        }
+    }
+    void add(const QStringList &paths) {
+        if (paths.isEmpty()) return;
+        AddResult result;
+        for (const auto &path : paths) addPath(path, result);
+        finishAdding(result);
+    }
+    QString stageDrop(const QString &name, const auto &write) {
+        QTemporaryDir dir(stagingTemplate());
+        if (!dir.isValid()) return {};
+        const QString out = dir.filePath(name);
+        QSaveFile file(out);
+        if (!file.open(QIODevice::WriteOnly) || !write(file) || !file.commit()) return {};
         dir.setAutoRemove(false);
         staged << dir.path();
-        files->clearSelection();
-        auto *entry = files->appendTextSnippet(out, text, isUrl);
-        files->setCurrentItem(entry);
-        entry->setSelected(true);
-        syncEmptyState();
-        updatePreviewForSelection();
-        status->setText(isUrl ? pt::tr("Посилання додано на полицю — перетягніть у будь-яку програму.", "Link added to shelf — drag into any app.")
-                              : pt::tr("Текстовий фрагмент додано на полицю — перетягніть у текстове поле або теку.", "Text snippet added — drag into any text box or folder."));
+        return out;
     }
-    void addDroppedImage(const QImage &img) {
-        if (img.isNull()) return;
-        QTemporaryDir dir(QDir::tempPath() + "/pt-shelf-img-XXXXXX");
-        if (!dir.isValid()) return;
-        const QString out = dir.filePath(
-            QString("image-%1.png").arg(QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss")));
-        if (img.save(out, "PNG")) {
-            dir.setAutoRemove(false);
-            staged << dir.path();
-            add({out});
-            status->setText(pt::tr("Зображення додано на полицю.", "Image added onto shelf."));
-        }
+    QListWidgetItem *addTextOrUrl(const QString &text, bool isUrl) {
+        const QString name = isUrl ? QStringLiteral("link.txt") : sanitizeSnippetFilename(text);
+        const QString out = stageDrop(name, [&text](QIODevice &file) {
+            const QByteArray bytes = text.toUtf8();
+            return file.write(bytes) == bytes.size();
+        });
+        return out.isEmpty() ? nullptr : files->appendTextSnippet(out, text, isUrl);
     }
-    bool ingestPayload(const DroppedPayload &p) {
-        if (!p.localPaths.isEmpty()) { add(p.localPaths); return true; }
-        if (!p.image.isNull()) { addDroppedImage(p.image); return true; }
-        if (!p.remoteUrls.isEmpty()) {
-            for (const QString &u : p.remoteUrls) addTextOrUrl(u, true);
-            return true;
+    QListWidgetItem *addDroppedImage(const QImage &image) {
+        const QString name = QString("image-%1.png").arg(QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss"));
+        const QString out = stageDrop(name, [&image](QIODevice &file) { return image.save(&file, "PNG"); });
+        if (out.isEmpty()) return nullptr;
+        auto *item = files->appendPath(out);
+        if (item) item->setIcon(QIcon(QPixmap::fromImage(image.scaled(96, 96, Qt::KeepAspectRatio, Qt::SmoothTransformation))));
+        return item;
+    }
+    bool ingestPayload(const QMimeData *md) {
+        AddResult result;
+        if (!md) return finishAdding(result);
+        const auto urls = md->urls();
+        QSet<QString> snippetFiles;
+        if (md->hasFormat(snippetMime)) {
+            const auto snippets = QJsonDocument::fromJson(md->data(snippetMime)).array();
+            for (const auto &snippet : snippets) {
+                const auto obj = snippet.toObject();
+                const QString text = obj.value("text").toString();
+                const QString path = obj.value("path").toString();
+                if (path.isEmpty() || text.trimmed().isEmpty()) continue;
+                snippetFiles.insert(path);
+                result.record(addTextOrUrl(text, false));
+            }
         }
-        if (!p.text.trimmed().isEmpty()) {
-            const QString t = p.text.trimmed();
-            const bool looksUrl = !t.contains('\n') && !t.contains(' ') &&
-                                  (t.startsWith("http://") || t.startsWith("https://"));
-            addTextOrUrl(p.text, looksUrl);
-            return true;
+        for (const auto &url : urls) {
+            if (url.isLocalFile() && QDir::isAbsolutePath(url.toLocalFile())) {
+                const QString path = url.toLocalFile();
+                if (!snippetFiles.contains(path)) addPath(path, result);
+            } else if (isWebLink(url)) {
+                result.record(addTextOrUrl(url.toString(QUrl::FullyEncoded), true));
+            } else {
+                ++result.unsupported;
+            }
         }
-        return false;
+        if (md->hasImage()) {
+            const auto image = qvariant_cast<QImage>(md->imageData());
+            if (image.isNull()) result.invalidImage = true;
+            else result.record(addDroppedImage(image));
+        }
+        if (snippetFiles.isEmpty()) {
+            const QString text = distinctText(md, urls);
+            const QString trimmed = text.trimmed();
+            if (!trimmed.isEmpty())
+                result.record(addTextOrUrl(text, isWebLink(QUrl(trimmed, QUrl::StrictMode))));
+        }
+        return finishAdding(result);
     }
     void pasteFromClipboard() {
-        auto *cb = QApplication::clipboard();
-        if (!cb) return;
-        if (!ingestPayload(extractPayload(cb->mimeData()))) {
-            status->setText(pt::tr("У буфері обміну немає файлів, зображень або тексту.", "No files, images, or text in clipboard."));
+        if (worker.isRunning()) return;
+        if (auto *cb = QApplication::clipboard()) ingestPayload(cb->mimeData());
+    }
+    void copyData(const QByteArray &data, const QString &type, const QString &message, QStringList paths = {}) {
+        if (copyBusy) {
+            status->setText(pt::tr("Зачекайте завершення копіювання.", "Wait for the current copy to finish."));
+            return;
+        }
+        copyBusy = true;
+        pendingPaths = std::move(paths);
+        status->setText(pt::tr("Копіювання…", "Copying…"));
+        pt::writeClipboardData(this, data, type, [this, message](bool ok) {
+            copyBusy = false;
+            if (ok) keepPaths(pendingPaths);
+            pendingPaths.clear();
+            pruneUnusedStaged();
+            status->setText(ok ? message : pt::copyError());
+            if (closePending) close();
+        });
+    }
+    void copyItems(bool all) {
+        std::unique_ptr<QMimeData> mime(all ? files->buildAllMimeData() : files->buildMimeData(files->selectedItems()));
+        if (!mime) return;
+        const auto urls = mime->urls();
+        const auto message = pt::tr("Вміст скопійовано.", "Copied to clipboard.");
+        if (urls.isEmpty()) return copyData(mime->text().toUtf8(), {}, message);
+        QStringList paths;
+        QByteArray data;
+        for (const auto &url : urls) {
+            if (url.isLocalFile()) {
+                const auto path = url.toLocalFile();
+                if (!QFileInfo::exists(path)) {
+                    status->setText(pt::tr("Файл більше не існує: ", "File no longer exists: ") + path);
+                    return;
+                }
+                paths << path;
+            }
+            data += url.toEncoded() + "\r\n";
+        }
+        if (paths.isEmpty()) return copyData(mime->text().toUtf8(), {}, message);
+        copyData(data, "text/uri-list", message, paths);
+    }
+    void launchTool(const QString &bin, const QStringList &paths) {
+        QProcess process;
+        process.setProgram(QCoreApplication::applicationDirPath() + "/" + bin);
+        if (bin == "pt-typos") {
+            // Open the staged snippet as stdin before detaching. Clearing the
+            // shelf cannot invalidate the open descriptor or alter the clipboard.
+            process.setStandardInputFile(paths.first());
+            process.setArguments({"--stdin"});
+        } else {
+            process.setArguments(paths);
+        }
+        if (!process.startDetached()) {
+            status->setText(pt::tr("Не вдалося запустити %1.", "Could not start %1.").arg(bin));
+        } else if (bin != "pt-typos") {
+            keepPaths(paths);
         }
     }
     void launchQuickLook(const QString &p) {
-        if (p.isEmpty()) return;
-        QProcess::startDetached(QCoreApplication::applicationDirPath() + "/pt-look", {p});
+        if (!p.isEmpty()) launchTool("pt-look", {p});
     }
     QString studioBinaryFor(QListWidgetItem *item, QString &labelOut) const {
         if (Files::isTextItem(item)) {
@@ -897,32 +981,25 @@ class Shelf : public QWidget {
             previewMovie = nullptr;
         }
     }
-    void clearPreviewBadges() {
-        while (auto *it = previewBadges->takeAt(0)) {
-            delete it->widget();
-            delete it;
-        }
-    }
     void updatePreviewForSelection() {
         QListWidgetItem *activeItem = nullptr;
         if (auto *cur = files->currentItem(); cur && cur->isSelected()) {
             activeItem = cur;
         } else if (!files->selectedItems().isEmpty()) {
             activeItem = files->selectedItems().first();
-        } else if (files->count() > 0) {
-            activeItem = files->item(0);
         }
 
         const QString target = Files::path(activeItem);
         if (!activeItem || target.isEmpty()) {
+            previewDebounce.stop();
             previewCurrentPath.clear();
             previewCurrentText.clear();
             previewCurrentImage = {};
             stopPreviewMovie();
-            clearPreviewBadges();
+            previewMeta->clear();
             previewTitle->setText(pt::tr("Попередній перегляд", "Media Preview"));
-            previewEmpty->setText(pt::tr("Оберіть файл або текст для перегляду\nабо натисніть Space для Quick Look",
-                                         "Select any file or text to preview\nor press Space for Quick Look"));
+            previewTitle->setToolTip({});
+            previewEmpty->setText(pt::tr("Виберіть об’єкт для перегляду.", "Select an item to preview."));
             previewStack->setCurrentIndex(2);
             previewQuickLookBtn->setEnabled(false);
             previewStudioBtn->setEnabled(false);
@@ -932,11 +1009,12 @@ class Shelf : public QWidget {
         }
 
         if (target == previewCurrentPath) return;
+        previewDebounce.stop();
         previewCurrentPath = target;
         previewCurrentImage = {};
         previewCurrentText.clear();
         stopPreviewMovie();
-        clearPreviewBadges();
+        previewMeta->clear();
 
         QString studioLbl;
         studioBinaryFor(activeItem, studioLbl);
@@ -948,17 +1026,14 @@ class Shelf : public QWidget {
             const QString txt = Files::textContent(activeItem);
             previewCurrentText = txt;
             previewTitle->setText(isUrl ? pt::tr("Вебпосилання", "Web Link") : pt::tr("Текстовий фрагмент", "Text Snippet"));
-            previewTitle->setToolTip(txt.left(500));
-            previewBadges->addWidget(pt::makeBadge(isUrl ? "URL" : "TEXT", "ptBadgeAccent"));
-            previewBadges->addWidget(pt::makeBadge(pt::tr("%1 симв.", "%1 chars").arg(txt.size())));
-            const int words = txt.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts).size();
-            previewBadges->addWidget(pt::makeBadge(pt::tr("%1 слів", "%1 words").arg(words)));
-            previewBadges->addStretch();
+            previewTitle->setToolTip(Qt::convertFromPlainText(txt.left(500)));
+            previewMeta->setText(pt::tr("%1 симв.", "%1 chars").arg(txt.size()));
             previewText->setPlainText(txt);
             previewStack->setCurrentIndex(1);
             previewQuickLookBtn->setEnabled(true);
             previewRevealBtn->setEnabled(true);
             previewCopyImgBtn->setText(pt::tr("Копіювати текст", "Copy Text"));
+            previewCopyImgBtn->setToolTip({});
             previewCopyImgBtn->setVisible(true);
             return;
         }
@@ -968,17 +1043,19 @@ class Shelf : public QWidget {
         previewTitle->setToolTip(target);
         previewQuickLookBtn->setEnabled(true);
         previewRevealBtn->setEnabled(true);
-        previewCopyImgBtn->setText(pt::tr("Копіювати фото", "Copy Image"));
+        previewCopyImgBtn->setText(pt::tr("Копія перегляду", "Copy Preview"));
+        previewCopyImgBtn->setToolTip(pt::tr("Копіювати зменшене зображення перегляду.", "Copy the scaled preview image."));
         previewCopyImgBtn->setVisible(false);
 
         previewEmpty->setText(pt::tr("Завантаження перегляду…", "Loading preview…"));
         previewStack->setCurrentIndex(2);
-        pendingPreviewPath = target;
-        previewDebounce.start(90);
+        if (!previewCard->isHidden()) {
+            pendingPreviewPath = target;
+            previewDebounce.start(90);
+        }
     }
     void applyPreviewResult(const MediaPreviewData &d) {
-        if (d.path != previewCurrentPath) return;
-        clearPreviewBadges();
+        if (d.path != previewCurrentPath || previewCard->isHidden() || !isVisible()) return;
         QStringList badges = d.metaBadges;
         if (d.isDir) {
             badges.prepend(pt::tr("%1 об'єктів", "%1 items").arg(d.dirItems));
@@ -986,12 +1063,9 @@ class Shelf : public QWidget {
         }
         if (d.isAnimated) badges << pt::tr("Анімація", "Animated");
         if (d.archiveEntries > 0) badges << pt::tr("%1 файлів", "%1 entries").arg(d.archiveEntries);
-        for (int i = 0; i < badges.size(); ++i) {
-            previewBadges->addWidget(pt::makeBadge(badges[i], i == 0 ? "ptBadgeAccent" : "ptBadge"));
-        }
-        previewBadges->addStretch();
+        previewMeta->setText(badges.join(" · "));
 
-        const QSize boxSize = QSize(qMax(220, previewStack->width() - 16), qMax(180, previewStack->height() - 16));
+        const QSize boxSize = (previewStack->size() - QSize(16, 16)).expandedTo(QSize(1, 1));
         if (d.isAnimated) {
             stopPreviewMovie();
             previewMovie = new QMovie(d.path, {}, this);
@@ -1019,23 +1093,31 @@ class Shelf : public QWidget {
             previewStack->setCurrentIndex(1);
             return;
         }
-        previewEmpty->setText(pt::tr("Натисніть «Quick Look (Space)»\nдля повного перегляду файлу.",
-                                     "Click “Quick Look (Space)”\nfor full media/document preview."));
+        previewEmpty->setText(pt::tr("Натисніть Space у списку, щоб відкрити Quick Look.",
+                                     "Press Space in the list to open Quick Look."));
         previewStack->setCurrentIndex(2);
     }
     void syncEmptyState() {
         const int total = files->count();
         qint64 bytes = 0;
+        bool hasFiles = false;
         for (int i = 0; i < total; ++i) {
+            if (!Files::isTextItem(files->item(i))) hasFiles = true;
             QFileInfo fi(Files::path(files->item(i)));
             if (fi.isFile()) bytes += fi.size();
         }
         dropArea->setCurrentIndex(total > 0 ? 1 : 0);
+        prBtn->setEnabled(hasFiles);
+        clearBtn->setEnabled(total > 0);
+        copyPathsBtn->setEnabled(total > 0);
+        previewToggle->setEnabled(total > 0);
+        previewCard->setVisible(total > 0 && previewToggle->isChecked());
         counterBadge->setText(total > 0 ? QString("%1 · %2").arg(total).arg(pt::formatBytes(bytes)) : QStringLiteral("0"));
         dragAllBtn->setEnabled(total > 0);
-        dragAllBtn->setText(total > 0
-            ? pt::tr("Потягніть усі (%1)", "Drag All (%1) Out").arg(total)
-            : pt::tr("Перетягування", "Drag Out"));
+        if (isVisible()) {
+            fitPanel();
+            clampLayerMargins();
+        }
     }
     void transform(QByteArray format) {
         QStringList sources;
@@ -1075,10 +1157,6 @@ class Shelf : public QWidget {
     void resizeEvent(QResizeEvent *e) override {
         QWidget::resizeEvent(e);
         panel->setGeometry(rect());
-        if (!previewCurrentImage.isNull() && !previewMovie && previewStack && previewStack->currentIndex() == 0) {
-            const QSize boxSize = QSize(qMax(220, previewStack->width() - 16), qMax(180, previewStack->height() - 16));
-            previewImg->setPixmap(pt::compositeOnCheckerboard(previewCurrentImage, boxSize));
-        }
     }
     void mousePressEvent(QMouseEvent *e) override {
         if (e->button() == Qt::LeftButton && e->position().y() <= 54) {
@@ -1102,17 +1180,41 @@ class Shelf : public QWidget {
         }
     }
     void mouseReleaseEvent(QMouseEvent *) override { movingWindow = false; }
-    void dragEnterEvent(QDragEnterEvent *event) override {
-        if (event->source() == files || event->source() == dragAllBtn || !hasSupportedMime(event->mimeData()) || worker.isRunning()) return;
-        if (event->possibleActions() & Qt::CopyAction) {
-            event->setDropAction(Qt::CopyAction);
-            event->accept();
-        } else {
-            event->acceptProposedAction();
+    bool canCopy(QDropEvent *event) {
+        event->ignore();
+        if (event->source() == files || event->source() == dragAllBtn) return false;
+        if (worker.isRunning()) {
+            status->setText(pt::tr("Дочекайтеся завершення копіювання й повторіть спробу.",
+                                   "Wait for the current copy to finish, then try again."));
+            return false;
         }
+        if (!event->possibleActions().testFlag(Qt::CopyAction)) {
+            status->setText(pt::tr("Полиця лише копіює. Утримуйте Ctrl або скопіюйте й вставте через Ctrl+V.",
+                                   "Shelf only copies. Hold Ctrl while dragging, or copy and paste with Ctrl+V."));
+            return false;
+        }
+        return true;
+    }
+    bool prepareDrop(QDropEvent *event) {
+        if (!canCopy(event)) return false;
+        if (!hasSupportedMime(event->mimeData())) {
+            status->setText(unsupportedContent());
+            return false;
+        }
+        event->setDropAction(Qt::CopyAction);
+        event->accept();
+        return true;
+    }
+    void dragEnterEvent(QDragEnterEvent *event) override {
+        if (!prepareDrop(event)) return;
         panel->setProperty("dropHover", true);
         panel->style()->unpolish(panel);
         panel->style()->polish(panel);
+    }
+    void dragMoveEvent(QDragMoveEvent *event) override {
+        if (!canCopy(event)) return;
+        event->setDropAction(Qt::CopyAction);
+        event->accept();
     }
     void dragLeaveEvent(QDragLeaveEvent *) override {
         panel->setProperty("dropHover", false);
@@ -1121,22 +1223,27 @@ class Shelf : public QWidget {
     }
     void dropEvent(QDropEvent *event) override {
         dragLeaveEvent(nullptr);
-        if (!ingestPayload(extractPayload(event->mimeData()))) {
-            status->setText(pt::tr("Непідтримуваний вміст перетягування.", "Unsupported drop content."));
-            return;
-        }
-        if (event->possibleActions() & Qt::CopyAction) {
-            event->setDropAction(Qt::CopyAction);
-            event->accept();
-        } else {
-            event->acceptProposedAction();
-        }
+        if (!canCopy(event) || !ingestPayload(event->mimeData())) return;
+        event->setDropAction(Qt::CopyAction);
+        event->accept();
+    }
+    void fitPanel(QScreen *target = nullptr) {
+        if (!target) target = screen();
+        const bool preview = !previewCard->isHidden();
+        QSize size = preview ? QSize(860, 520) : QSize(640, 440);
+        size = size.expandedTo(panel->minimumSizeHint());
+        if (target) size = size.boundedTo(target->availableGeometry().size());
+        setFixedSize(size);
     }
     void revealAt(std::optional<QPoint> center = std::nullopt, bool focusOnShow = false) {
+        closePending = false;
         if (layer) layer->setActivateOnShow(focusOnShow);
+        fitPanel(center ? QGuiApplication::screenAt(*center) : nullptr);
         if (center.has_value()) position(*center);
         panel->show();
         show();
+        updatePreviewForSelection();
+        if (focusOnShow) dropArea->currentWidget()->setFocus();
         update();
         if (!layer) {
             raise();
@@ -1144,6 +1251,12 @@ class Shelf : public QWidget {
         }
     }
     bool eventFilter(QObject *watched, QEvent *ev) override {
+        if (watched == previewStack && ev->type() == QEvent::Resize &&
+            !previewCurrentImage.isNull() && previewStack->currentIndex() == 0) {
+            const auto size = (previewStack->size() - QSize(16, 16)).expandedTo(QSize(1, 1));
+            if (previewMovie) previewMovie->setScaledSize(previewCurrentImage.size().scaled(size, Qt::KeepAspectRatio));
+            else previewImg->setPixmap(pt::compositeOnCheckerboard(previewCurrentImage, size));
+        }
         if (watched == previewImg && ev->type() == QEvent::MouseButtonRelease) {
             auto *me = static_cast<QMouseEvent *>(ev);
             if (me->button() == Qt::LeftButton && !previewCurrentPath.isEmpty()) {
@@ -1154,7 +1267,14 @@ class Shelf : public QWidget {
         return QWidget::eventFilter(watched, ev);
     }
     void closeEvent(QCloseEvent *event) override {
-        if (worker.isRunning()) { event->ignore(); return; }
+        if (worker.isRunning() || copyBusy) {
+            closePending = true;
+            event->ignore();
+            return;
+        }
+        closePending = false;
+        previewDebounce.stop();
+        previewCurrentPath.clear();
         stopPreviewMovie();
         QWidget::closeEvent(event);
         if (!watching) QCoreApplication::quit();
@@ -1168,22 +1288,18 @@ public:
         setAutoFillBackground(false);
         setAcceptDrops(true);
         setFixedSize(860, 520);
-
-        const bool dark = pt::isDark(palette());
-        const QColor bg = dark ? palette().color(QPalette::Window) : QColor("#fcfcfc");
-        const QColor border = dark ? QColor(255, 255, 255, 42) : QColor(0, 0, 0, 38);
         panel->setObjectName("shelfPanel");
         panel->setGeometry(rect());
-        panel->setStyleSheet(QString(R"(
+        panel->setStyleSheet(QStringLiteral(R"(
             QFrame#shelfPanel {
-                background: %1;
-                border: 1.5px solid %2;
+                background: palette(window);
+                border: 1px solid palette(mid);
                 border-radius: 14px;
             }
             QFrame#shelfPanel[dropHover="true"] {
                 border: 2px solid palette(highlight);
             }
-        )").arg(bg.name(QColor::HexArgb), border.name(QColor::HexArgb)));
+        )"));
 
         auto *layout = new QVBoxLayout(panel);
         layout->setContentsMargins(16, 14, 16, 12);
@@ -1195,13 +1311,14 @@ public:
         auto *ic = new QLabel;
         ic->setPixmap(QIcon::fromTheme("folder-open").pixmap(24, 24));
         header->addWidget(ic);
-        auto *title = new QLabel("<b>" + pt::tr("Кишеня для файлів (Drag Shelf)", "Universal Drag Shelf") + "</b>");
+        auto *title = new QLabel(pt::tr("Полиця", "Drag Shelf"));
+        title->setProperty("ptSection", true);
         header->addWidget(title);
         counterBadge->setProperty("ptBadgeAccent", true);
         header->addWidget(counterBadge);
         header->addStretch();
 
-        auto *previewToggle = new QPushButton(QIcon::fromTheme("view-preview"), pt::tr("Перегляд", "Preview"));
+        previewToggle = new QPushButton(QIcon::fromTheme("view-preview"), pt::tr("Перегляд", "Preview"));
         previewToggle->setProperty("ptChip", true);
         previewToggle->setCheckable(true);
         previewToggle->setChecked(true);
@@ -1214,7 +1331,7 @@ public:
         header->addWidget(gridBtn);
 
         auto *pasteBtn = new QPushButton(QIcon::fromTheme("edit-paste"), pt::tr("Вставити", "Paste"));
-        pasteBtn->setToolTip(pt::tr("Вставити файли або знімок із буфера обміну (Ctrl+V)", "Paste files or screenshot from clipboard (Ctrl+V)"));
+        pasteBtn->setToolTip(pt::tr("Вставити з буфера обміну (Ctrl+V)", "Paste from clipboard (Ctrl+V)"));
         connect(pasteBtn, &QPushButton::clicked, this, &Shelf::pasteFromClipboard);
         header->addWidget(pasteBtn);
 
@@ -1228,6 +1345,8 @@ public:
         closeBtn->setIcon(QIcon::fromTheme("window-close"));
         closeBtn->setToolTip(pt::tr("Сховати полицю (Esc)", "Hide shelf (Esc)"));
         closeBtn->setAutoRaise(true);
+        closeBtn->setAccessibleName(closeBtn->toolTip());
+        closeBtn->setFocusPolicy(Qt::StrongFocus);
         connect(closeBtn, &QToolButton::clicked, this, &QWidget::close);
         header->addWidget(closeBtn);
         layout->addLayout(header);
@@ -1236,11 +1355,12 @@ public:
         auto *splitter = new QSplitter(Qt::Horizontal);
         splitter->setChildrenCollapsible(false);
 
+        files->setMinimumWidth(150);
         auto *empty = new pt::DropArea(
             "document-import",
-            pt::tr("Перетягніть файли, теки, текст або посилання сюди", "Drop files, folders, text, or links here"),
-            pt::tr("З Dolphin, Ark, браузера чи редактора, або вставте з буфера (Ctrl+V). Натисніть Space для Quick Look.",
-                   "From Dolphin, Ark, browsers, or editors, or press Ctrl+V to paste files/images/text. Press Space anytime for Quick Look."));
+            pt::tr("Перетягніть сюди файли, текст або посилання", "Drop files, text or links here"),
+            pt::tr("Натисніть, щоб додати файли, або вставте з буфера (Ctrl+V).",
+                   "Click to add files or paste from the clipboard (Ctrl+V)."));
         empty->setAcceptDrops(false); // Bubble all drops (files, text, URLs, images) to Shelf::dropEvent
         empty->onClicked = [this] { add(QFileDialog::getOpenFileNames(this, pt::tr("Додати файли", "Add Files"))); };
 
@@ -1250,7 +1370,6 @@ public:
 
         // Right Preview Card
         previewCard = pt::makeCard(nullptr, true);
-        previewCard->setMinimumWidth(290);
         auto *pvLay = new QVBoxLayout(previewCard);
         pvLay->setContentsMargins(12, 10, 12, 10);
         pvLay->setSpacing(8);
@@ -1258,18 +1377,22 @@ public:
         auto *pvHead = new QHBoxLayout;
         previewTitle = new QLabel(pt::tr("Попередній перегляд", "Media Preview"));
         previewTitle->setProperty("ptSection", true);
+        previewTitle->setTextFormat(Qt::PlainText);
         previewTitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         pvHead->addWidget(previewTitle, 1);
         pvLay->addLayout(pvHead);
 
-        previewBadges = new QHBoxLayout;
-        previewBadges->setSpacing(5);
-        pvLay->addLayout(previewBadges);
+        previewMeta = new QLabel;
+        previewMeta->setProperty("ptMuted", true);
+        previewMeta->setTextFormat(Qt::PlainText);
+        previewMeta->setWordWrap(true);
+        pvLay->addWidget(previewMeta);
 
         previewStack = new QStackedWidget;
+        previewStack->installEventFilter(this);
         previewImg = new QLabel;
         previewImg->setAlignment(Qt::AlignCenter);
-        previewImg->setMinimumHeight(180);
+        previewImg->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
         previewImg->setCursor(Qt::PointingHandCursor);
         previewImg->installEventFilter(this);
         previewImg->setToolTip(pt::tr("Клікніть або натисніть Space для повного Quick Look",
@@ -1277,12 +1400,11 @@ public:
 
         previewText = new QPlainTextEdit;
         previewText->setReadOnly(true);
-        QFont mf = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-        mf.setPointSize(qMax(9, mf.pointSize() - 1));
-        previewText->setFont(mf);
+        previewText->setAcceptDrops(false);
+        previewText->setAccessibleName(pt::tr("Перегляд тексту", "Text preview"));
+        previewText->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
 
-        previewEmpty = new QLabel(pt::tr("Оберіть файл для перегляду\nабо натисніть Space для Quick Look",
-                                         "Select any file to preview\nor press Space for Quick Look"));
+        previewEmpty = new QLabel;
         previewEmpty->setAlignment(Qt::AlignCenter);
         previewEmpty->setWordWrap(true);
         previewEmpty->setProperty("ptMuted", true);
@@ -1296,7 +1418,8 @@ public:
         // Preview quick action bar
         auto *pvBtns1 = new QHBoxLayout;
         pvBtns1->setSpacing(6);
-        previewQuickLookBtn = new QPushButton(QIcon::fromTheme("quickopen"), pt::tr("Quick Look (Space)", "Quick Look (Space)"));
+        previewQuickLookBtn = new QPushButton(QIcon::fromTheme("quickopen"), "Quick Look");
+        previewQuickLookBtn->setToolTip(pt::tr("Швидкий перегляд (Space)", "Quick Look (Space)"));
         previewQuickLookBtn->setProperty("ptPrimary", true);
         previewQuickLookBtn->setEnabled(false);
         connect(previewQuickLookBtn, &QPushButton::clicked, this, [this] { launchQuickLook(previewCurrentPath); });
@@ -1322,26 +1445,23 @@ public:
             if (!item) return;
             QString lbl;
             const QString bin = studioBinaryFor(item, lbl);
-            if (Files::isTextItem(item)) {
-                writePersistentClipboardText(Files::textContent(item));
-                QProcess::startDetached(QCoreApplication::applicationDirPath() + "/" + bin, {});
-            } else {
-                QProcess::startDetached(QCoreApplication::applicationDirPath() + "/" + bin, {previewCurrentPath});
-            }
+            launchTool(bin, {previewCurrentPath});
         });
 
-        previewCopyImgBtn = new QPushButton(QIcon::fromTheme("edit-copy"), pt::tr("Копіювати фото", "Copy Image"));
+        previewCopyImgBtn = new QPushButton(QIcon::fromTheme("edit-copy"), pt::tr("Копія перегляду", "Copy Preview"));
         previewCopyImgBtn->setProperty("ptChip", true);
         previewCopyImgBtn->setVisible(false);
         connect(previewCopyImgBtn, &QPushButton::clicked, this, [this] {
-            if (!previewCurrentText.isEmpty()) {
-                writePersistentClipboardText(previewCurrentText);
-                status->setText(pt::tr("Текст скопійовано в буфер обміну.", "Text copied to clipboard."));
+            if (!previewCurrentText.isEmpty())
+                return copyData(previewCurrentText.toUtf8(), {}, pt::tr("Текст скопійовано.", "Text copied."));
+            if (previewCurrentImage.isNull()) return;
+            QByteArray png;
+            QBuffer buffer(&png);
+            if (!buffer.open(QIODevice::WriteOnly) || !previewCurrentImage.save(&buffer, "PNG")) {
+                status->setText(pt::tr("Не вдалося створити PNG.", "Could not create the PNG."));
                 return;
             }
-            if (previewCurrentImage.isNull()) return;
-            writePersistentClipboardImage(previewCurrentImage);
-            status->setText(pt::tr("Зображення скопійовано в буфер обміну.", "Image copied to clipboard."));
+            copyData(png, "image/png", pt::tr("Перегляд скопійовано.", "Preview copied."));
         });
         pvBtns2->addWidget(previewStudioBtn, 1);
         pvBtns2->addWidget(previewCopyImgBtn);
@@ -1355,7 +1475,10 @@ public:
 
         connect(previewToggle, &QPushButton::toggled, this, [this](bool on) {
             previewCard->setVisible(on);
-            setFixedSize(on ? 860 : 620, on ? 520 : 440);
+            stopPreviewMovie();
+            previewCurrentPath.clear();
+            fitPanel();
+            updatePreviewForSelection();
             clampLayerMargins();
         });
 
@@ -1363,8 +1486,13 @@ public:
         auto *row1 = new QHBoxLayout;
         row1->setSpacing(6);
         dragAllBtn = new DragAllHandle;
+        dragAllBtn->setText(pt::tr("Перетягти все", "Drag All"));
         dragAllBtn->setIcon(QIcon::fromTheme("transform-move"));
         dragAllBtn->mimeProvider = [this] { return files->buildAllMimeData(); };
+        dragAllBtn->setToolTip(pt::tr("Перетягніть усе в іншу програму або натисніть, щоб скопіювати.",
+                                      "Drag everything into another app or click to copy all."));
+        dragAllBtn->exported = files->exported = [this](const QList<QUrl> &urls) { keepUrls(urls); };
+        connect(dragAllBtn, &QPushButton::clicked, this, [this] { copyItems(true); });
         row1->addWidget(dragAllBtn);
 
         auto *renameBtn = new QPushButton(QIcon::fromTheme("edit-rename"), pt::tr("Копія з іменем…", "Rename Copy…"));
@@ -1388,24 +1516,23 @@ public:
         // Row 2: Secondary actions & Remove / Clear (zero clipping even when Preview is collapsed)
         auto *row2 = new QHBoxLayout;
         row2->setSpacing(6);
-        auto *copyPathsBtn = new QPushButton(QIcon::fromTheme("edit-copy"), pt::tr("Копіювати шляхи", "Copy Paths"));
+        copyPathsBtn = new QPushButton(QIcon::fromTheme("edit-copy"), pt::tr("Копіювати шляхи", "Copy Paths"));
         copyPathsBtn->setProperty("ptChip", true);
         connect(copyPathsBtn, &QPushButton::clicked, this, [this] {
             QStringList ps;
             for (auto *it : files->selectedItems()) ps << Files::path(it);
             if (ps.isEmpty()) for (int i = 0; i < files->count(); ++i) ps << Files::path(files->item(i));
             if (ps.isEmpty()) return;
-            writePersistentClipboardText(ps.join('\n'));
-            status->setText(pt::tr("Скопійовано шляхів: %1", "Copied %1 path(s).").arg(ps.size()));
+            copyData(ps.join('\n').toUtf8(), {}, pt::tr("Скопійовано шляхів: %1", "Copied %1 path(s).").arg(ps.size()), ps);
         });
-        auto *prBtn = new QPushButton(QIcon::fromTheme("edit-rename"), "PowerRename");
+        prBtn = new QPushButton(QIcon::fromTheme("edit-rename"), "PowerRename");
         prBtn->setProperty("ptChip", true);
         connect(prBtn, &QPushButton::clicked, this, [this] {
             QStringList ps;
             for (int i = 0; i < files->count(); ++i) {
                 if (!Files::isTextItem(files->item(i))) ps << Files::path(files->item(i));
             }
-            if (!ps.isEmpty()) QProcess::startDetached(QCoreApplication::applicationDirPath() + "/pt-rename", ps);
+            if (!ps.isEmpty()) launchTool("pt-rename", ps);
         });
         auto *removeBtn = new QPushButton(QIcon::fromTheme("list-remove"), pt::tr("Прибрати", "Remove"));
         removeBtn->setProperty("ptChip", true);
@@ -1416,7 +1543,7 @@ public:
             syncEmptyState();
             updatePreviewForSelection();
         });
-        auto *clearBtn = new QPushButton(QIcon::fromTheme("edit-clear-list"), pt::tr("Очистити", "Clear All"));
+        clearBtn = new QPushButton(QIcon::fromTheme("edit-clear-list"), pt::tr("Очистити", "Clear All"));
         clearBtn->setProperty("ptChip", true);
         connect(clearBtn, &QPushButton::clicked, this, [this] {
             files->clear();
@@ -1440,7 +1567,11 @@ public:
         // Shortcuts: Esc hides, Space opens Quick Look, Ctrl+V pastes clipboard image/files
         auto *esc = new QShortcut(QKeySequence(Qt::Key_Escape), this);
         connect(esc, &QShortcut::activated, this, &QWidget::close);
-        auto *spaceSc = new QShortcut(QKeySequence(Qt::Key_Space), this);
+        auto *spaceSc = new QShortcut(QKeySequence(Qt::Key_Space), files);
+        spaceSc->setContext(Qt::WidgetShortcut);
+        auto *copySc = new QShortcut(QKeySequence::Copy, files);
+        copySc->setContext(Qt::WidgetShortcut);
+        connect(copySc, &QShortcut::activated, this, [this] { copyItems(false); });
         connect(spaceSc, &QShortcut::activated, this, [this] { launchQuickLook(previewCurrentPath); });
         auto *pasteSc = new QShortcut(QKeySequence::Paste, this);
         connect(pasteSc, &QShortcut::activated, this, &Shelf::pasteFromClipboard);
@@ -1462,14 +1593,16 @@ public:
             m.addAction(QIcon::fromTheme("quickopen"), pt::tr("Швидкий перегляд (Space)", "Quick Look (Space)"),
                         [this, p] { launchQuickLook(p); });
             m.addAction(QIcon::fromTheme("document-open"), pt::tr("Відкрити у програмі", "Open with Default App"),
-                        [p] { QDesktopServices::openUrl(QUrl::fromLocalFile(p)); });
+                        [this, p] {
+                if (QDesktopServices::openUrl(QUrl::fromLocalFile(p))) keepPaths({p});
+                else status->setText(pt::tr("Не вдалося відкрити файл.", "Could not open the file."));
+            });
             m.addAction(QIcon::fromTheme("document-open-folder"), pt::tr("Показати в Dolphin", "Reveal in Dolphin"),
                         [p] { pt::revealInDolphin(p); });
             m.addSeparator();
             if (isTxt) {
                 m.addAction(QIcon::fromTheme("edit-copy"), pt::tr("Копіювати текст", "Copy Text"), [this, txt] {
-                    writePersistentClipboardText(txt);
-                    status->setText(pt::tr("Текст скопійовано.", "Text copied."));
+                    copyData(txt.toUtf8(), {}, pt::tr("Текст скопійовано.", "Text copied."));
                 });
                 if (isUrl) {
                     m.addAction(QIcon::fromTheme("internet-web-browser"), pt::tr("Відкрити в браузері", "Open Link in Browser"),
@@ -1477,19 +1610,13 @@ public:
                 }
             }
             m.addAction(QIcon::fromTheme("edit-copy"), pt::tr("Копіювати шлях", "Copy Path"), [this, p] {
-                writePersistentClipboardText(p);
-                status->setText(pt::tr("Шлях скопійовано.", "Path copied."));
+                copyData(p.toUtf8(), {}, pt::tr("Шлях скопійовано.", "Path copied."), {p});
             });
             QString studioLbl;
             const QString bin = studioBinaryFor(it, studioLbl);
             m.addAction(QIcon::fromTheme("applications-graphics"),
-                        pt::tr("Відкрити в %1", "Open in %1").arg(studioLbl), [isTxt, txt, p, bin] {
-                if (isTxt) {
-                    writePersistentClipboardText(txt);
-                    QProcess::startDetached(QCoreApplication::applicationDirPath() + "/" + bin, {});
-                } else {
-                    QProcess::startDetached(QCoreApplication::applicationDirPath() + "/" + bin, {p});
-                }
+                        pt::tr("Відкрити в %1", "Open in %1").arg(studioLbl), [this, p, bin] {
+                launchTool(bin, {p});
             });
             m.addSeparator();
             m.addAction(QIcon::fromTheme("list-remove"), pt::tr("Прибрати з полиці", "Remove from Shelf"), [this, p] {
@@ -1504,31 +1631,32 @@ public:
         });
 
         auto update = [=, this] {
-            const int n = files->selectedItems().size();
-            const bool singleFile = (n == 1 && QFileInfo(Files::path(files->selectedItems().first())).isFile());
+            const auto selected = files->selectedItems();
+            const int n = selected.size();
+            const bool singleFile = n == 1 && QFileInfo(Files::path(selected.first())).isFile();
             bool anyImage = false;
-            for (auto *it : files->selectedItems()) {
+            for (auto *it : selected) {
                 if (isImageExt(QFileInfo(Files::path(it)).suffix().toLower())) { anyImage = true; break; }
             }
             renameBtn->setEnabled(singleFile);
             convertBtn->setEnabled(anyImage);
             zipBtn->setEnabled(n > 0);
             removeBtn->setEnabled(n > 0);
-            syncEmptyState();
             updatePreviewForSelection();
-            status->setText(n ? pt::tr("Виділено: %1 · Space — Quick Look · Перетягніть у будь-яку програму.",
-                                       "Selected: %1 · Press Space for Quick Look · Drag items or “Drag All Out” into any app.").arg(n)
-                              : pt::tr("Кидайте файли або тисніть Ctrl+V — оригінали ніколи не змінюються.",
-                                       "Drop files/folders or press Ctrl+V — originals are never modified."));
+            status->setText(n ? pt::tr("Вибрано: %1 · Space — перегляд · Ctrl+C — копіювати",
+                                       "Selected: %1 · Space to preview · Ctrl+C to copy").arg(n)
+                              : pt::tr("Прибирання з полиці не видаляє оригіналів.", "Removing items leaves originals untouched."));
         };
         connect(files, &QListWidget::itemSelectionChanged, this, update);
         connect(files, &QListWidget::currentItemChanged, this, [this](QListWidgetItem *, QListWidgetItem *) {
             updatePreviewForSelection();
         });
+        syncEmptyState();
         update();
 
         connect(&worker, &QFutureWatcher<Result>::finished, this, [this] {
             panel->setEnabled(true);
+            if (closePending) QTimer::singleShot(0, this, &QWidget::close);
             auto result = worker.result();
             if (result.paths.isEmpty()) {
                 status->setText(pt::tr("Не вдалося створити копію.", "Failed to stage copy."));
@@ -1562,13 +1690,14 @@ public:
             }
 
             dragProbe = new DragProbe();
-            connect(dragProbe, &DragProbe::dragDetected, this, [this](const QPoint &center) {
-                revealAt(center, false);
-            });
-            connect(dragProbe, &DragProbe::payloadDroppedEarly, this, [this](const DroppedPayload &payload, const QPoint &center) {
-                revealAt(center, true);
-                ingestPayload(payload);
-            });
+            // Borrow the probe's event synchronously so it reports the actual
+            // staging result to the source, including an early button release.
+            connect(dragProbe, &DragProbe::dragDetected, this, [this](QDropEvent *event, const QPoint &center) {
+                const bool dropping = event->type() == QEvent::Drop;
+                revealAt(center, dropping);
+                if (dropping) dropEvent(event);
+                else prepareDrop(event);
+            }, Qt::DirectConnection);
         }
         connect(&compositor, &QDBusServiceWatcher::serviceRegistered, this, &Shelf::installGesture);
     }
